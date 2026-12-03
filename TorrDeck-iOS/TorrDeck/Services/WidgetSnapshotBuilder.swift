@@ -1,0 +1,216 @@
+import Foundation
+import WidgetKit
+
+enum WidgetSnapshotBuilder {
+    static func buildSnapshot(
+        servers: [ServerConfig],
+        torrentsByServer: [UUID: [TorrentItem]],
+        transferStateByServer: [UUID: ServerTransferState],
+        connectionStates: [UUID: ServerConnectionState],
+        accentHex: String,
+        now: Date = Date()
+    ) -> WidgetDashboardSnapshot {
+        guard !servers.isEmpty else {
+            var empty = WidgetDashboardSnapshot.empty
+            empty.updatedAt = now
+            empty.accentHex = accentHex
+            return empty
+        }
+
+        var serverSnapshots: [WidgetServerSnapshot] = []
+        serverSnapshots.reserveCapacity(servers.count)
+
+        var totalDL: Int64 = 0
+        var totalUL: Int64 = 0
+        var totalSessionDL: Int64 = 0
+        var totalSessionUL: Int64 = 0
+        var totalFreeDisk: Int64 = 0
+        var totalTorrents = 0
+        var totalActive = 0
+        var totalDownloading = 0
+        var totalSeeding = 0
+        var totalPaused = 0
+        var totalErrored = 0
+        var onlineServers = 0
+        var activeCandidates: [TorrentItem] = []
+
+        for (idx, srv) in servers.enumerated() {
+            let conn = connectionStates[srv.id] ?? .idle
+            let transfer = transferStateByServer[srv.id] ?? ServerTransferState()
+            let torrents = torrentsByServer[srv.id] ?? []
+
+            let isConnected = conn.isConnected
+            let isConnecting: Bool = if case .connecting = conn { true } else { false }
+            let version: String = if case .connected(let ver) = conn { ver } else { "" }
+
+            var srvActive = 0
+            var srvDownloading = 0
+            var srvSeeding = 0
+            var srvPaused = 0
+            var srvErrored = 0
+
+            for t in torrents {
+                if t.state.isActiveTransfer {
+                    srvActive += 1
+                    if t.dlSpeed > 0 || t.upSpeed > 0 {
+                        activeCandidates.append(t)
+                    }
+                }
+                if t.state.isDownloadingGroup { srvDownloading += 1 }
+                if t.state.isSeedingGroup { srvSeeding += 1 }
+                if t.state.isPausedGroup { srvPaused += 1 }
+                if t.state.isErroredGroup { srvErrored += 1 }
+            }
+
+            if isConnected {
+                onlineServers += 1
+                totalDL += max(0, transfer.dlInfoSpeed)
+                totalUL += max(0, transfer.upInfoSpeed)
+                totalSessionDL += max(0, transfer.dlInfoData)
+                totalSessionUL += max(0, transfer.upInfoData)
+                totalFreeDisk += max(0, transfer.freeSpaceOnDisk)
+            }
+
+            totalTorrents += torrents.count
+            totalActive += srvActive
+            totalDownloading += srvDownloading
+            totalSeeding += srvSeeding
+            totalPaused += srvPaused
+            totalErrored += srvErrored
+
+            let clientKind: WidgetClientKind = switch srv.type {
+            case .qbittorrent: .qbittorrent
+            case .transmission: .transmission
+            }
+
+            serverSnapshots.append(
+                WidgetServerSnapshot(
+                    id: srv.id,
+                    name: srv.name,
+                    clientKind: clientKind,
+                    isDefault: srv.isDefault,
+                    sortOrder: idx,
+                    isConnected: isConnected,
+                    isConnecting: isConnecting,
+                    statusText: conn.label,
+                    version: version,
+                    dlSpeed: isConnected ? max(0, transfer.dlInfoSpeed) : 0,
+                    upSpeed: isConnected ? max(0, transfer.upInfoSpeed) : 0,
+                    dlSessionBytes: max(0, transfer.dlInfoData),
+                    upSessionBytes: max(0, transfer.upInfoData),
+                    freeSpaceOnDisk: max(0, transfer.freeSpaceOnDisk),
+                    useAltSpeedLimits: transfer.useAltSpeedLimits,
+                    totalTorrentCount: torrents.count,
+                    activeTorrentCount: srvActive,
+                    downloadingCount: srvDownloading,
+                    seedingCount: srvSeeding,
+                    pausedCount: srvPaused,
+                    erroredCount: srvErrored
+                )
+            )
+        }
+
+        activeCandidates.sort { ($0.dlSpeed + $0.upSpeed) > ($1.dlSpeed + $1.upSpeed) }
+        let topActive = activeCandidates.prefix(3).map { item in
+            WidgetActiveTorrentSnapshot(
+                id: item.id,
+                name: item.name,
+                progress: item.progress,
+                dlSpeed: max(0, item.dlSpeed),
+                upSpeed: max(0, item.upSpeed),
+                isDownloading: item.state.isDownloadingGroup
+            )
+        }
+
+        return WidgetDashboardSnapshot(
+            updatedAt: now,
+            accentHex: accentHex,
+            totalDownloadSpeed: totalDL,
+            totalUploadSpeed: totalUL,
+            totalSessionDownloaded: totalSessionDL,
+            totalSessionUploaded: totalSessionUL,
+            totalFreeSpaceOnDisk: totalFreeDisk,
+            totalTorrentCount: totalTorrents,
+            activeTorrentCount: totalActive,
+            downloadingCount: totalDownloading,
+            seedingCount: totalSeeding,
+            pausedCount: totalPaused,
+            erroredCount: totalErrored,
+            onlineServerCount: onlineServers,
+            totalServerCount: servers.count,
+            servers: serverSnapshots,
+            topActiveTorrents: topActive
+        )
+    }
+}
+
+enum WidgetMainAppSyncBridge {
+    private struct SingleServerFetchOutcome: Sendable {
+        let serverID: UUID
+        let torrents: [TorrentItem]
+        let transferState: ServerTransferState
+        let connectionState: ServerConnectionState
+    }
+
+    static func refreshSnapshotHeadless() async {
+        let servers = PersistenceService.loadServers()
+        let settings = PersistenceService.loadGlobalSettings()
+        guard !servers.isEmpty else {
+            let empty = WidgetSnapshotBuilder.buildSnapshot(
+                servers: [],
+                torrentsByServer: [:],
+                transferStateByServer: [:],
+                connectionStates: [:],
+                accentHex: settings.themeAccentHex
+            )
+            WidgetDataStore.saveSnapshot(empty)
+            return
+        }
+
+        var torrentsByServer: [UUID: [TorrentItem]] = [:]
+        var transferByServer: [UUID: ServerTransferState] = [:]
+        var connByServer: [UUID: ServerConnectionState] = [:]
+
+        await withTaskGroup(of: SingleServerFetchOutcome.self) { group in
+            for srv in servers {
+                group.addTask {
+                    let client: any TorrentClientProtocol = switch srv.type {
+                    case .qbittorrent: QBittorrentClient(server: srv)
+                    case .transmission: TransmissionClient(server: srv)
+                    }
+                    do {
+                        let res = try await client.syncMaindata(reset: true)
+                        return SingleServerFetchOutcome(
+                            serverID: srv.id,
+                            torrents: res.torrents,
+                            transferState: res.transferState,
+                            connectionState: .connected(version: res.version)
+                        )
+                    } catch {
+                        return SingleServerFetchOutcome(
+                            serverID: srv.id,
+                            torrents: [],
+                            transferState: ServerTransferState(),
+                            connectionState: .error(error.localizedDescription)
+                        )
+                    }
+                }
+            }
+
+            for await outcome in group {
+                torrentsByServer[outcome.serverID] = outcome.torrents
+                transferByServer[outcome.serverID] = outcome.transferState
+                connByServer[outcome.serverID] = outcome.connectionState
+            }
+        }
+
+        let snapshot = WidgetSnapshotBuilder.buildSnapshot(
+            servers: servers,
+            torrentsByServer: torrentsByServer,
+            transferStateByServer: transferByServer,
+            connectionStates: connByServer,
+            accentHex: settings.themeAccentHex
+        )
+        WidgetDataStore.saveSnapshot(snapshot)
+    }
+}

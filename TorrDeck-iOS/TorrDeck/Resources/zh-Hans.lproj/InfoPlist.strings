@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "TorrDeck";
+"NSLocalNetworkUsageDescription" = "用于连接局域网内的 qBittorrent 与 Transmission 下载服务器。";

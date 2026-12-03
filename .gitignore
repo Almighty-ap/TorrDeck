@@ -1,0 +1,13 @@
+# macOS / Xcode generated artifacts
+TorrDeck-iOS/*.xcodeproj/
+TorrDeck-iOS/build/
+TorrDeck-iOS/*.ipa
+.DS_Store
+*.xcuserdatad
+DerivedData/
+
+# Local workspace files
+/AGENTS.md
+/PROJECT_INDEX.md
+/docs/
+*.apk

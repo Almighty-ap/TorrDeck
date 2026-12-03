@@ -1,0 +1,451 @@
+import Foundation
+import XCTest
+@testable import TorrDeck
+
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+final class ProtocolClientTests: XCTestCase {
+    private func makeMockSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        return URLSession(configuration: cfg)
+    }
+
+    override func tearDown() {
+        MockURLProtocol.handler = nil
+        super.tearDown()
+    }
+
+    func testQBittorrentLoginSyncDeltaAndV5Stop() async throws {
+        var callCount = 0
+        var stopEndpointCalled = false
+        let server = ServerConfig(name: "QB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        MockURLProtocol.handler = { req in
+            callCount += 1
+            let path = req.url?.path ?? ""
+            let url = req.url!
+            if path == "/api/v2/auth/login" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=abc123; path=/; HttpOnly"])!
+                return (resp, Data("Ok.".utf8))
+            }
+            if path == "/api/v2/app/version" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data("v5.0.3".utf8))
+            }
+            if path == "/api/v2/sync/maindata" {
+                let isFirst = (req.url?.query?.contains("rid=0") == true)
+                if isFirst {
+                    let json: [String: Any] = [
+                        "rid": 1,
+                        "full_update": true,
+                        "torrents": [
+                            "hash1": ["name": "Ubuntu 24.04", "size": 2_000_000_000, "progress": 0.5, "state": "downloading", "dlspeed": 102400],
+                            "hash2": ["name": "Debian 12", "size": 1_000_000_000, "progress": 1.0, "state": "uploading", "upspeed": 51200]
+                        ],
+                        "server_state": ["dl_info_speed": 102400, "up_info_speed": 51200, "free_space_on_disk": 50_000_000_000]
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: json)
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+                } else {
+                    let json: [String: Any] = [
+                        "rid": 2,
+                        "full_update": false,
+                        "torrents": [
+                            "hash1": ["dlspeed": 204800, "progress": 0.75]
+                        ],
+                        "torrents_removed": ["hash2"]
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: json)
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+                }
+            }
+            if path == "/api/v2/torrents/stop" {
+                stopEndpointCalled = true
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let client = QBittorrentClient(server: server, session: makeMockSession())
+        let first = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(first.torrents.count, 2)
+        XCTAssertEqual(first.version, "v5.0.3")
+
+        let delta = try await client.syncMaindata(reset: false)
+        XCTAssertEqual(delta.torrents.count, 1)
+        XCTAssertEqual(delta.torrents.first?.name, "Ubuntu 24.04")
+        XCTAssertEqual(delta.torrents.first?.dlSpeed, 204800)
+        XCTAssertEqual(delta.torrents.first?.progress ?? 0, 0.75, accuracy: 0.001)
+
+        try await client.pauseTorrents(delta.torrents)
+        XCTAssertTrue(stopEndpointCalled)
+        XCTAssertGreaterThanOrEqual(callCount, 5)
+    }
+
+    func testTransmission409SessionHandshakeAndParsing() async throws {
+        var saw409Retry = false
+        let server = ServerConfig(name: "TR", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Basic dTpw")
+            if req.value(forHTTPHeaderField: "X-Transmission-Session-Id") == nil {
+                let resp = HTTPURLResponse(url: url, statusCode: 409, httpVersion: nil, headerFields: ["X-Transmission-Session-Id": "tr-sid-xyz"])!
+                return (resp, Data())
+            }
+            saw409Retry = true
+            XCTAssertEqual(req.value(forHTTPHeaderField: "X-Transmission-Session-Id"), "tr-sid-xyz")
+            let bodyData = try JSONSerialization.data(withJSONObject: [
+                "result": "success",
+                "arguments": [
+                    "version": "4.0.6",
+                    "download-dir-free-space": 123_456_789,
+                    "downloadSpeed": 5000,
+                    "uploadSpeed": 12000,
+                    "torrents": [
+                        [
+                            "id": 7,
+                            "hashString": "trhash7",
+                            "name": "ArchISO",
+                            "totalSize": 900_000_000,
+                            "percentDone": 1.0,
+                            "status": 6,
+                            "isFinished": true,
+                            "isStalled": false,
+                            "rateDownload": 0,
+                            "rateUpload": 12000,
+                            "downloadDir": "/downloads",
+                            "labels": ["linux", "iso"]
+                        ]
+                    ]
+                ]
+            ])
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, bodyData)
+        }
+
+        let client = TransmissionClient(server: server, session: makeMockSession())
+        let sync = try await client.syncMaindata(reset: true)
+        XCTAssertTrue(saw409Retry)
+        XCTAssertEqual(sync.version, "4.0.6")
+        XCTAssertEqual(sync.torrents.count, 1)
+        XCTAssertEqual(sync.torrents.first?.trNumericID, 7)
+        XCTAssertEqual(sync.torrents.first?.state, .uploading)
+        XCTAssertEqual(sync.tags, ["iso", "linux"])
+    }
+
+    func testTestConnectionVersionFormatting() async throws {
+        let qbServer = ServerConfig(name: "QB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            if path == "/api/v2/auth/login" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=abc123; path=/; HttpOnly"])!
+                return (resp, Data("Ok.".utf8))
+            }
+            if path == "/api/v2/app/version" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v4.3.9\n".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let qbClient = QBittorrentClient(server: qbServer, session: makeMockSession())
+        let qbRawVersion = try await qbClient.testConnection()
+        XCTAssertEqual(qbRawVersion, "v4.3.9")
+        XCTAssertEqual(Formatters.serverVersion(qbRawVersion), "v4.3.9")
+
+        let trServer = ServerConfig(name: "TR", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            let bodyData = try JSONSerialization.data(withJSONObject: [
+                "result": "success",
+                "arguments": ["version": "4.0.6"]
+            ])
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, bodyData)
+        }
+
+        let trClient = TransmissionClient(server: trServer, session: makeMockSession())
+        let trRawVersion = try await trClient.testConnection()
+        XCTAssertEqual(trRawVersion, "4.0.6")
+        XCTAssertEqual(Formatters.serverVersion(trRawVersion), "v4.0.6")
+    }
+
+    func testIPGeoParser() {
+        let ip9Data = #"{"ret":200,"data":{"country":"中国","prov":"上海","city":"上海市","isp":"电信"}}"#.data(using: .utf8)!
+        let parsed9 = IPGeoService.parseIp9Response(ip: "1.2.3.4", data: ip9Data)
+        XCTAssertEqual(parsed9?.country, "中国")
+        XCTAssertEqual(parsed9?.isp, "电信")
+    }
+
+    func testQBittorrentDualURLFailoverAndScopedCustomHeaders() async throws {
+        struct FixedPath: NetworkPathProviding {
+            let isCellularOnly: Bool
+            let pathGeneration: Int
+        }
+
+        let server = ServerConfig(
+            name: "DualQB",
+            url: "https://qb.remote.example",
+            localURL: "http://192.168.1.99:8080",
+            preferLocalURL: true,
+            username: "admin",
+            password: "pw",
+            type: .qbittorrent,
+            customHeaders: [
+                ServerCustomHeader(key: "CF-Access-Client-Id", value: "cf-id", isSensitive: true, scope: .remoteOnly),
+                ServerCustomHeader(key: "X-Local-Only", value: "lan-token", isSensitive: false, scope: .localOnly),
+                ServerCustomHeader(key: "Cookie", value: "proxy_auth=ok", isSensitive: true, scope: .remoteOnly)
+            ]
+        )
+
+        var seenHosts: [String] = []
+        var maindataCFHeader: String?
+        var maindataLocalHeader: String?
+        var maindataCookieHeader: String?
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            let host = url.host ?? ""
+            seenHosts.append(host)
+            if host == "192.168.1.99" {
+                throw URLError(.timedOut)
+            }
+            if url.path == "/api/v2/auth/login" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=remoteSid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            }
+            if url.path == "/api/v2/app/version" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.0.4".utf8))
+            }
+            if url.path == "/api/v2/sync/maindata" {
+                maindataCFHeader = req.value(forHTTPHeaderField: "CF-Access-Client-Id")
+                maindataLocalHeader = req.value(forHTTPHeaderField: "X-Local-Only")
+                maindataCookieHeader = req.value(forHTTPHeaderField: "Cookie")
+                let payload = try JSONSerialization.data(withJSONObject: [
+                    "rid": 1,
+                    "full_update": true,
+                    "torrents": [:],
+                    "server_state": ["dl_info_speed": 0, "up_info_speed": 0]
+                ])
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let client = QBittorrentClient(
+            server: server,
+            session: makeMockSession(),
+            networkPath: FixedPath(isCellularOnly: false, pathGeneration: 1)
+        )
+        let result = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(result.activeRoute, .remote)
+        XCTAssertTrue(seenHosts.contains("192.168.1.99"))
+        XCTAssertTrue(seenHosts.contains("qb.remote.example"))
+        XCTAssertEqual(maindataCFHeader, "cf-id")
+        XCTAssertNil(maindataLocalHeader)
+        XCTAssertEqual(maindataCookieHeader, "proxy_auth=ok; SID=remoteSid")
+    }
+
+    func testQBittorrentDoesNotFallbackOn403AuthFailure() async {
+        struct FixedPath: NetworkPathProviding {
+            let isCellularOnly: Bool
+            let pathGeneration: Int
+        }
+
+        let server = ServerConfig(
+            name: "AuthFailQB",
+            url: "https://qb.remote.example",
+            localURL: "http://192.168.1.99:8080",
+            preferLocalURL: true,
+            username: "admin",
+            password: "wrong",
+            type: .qbittorrent
+        )
+
+        var hitRemote = false
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.host == "qb.remote.example" {
+                hitRemote = true
+            }
+            return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, Data("Forbidden".utf8))
+        }
+
+        let client = QBittorrentClient(
+            server: server,
+            session: makeMockSession(),
+            networkPath: FixedPath(isCellularOnly: false, pathGeneration: 1)
+        )
+
+        do {
+            _ = try await client.testConnection()
+            XCTFail("Expected authentication failure")
+        } catch let err as TorrentClientError {
+            if case .authenticationFailed = err {
+                XCTAssertFalse(hitRemote, "Auth failure on local endpoint must not fallback to remote")
+            } else {
+                XCTFail("Unexpected error: \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testTransmissionDualURLFailoverAndCustomAuthHeader() async throws {
+        struct FixedPath: NetworkPathProviding {
+            let isCellularOnly: Bool
+            let pathGeneration: Int
+        }
+
+        let server = ServerConfig(
+            name: "DualTR",
+            url: "https://tr.remote.example",
+            localURL: "http://192.168.1.88:9091",
+            preferLocalURL: true,
+            username: "truser",
+            password: "trpass",
+            type: .transmission,
+            customHeaders: [
+                ServerCustomHeader(key: "Authorization", value: "Bearer custom-proxy-token", isSensitive: true, scope: .remoteOnly)
+            ]
+        )
+
+        var remoteAuthHeader: String?
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.host == "192.168.1.88" {
+                throw URLError(.cannotConnectToHost)
+            }
+            remoteAuthHeader = req.value(forHTTPHeaderField: "Authorization")
+            let bodyData = try JSONSerialization.data(withJSONObject: [
+                "result": "success",
+                "arguments": ["version": "4.0.6", "torrents": []]
+            ])
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, bodyData)
+        }
+
+        let client = TransmissionClient(
+            server: server,
+            session: makeMockSession(),
+            networkPath: FixedPath(isCellularOnly: false, pathGeneration: 1)
+        )
+        let result = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(result.activeRoute, .remote)
+        XCTAssertEqual(remoteAuthHeader, "Bearer custom-proxy-token")
+    }
+
+    func testQBittorrentAndTransmissionFetchTrackersBatch() async throws {
+        // 1. qBittorrent bounded batch fetch
+        let qbServer = ServerConfig(name: "QB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path == "/api/v2/auth/login" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=batchsid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            }
+            if url.path == "/api/v2/app/version" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.0.4".utf8))
+            }
+            if url.path == "/api/v2/torrents/trackers" {
+                let isH1 = url.query?.contains("hash=h1") == true
+                let payload: [[String: Any]] = [
+                    ["url": "** [DHT] **", "status": 0, "tier": -1, "msg": "This torrent is private"],
+                    ["url": "https://pt.example/announce?passkey=abc", "status": isH1 ? 4 : 2, "tier": 0, "msg": isH1 ? "Unregistered torrent" : ""]
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let qbClient = QBittorrentClient(server: qbServer, session: makeMockSession())
+        let qbT1 = QBittorrentClient.parseTorrentDict(hash: "h1", dict: ["name": "One", "state": "stalledUP", "trackers_count": 1], serverID: qbServer.id)
+        let qbT2 = QBittorrentClient.parseTorrentDict(hash: "h2", dict: ["name": "Two", "state": "uploading", "trackers_count": 1], serverID: qbServer.id)
+        let qbBatch = try await qbClient.fetchTrackersBatch(for: [qbT1, qbT2], maxConcurrency: 4, onProgress: nil)
+        XCTAssertEqual(qbBatch["h1"]?.last?.status, 4)
+        XCTAssertEqual(qbBatch["h1"]?.last?.msg, "Unregistered torrent")
+        XCTAssertEqual(qbBatch["h2"]?.last?.status, 2)
+
+        // 2. Transmission batch RPC with timeout & unannounced status accuracy
+        let trServer = ServerConfig(name: "TR", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            let bodyData = try JSONSerialization.data(withJSONObject: [
+                "result": "success",
+                "arguments": [
+                    "torrents": [
+                        [
+                            "id": 11,
+                            "hashString": "trh1",
+                            "name": "TimedOutItem",
+                            "totalSize": 1000,
+                            "percentDone": 1.0,
+                            "status": 6,
+                            "trackerStats": [
+                                [
+                                    "id": 0,
+                                    "announce": "https://tr.example/announce",
+                                    "tier": 0,
+                                    "hasAnnounced": true,
+                                    "lastAnnounceSucceeded": false,
+                                    "lastAnnounceTimedOut": true,
+                                    "lastAnnounceResult": ""
+                                ]
+                            ]
+                        ],
+                        [
+                            "id": 12,
+                            "hashString": "trh2",
+                            "name": "PausedNeverAnnounced",
+                            "totalSize": 1000,
+                            "percentDone": 1.0,
+                            "status": 0,
+                            "trackerStats": [
+                                [
+                                    "id": 0,
+                                    "announce": "https://tr.example/announce",
+                                    "tier": 0,
+                                    "hasAnnounced": false,
+                                    "lastAnnounceSucceeded": false,
+                                    "lastAnnounceTimedOut": false,
+                                    "lastAnnounceResult": ""
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ])
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, bodyData)
+        }
+
+        let trClient = TransmissionClient(server: trServer, session: makeMockSession())
+        let trT1 = TransmissionClient.parseTrTorrent(["id": 11, "hashString": "trh1", "name": "TimedOutItem"], serverID: trServer.id)
+        let trT2 = TransmissionClient.parseTrTorrent(["id": 12, "hashString": "trh2", "name": "PausedNeverAnnounced"], serverID: trServer.id)
+        let trBatch = try await trClient.fetchTrackersBatch(for: [trT1, trT2], maxConcurrency: 4, onProgress: nil)
+        XCTAssertEqual(trBatch["trh1"]?.first?.status, 4)
+        XCTAssertEqual(trBatch["trh1"]?.first?.msg, "Announce timed out")
+        XCTAssertEqual(trBatch["trh2"]?.first?.status, 1)
+    }
+}
