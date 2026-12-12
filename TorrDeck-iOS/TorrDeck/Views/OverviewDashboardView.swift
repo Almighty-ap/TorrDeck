@@ -181,7 +181,7 @@ struct OverviewDashboardView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Button {
-                appState.activeDestination = .servers
+                appState.openServersManagement()
             } label: {
                 Label("管理", systemImage: "server.rack")
                     .font(.caption)
@@ -327,8 +327,7 @@ struct OverviewDashboardView: View {
             }
 
             Button {
-                appState.selectedServerID = server.id
-                appState.activeDestination = .serverSettings
+                appState.openServerSettings(for: server)
             } label: {
                 Label("服务器设置", systemImage: "slider.horizontal.3")
             }
@@ -421,7 +420,7 @@ struct OverviewDashboardView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Button {
-                    appState.activeDestination = .servers
+                    appState.openServersManagement()
                 } label: {
                     Label("前往添加服务器", systemImage: "plus.circle.fill")
                 }

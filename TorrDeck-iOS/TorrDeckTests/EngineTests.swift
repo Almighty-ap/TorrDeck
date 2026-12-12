@@ -1139,6 +1139,198 @@ final class EngineTests: XCTestCase {
         sm.begin(at: 170.0, isRowOpened: false, hasAnyOpenSwipe: false, isListScrolling: false, isMultiSelectMode: false)
         XCTAssertEqual(sm.end(dx: 0, dy: 0, predictedDx: 0, at: 170.08), .openDetail)
     }
+
+    func testAppNavigationStateTabAndRouteTransitions() {
+        var nav = AppNavigationState()
+
+        // Default landing tab is Data overview; search tab hidden on overview
+        XCTAssertEqual(nav.selectedTab, .data)
+        XCTAssertTrue(nav.isViewingOverview)
+        XCTAssertFalse(nav.isViewingTorrents)
+        XCTAssertFalse(nav.showsSearchTab)
+
+        // Opening torrents pushes onto Data tab and exposes inline search tab
+        nav.openTorrents()
+        XCTAssertEqual(nav.selectedTab, .data)
+        XCTAssertEqual(nav.dataPath, [.torrents])
+        XCTAssertFalse(nav.isViewingOverview)
+        XCTAssertTrue(nav.isViewingTorrents)
+        XCTAssertTrue(nav.showsSearchTab)
+
+        // Selecting search tab keeps search tab visible and pushes details onto searchPath
+        nav.selectTab(.search)
+        XCTAssertTrue(nav.showsSearchTab)
+        XCTAssertTrue(nav.isViewingTorrents)
+        nav.openTorrentDetail("srv::search1")
+        XCTAssertEqual(nav.searchPath, [.torrentDetail("srv::search1")])
+        XCTAssertFalse(nav.isViewingTorrents)
+
+        // Switching servers clears detail routes on both dataPath and searchPath
+        nav.clearTorrentDetails()
+        XCTAssertTrue(nav.searchPath.isEmpty)
+        XCTAssertEqual(nav.dataPath, [.torrents])
+
+        // Leaving search tab returns to Data torrents and clears searchPath
+        nav.openTorrentDetail("srv::search2")
+        nav.selectTab(.data)
+        XCTAssertTrue(nav.searchPath.isEmpty)
+        XCTAssertTrue(nav.showsSearchTab)
+
+        // Opening torrent detail from Data stacks atop torrents without duplicating .torrents
+        nav.openTorrentDetail("srv::hash1")
+        XCTAssertEqual(nav.dataPath, [.torrents, .torrentDetail("srv::hash1")])
+        XCTAssertFalse(nav.isViewingTorrents)
+        XCTAssertFalse(nav.showsSearchTab)
+
+        // Switching servers clears only detail routes while keeping torrents view open
+        nav.clearTorrentDetails()
+        XCTAssertEqual(nav.dataPath, [.torrents])
+        XCTAssertTrue(nav.isViewingTorrents)
+        XCTAssertTrue(nav.showsSearchTab)
+
+        // Opening tracker diagnostics switches to Tools tab while preserving Data stack
+        nav.openTrackerDiagnostics()
+        XCTAssertEqual(nav.selectedTab, .tools)
+        XCTAssertEqual(nav.toolsPath, [.trackerDiagnostics])
+        XCTAssertEqual(nav.dataPath, [.torrents])
+        XCTAssertFalse(nav.showsSearchTab)
+
+        // Context-aware server management & settings push onto active tab
+        nav.openServersManagement()
+        XCTAssertEqual(nav.toolsPath, [.trackerDiagnostics, .servers])
+        nav.selectTab(.settings)
+        nav.openServersManagement()
+        nav.openServerSettings()
+        XCTAssertEqual(nav.settingsPath, [.servers, .serverSettings])
+
+        // Re-tapping active tab pops only that tab back to root
+        nav.popTabToRoot(.settings)
+        XCTAssertEqual(nav.selectedTab, .settings)
+        XCTAssertTrue(nav.settingsPath.isEmpty)
+        XCTAssertEqual(nav.dataPath, [.torrents])
+
+        // Deep link to overview returns cleanly to Data root
+        nav.openOverview()
+        XCTAssertEqual(nav.selectedTab, .data)
+        XCTAssertTrue(nav.isViewingOverview)
+        XCTAssertTrue(nav.dataPath.isEmpty)
+        XCTAssertFalse(nav.showsSearchTab)
+    }
+
+    func testRedTorrentBadgeModeCalculationAndLegacyDecoding() throws {
+        let legacy = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.redTorrentBadgeMode, .off)
+        XCTAssertEqual(legacy.acknowledgedRedTorrentCount, 0)
+
+        let diagnosed: Set<String> = ["s::a", "s::b", "s::c"]
+        let acked: Set<String> = ["s::a", "s::b"]
+
+        // .off always suppresses tab bar badge
+        XCTAssertEqual(
+            TrackerBadgeCalculator.tabBadgeCount(
+                mode: .off,
+                totalIssueCount: 1398,
+                diagnosedIssueIDs: diagnosed,
+                acknowledgedIssueIDs: acked,
+                hasAcknowledgedInSession: false,
+                persistedAcknowledgedCount: 0
+            ),
+            0
+        )
+
+        // .always shows total count
+        XCTAssertEqual(
+            TrackerBadgeCalculator.tabBadgeCount(
+                mode: .always,
+                totalIssueCount: 1398,
+                diagnosedIssueIDs: diagnosed,
+                acknowledgedIssueIDs: acked,
+                hasAcknowledgedInSession: true,
+                persistedAcknowledgedCount: 1398
+            ),
+            1398
+        )
+
+        // .newOnly uses persisted baseline before opening diagnostics in session
+        XCTAssertEqual(
+            TrackerBadgeCalculator.tabBadgeCount(
+                mode: .newOnly,
+                totalIssueCount: 1398,
+                diagnosedIssueIDs: [],
+                acknowledgedIssueIDs: [],
+                hasAcknowledgedInSession: false,
+                persistedAcknowledgedCount: 1398
+            ),
+            0
+        )
+        XCTAssertEqual(
+            TrackerBadgeCalculator.tabBadgeCount(
+                mode: .newOnly,
+                totalIssueCount: 1403,
+                diagnosedIssueIDs: [],
+                acknowledgedIssueIDs: [],
+                hasAcknowledgedInSession: false,
+                persistedAcknowledgedCount: 1398
+            ),
+            5
+        )
+
+        // .newOnly counts only newly appeared IDs after acknowledging in session
+        XCTAssertEqual(
+            TrackerBadgeCalculator.tabBadgeCount(
+                mode: .newOnly,
+                totalIssueCount: 3,
+                diagnosedIssueIDs: diagnosed,
+                acknowledgedIssueIDs: acked,
+                hasAcknowledgedInSession: true,
+                persistedAcknowledgedCount: 2
+            ),
+            1
+        )
+    }
+
+    func testAppUpdateServiceVersionComparisonAndReleaseParsing() throws {
+        XCTAssertEqual(AppUpdateService.compareVersions("v1.0.0", "1.0.0"), .orderedSame)
+        XCTAssertEqual(AppUpdateService.compareVersions("v1.2", "1.2.0"), .orderedSame)
+        XCTAssertEqual(AppUpdateService.compareVersions("v1.0.10", "v1.0.2"), .orderedDescending)
+        XCTAssertEqual(AppUpdateService.compareVersions("v1.1.0", "v1.0.9"), .orderedDescending)
+        XCTAssertEqual(AppUpdateService.compareVersions("v1.0.0", "v1.0.0-beta.1"), .orderedDescending)
+        XCTAssertEqual(AppUpdateService.compareVersions("v1.0.0-beta.1", "v1.0.0"), .orderedAscending)
+        XCTAssertEqual(AppUpdateService.compareVersions("v0.9.9", "1.0.0"), .orderedAscending)
+
+        let payload = """
+        {
+          "tag_name": "v1.2.0",
+          "name": "TorrDeck v1.2.0",
+          "body": "- 原生底部栏与同排搜索按钮\\n- 新增版本检查更新",
+          "html_url": "https://github.com/Almighty-ap/TorrDeck/releases/tag/v1.2.0",
+          "published_at": "2026-12-12T10:00:00Z",
+          "assets": [
+            {
+              "name": "TorrDeck-v1.2.0-unsigned.ipa",
+              "browser_download_url": "https://github.com/Almighty-ap/TorrDeck/releases/download/v1.2.0/TorrDeck-v1.2.0-unsigned.ipa"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let release = try AppUpdateService.parseLatestReleaseJSON(payload)
+        XCTAssertEqual(release.tagName, "v1.2.0")
+        XCTAssertEqual(release.displayTitle, "TorrDeck v1.2.0")
+        XCTAssertEqual(
+            release.ipaDownloadURL?.absoluteString,
+            "https://github.com/Almighty-ap/TorrDeck/releases/download/v1.2.0/TorrDeck-v1.2.0-unsigned.ipa"
+        )
+
+        XCTAssertEqual(
+            AppUpdateService.evaluate(release: release, currentVersion: "1.0.0"),
+            .updateAvailable(currentVersion: "1.0.0", release: release)
+        )
+        XCTAssertEqual(
+            AppUpdateService.evaluate(release: release, currentVersion: "1.2.0"),
+            .upToDate(currentVersion: "1.2.0", latestTag: "v1.2.0")
+        )
+    }
 }
 
 private final class InMemoryCredentialStore: ServerCredentialStoring, @unchecked Sendable {

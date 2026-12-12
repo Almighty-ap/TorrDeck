@@ -6,16 +6,36 @@ import UIKit
 struct QbLogsView: View {
     @Environment(AppState.self) private var appState
 
+    @State private var selectedQbServerID: UUID? = nil
     @State private var logs: [QbLogEntry] = []
     @State private var levelFilter: Int = 0 // 0 = all
     @State private var isLoading: Bool = false
+
+    private var qbServers: [ServerConfig] {
+        appState.servers.filter { $0.type == .qbittorrent }
+    }
+
+    private var targetServer: ServerConfig? {
+        if let id = selectedQbServerID,
+           let matched = qbServers.first(where: { $0.id == id }) {
+            return matched
+        }
+        if let active = appState.activeServer, active.type == .qbittorrent {
+            return active
+        }
+        return qbServers.first
+    }
 
     var body: some View {
         let filtered = logs.filter { levelFilter == 0 || $0.type == levelFilter }
 
         Group {
-            if appState.activeServer?.type != .qbittorrent {
-                ContentUnavailableView("仅 qBittorrent 服务器支持实时日志", systemImage: "terminal")
+            if targetServer == nil {
+                ContentUnavailableView(
+                    "暂无 qBittorrent 服务器",
+                    systemImage: "terminal",
+                    description: Text("实时日志仅支持 qBittorrent 下载器")
+                )
             } else if filtered.isEmpty {
                 ContentUnavailableView("暂无服务器日志", systemImage: "doc.text")
             } else {
@@ -55,18 +75,44 @@ struct QbLogsView: View {
             .padding(.vertical, 6)
         }
         .navigationTitle("QB 实时日志")
+        .navigationSubtitle(targetServer?.name ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if qbServers.count > 1 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(qbServers) { srv in
+                            Button {
+                                selectedQbServerID = srv.id
+                            } label: {
+                                if targetServer?.id == srv.id {
+                                    Label(srv.name, systemImage: "checkmark")
+                                } else {
+                                    Text(srv.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .accessibilityLabel("切换 qBittorrent 服务器")
+                }
+
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
+
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Task { await fetchLogs() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .disabled(isLoading)
+                .disabled(isLoading || targetServer == nil)
+                .accessibilityLabel("刷新日志")
             }
         }
-        .task(id: appState.selectedServerID) {
+        .task(id: targetServer?.id) {
+            logs = []
             await fetchLogs()
         }
     }
@@ -81,8 +127,7 @@ struct QbLogsView: View {
     }
 
     private func fetchLogs() async {
-        guard let srv = appState.activeServer,
-              srv.type == .qbittorrent,
+        guard let srv = targetServer,
               let cli = appState.client(for: srv.id) else { return }
         isLoading = true
         defer { isLoading = false }

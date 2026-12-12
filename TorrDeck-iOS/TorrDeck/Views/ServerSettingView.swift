@@ -3,6 +3,7 @@ import SwiftUI
 struct ServerSettingView: View {
     @Environment(AppState.self) private var appState
 
+    @State private var selectedTargetServerID: UUID? = nil
     @State private var prefs = ServerPreferences()
     @State private var isLoading: Bool = false
     @State private var dlKBText: String = "0"
@@ -12,9 +13,17 @@ struct ServerSettingView: View {
     @State private var ratioText: String = "-1"
     @State private var idleMinText: String = "-1"
 
+    private var targetServer: ServerConfig? {
+        if let id = selectedTargetServerID,
+           let matched = appState.servers.first(where: { $0.id == id }) {
+            return matched
+        }
+        return appState.activeServer ?? appState.servers.first
+    }
+
     var body: some View {
         Group {
-            if let srv = appState.activeServer {
+            if let srv = targetServer {
                 Form {
                     Section("当前服务器: \(srv.name) (\(srv.type.displayName))") {
                         Toggle("启用备用限速", isOn: $prefs.altSpeedEnabled)
@@ -124,10 +133,44 @@ struct ServerSettingView: View {
                     await load(srv)
                 }
             } else {
-                ContentUnavailableView("未选择服务器", systemImage: "server.rack")
+                ContentUnavailableView(
+                    "暂无下载服务器",
+                    systemImage: "server.rack",
+                    description: Text("请先添加服务器后再调整下载器设置")
+                )
             }
         }
         .navigationTitle("服务器设置")
+        .navigationSubtitle(targetServer?.name ?? "")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if appState.servers.count > 1 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(appState.servers) { srv in
+                            Button {
+                                selectedTargetServerID = srv.id
+                                appState.selectedServerID = srv.id
+                            } label: {
+                                if targetServer?.id == srv.id {
+                                    Label(srv.name, systemImage: "checkmark")
+                                } else {
+                                    Text(srv.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .accessibilityLabel("切换服务器")
+                }
+            }
+        }
+        .onAppear {
+            if selectedTargetServerID == nil {
+                selectedTargetServerID = appState.activeServer?.id ?? appState.servers.first?.id
+            }
+        }
     }
 
     private func load(_ srv: ServerConfig) async {

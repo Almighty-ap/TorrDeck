@@ -6,47 +6,165 @@ import WidgetKit
 import UIKit
 #endif
 
-enum RootDestination: String, CaseIterable, Hashable, Identifiable {
-    case overview
-    case torrents
-    case trackerDiagnostics
-    case servers
-    case serverSettings
-    case qbLogs
-    case appLogs
-    case theme
+enum AppTab: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case data
+    case tools
     case settings
-    case about
+    case search
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .overview: "数据总览"
-        case .torrents: "种子列表"
-        case .trackerDiagnostics: "红种诊断"
-        case .servers: "服务器管理"
-        case .serverSettings: "服务器设置"
-        case .qbLogs: "QB 实时日志"
-        case .appLogs: "应用日志"
-        case .theme: "主题与背景"
-        case .settings: "应用设置"
-        case .about: "关于"
+        case .data: "数据"
+        case .tools: "工具"
+        case .settings: "设置"
+        case .search: "搜索"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .overview: "square.grid.2x2.fill"
-        case .torrents: "arrow.down.circle.fill"
-        case .trackerDiagnostics: "stethoscope"
-        case .servers: "server.rack"
-        case .serverSettings: "slider.horizontal.3"
-        case .qbLogs: "terminal"
-        case .appLogs: "doc.text.magnifyingglass"
-        case .theme: "paintbrush.fill"
-        case .settings: "gearshape.fill"
-        case .about: "info.circle.fill"
+        case .data: "square.grid.2x2"
+        case .tools: "wrench.and.screwdriver"
+        case .settings: "gearshape"
+        case .search: "magnifyingglass"
+        }
+    }
+}
+
+enum DataRoute: Hashable, Sendable {
+    case torrents
+    case torrentDetail(String)
+    case servers
+    case serverSettings
+}
+
+enum ToolsRoute: Hashable, Sendable {
+    case trackerDiagnostics
+    case qbLogs
+    case appLogs
+    case servers
+    case serverSettings
+}
+
+enum SettingsRoute: Hashable, Sendable {
+    case theme
+    case appSettings
+    case servers
+    case serverSettings
+    case about
+}
+
+struct AppNavigationState: Equatable, Sendable {
+    var selectedTab: AppTab = .data
+    var dataPath: [DataRoute] = []
+    var toolsPath: [ToolsRoute] = []
+    var settingsPath: [SettingsRoute] = []
+    var searchPath: [DataRoute] = []
+
+    var isViewingOverview: Bool {
+        selectedTab == .data && dataPath.isEmpty
+    }
+
+    var isViewingTorrents: Bool {
+        (selectedTab == .data && dataPath.last == .torrents) ||
+            (selectedTab == .search && searchPath.isEmpty)
+    }
+
+    var showsSearchTab: Bool {
+        selectedTab == .search || (selectedTab == .data && dataPath.last == .torrents)
+    }
+
+    mutating func selectTab(_ tab: AppTab) {
+        if selectedTab == .search, tab != .search {
+            searchPath.removeAll()
+        }
+        selectedTab = tab
+    }
+
+    mutating func popTabToRoot(_ tab: AppTab) {
+        selectedTab = tab
+        switch tab {
+        case .data: dataPath.removeAll()
+        case .tools: toolsPath.removeAll()
+        case .settings: settingsPath.removeAll()
+        case .search: searchPath.removeAll()
+        }
+    }
+
+    mutating func openOverview() {
+        selectedTab = .data
+        dataPath.removeAll()
+        searchPath.removeAll()
+    }
+
+    mutating func openTorrents() {
+        selectedTab = .data
+        searchPath.removeAll()
+        if dataPath != [.torrents] {
+            dataPath = [.torrents]
+        }
+    }
+
+    mutating func openTorrentDetail(_ torrentID: String) {
+        if selectedTab == .search {
+            if searchPath.last != .torrentDetail(torrentID) {
+                searchPath.append(.torrentDetail(torrentID))
+            }
+            return
+        }
+        selectedTab = .data
+        if !dataPath.contains(.torrents) {
+            dataPath = [.torrents]
+        }
+        if dataPath.last != .torrentDetail(torrentID) {
+            dataPath.append(.torrentDetail(torrentID))
+        }
+    }
+
+    mutating func openTrackerDiagnostics() {
+        selectedTab = .tools
+        searchPath.removeAll()
+        if toolsPath != [.trackerDiagnostics] {
+            toolsPath = [.trackerDiagnostics]
+        }
+    }
+
+    mutating func openServersManagement() {
+        switch selectedTab {
+        case .data:
+            if dataPath.last != .servers { dataPath.append(.servers) }
+        case .tools:
+            if toolsPath.last != .servers { toolsPath.append(.servers) }
+        case .settings:
+            if settingsPath.last != .servers { settingsPath.append(.servers) }
+        case .search:
+            if searchPath.last != .servers { searchPath.append(.servers) }
+        }
+    }
+
+    mutating func openServerSettings() {
+        switch selectedTab {
+        case .data:
+            if dataPath.last != .serverSettings { dataPath.append(.serverSettings) }
+        case .tools:
+            if toolsPath.last != .serverSettings { toolsPath.append(.serverSettings) }
+        case .settings:
+            if settingsPath.last != .serverSettings { settingsPath.append(.serverSettings) }
+        case .search:
+            if searchPath.last != .serverSettings { searchPath.append(.serverSettings) }
+        }
+    }
+
+    mutating func clearTorrentDetails() {
+        dataPath.removeAll { route in
+            if case .torrentDetail = route { return true }
+            return false
+        }
+        searchPath.removeAll { route in
+            if case .torrentDetail = route { return true }
+            return false
         }
     }
 }
@@ -69,9 +187,7 @@ final class AppState {
     var settings: GlobalSettings = GlobalSettings()
 
     var selectedServerID: UUID? = nil // nil means aggregate all servers when multiple exist, or first default server
-    var activeDestination: RootDestination = .overview
-    var navigationResetToken: Int = 0
-    var pendingDetailTorrentID: String? = nil
+    var navigation = AppNavigationState()
     var selectedStatusTab: StatusTabKey = .all
     var searchText: String = ""
 
@@ -99,6 +215,8 @@ final class AppState {
     var trackerScanProgressTotal: Int = 0
     var trackerScanError: String? = nil
     var trackerDiagnosticsServerFilterID: UUID? = nil
+    private var acknowledgedDiagnosticIssueIDs: Set<String> = []
+    private var hasAcknowledgedDiagnosticsInSession: Bool = false
     private var suspectedRedCountByServer: [UUID: Int] = [:]
     private var cachedScannedTrackersByTorrentID: [String: [TorrentTracker]] = [:]
     private var cachedScannedTorrentIDs: Set<String> = []
@@ -113,42 +231,48 @@ final class AppState {
     var pendingMagnetOrURLText: String = ""
     var pendingTorrentFiles: [(filename: String, data: Data)] = []
     var showPrivacySheet: Bool = false
-    var showDrawer: Bool = false
     var viewportSize: CGSize = CGSize(width: 393, height: 852)
-    var isRegularLayout: Bool = false
 
     var mainBackgroundAspectRatio: CGFloat {
         max(0.3, min(2.5, viewportSize.width / max(1, viewportSize.height)))
     }
 
-    var compactDrawerWidth: CGFloat {
-        min(320, max(260, viewportSize.width - 72))
+    // MARK: - Tab & Stack Navigation
+
+    func exitMultiSelectMode() {
+        isMultiSelectMode = false
+        selectedTorrentIDs.removeAll()
     }
 
-    var drawerBackgroundAspectRatio: CGFloat {
-        let drawerWidth: CGFloat = isRegularLayout ? 320 : compactDrawerWidth
-        let drawerHeight: CGFloat = max(400, viewportSize.height - (isRegularLayout ? 0 : 20))
-        return max(0.25, min(1.5, drawerWidth / drawerHeight))
+    func selectTab(_ tab: AppTab) {
+        if tab != .data && tab != .search, isMultiSelectMode {
+            exitMultiSelectMode()
+        }
+        navigation.selectTab(tab)
     }
 
-    // MARK: - Drawer
-
-    func openDrawer() {
-        guard !showDrawer else { return }
-        showDrawer = true
+    func popTabToRoot(_ tab: AppTab) {
+        if (tab == .data || tab == .search), isMultiSelectMode {
+            exitMultiSelectMode()
+        }
+        navigation.popTabToRoot(tab)
     }
 
-    func closeDrawer() {
-        guard showDrawer else { return }
-        showDrawer = false
+    func openTorrentDetail(_ torrentID: String) {
+        navigation.openTorrentDetail(torrentID)
     }
 
-    func toggleDrawer() {
-        showDrawer.toggle()
+    func openServersManagement() {
+        navigation.openServersManagement()
     }
 
-    func popToRoot() {
-        navigationResetToken += 1
+    func openServerSettings(for server: ServerConfig) {
+        selectedServerID = server.id
+        navigation.openServerSettings()
+    }
+
+    func clearTorrentDetailsIfNeeded() {
+        navigation.clearTorrentDetails()
     }
 
     private var clients: [UUID: any TorrentClientProtocol] = [:]
@@ -272,7 +396,7 @@ final class AppState {
         selectedTorrentIDs.removeAll()
         isMultiSelectMode = false
         selectedServerID = server?.id
-        activeDestination = .torrents
+        navigation.openTorrents()
         if let server {
             Task { await refreshServer(server, reset: true) }
         } else {
@@ -362,7 +486,7 @@ final class AppState {
     func refreshAllServers(reset: Bool = true, includeAllServers: Bool = false) async {
         guard !servers.isEmpty else { return }
         let targetServers: [ServerConfig] = if !includeAllServers,
-                                               activeDestination != .overview,
+                                               !navigation.isViewingOverview,
                                                let sid = selectedServerID,
                                                let srv = servers.first(where: { $0.id == sid }) {
             [srv]
@@ -559,7 +683,6 @@ final class AppState {
                 guard digest != lastHandledClipboardDigest else { return }
                 lastHandledClipboardDigest = digest
                 pendingClipboardPrompt = nil
-                showDrawer = false
                 pendingTorrentFiles.append(("clipboard.torrent", torrentData))
                 showAddTorrentSheet = true
                 AppLogger.shared.info("Clipboard", "剪贴板自动解析 .torrent 文件，已呼出添加种子页")
@@ -602,7 +725,6 @@ final class AppState {
         withAnimation(.easeOut(duration: 0.2)) {
             pendingClipboardPrompt = nil
         }
-        showDrawer = false
         pendingMagnetOrURLText = result.joinedURLsText
         showAddTorrentSheet = true
         AppLogger.shared.info("Clipboard", "剪贴板导入：\(result.summaryText)")
@@ -621,12 +743,11 @@ final class AppState {
 
     func handleIncomingURL(_ url: URL) {
         if let widgetTarget = TorrDeckWidgetConstants.parseDeepLink(url) {
-            showDrawer = false
             switch widgetTarget {
             case .overview:
                 selectedTorrentIDs.removeAll()
                 isMultiSelectMode = false
-                activeDestination = .overview
+                navigation.openOverview()
                 Task { await refreshAllServers(reset: false, includeAllServers: true) }
                 AppLogger.shared.info("DeepLink", "通过小组件打开全服数据总览")
             case .torrents:
@@ -637,7 +758,7 @@ final class AppState {
                     openServerTorrents(srv)
                     AppLogger.shared.info("DeepLink", "通过小组件打开服务器: \(srv.name)")
                 } else {
-                    activeDestination = .overview
+                    navigation.openOverview()
                     Task { await refreshAllServers(reset: false, includeAllServers: true) }
                     AppLogger.shared.info("DeepLink", "小组件目标服务器不存在，已回退至数据总览")
                 }
@@ -648,7 +769,7 @@ final class AppState {
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "magnet" {
             pendingMagnetOrURLText = url.absoluteString
-            activeDestination = .torrents
+            navigation.openTorrents()
             showAddTorrentSheet = true
             AppLogger.shared.info("DeepLink", "接收到磁力链接导入请求")
             return
@@ -658,7 +779,7 @@ final class AppState {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if let data = try? Data(contentsOf: url) {
                 pendingTorrentFiles.append((url.lastPathComponent, data))
-                activeDestination = .torrents
+                navigation.openTorrents()
                 showAddTorrentSheet = true
                 AppLogger.shared.info("DeepLink", "导入种子文件: \(url.lastPathComponent)")
             } else {
@@ -835,6 +956,29 @@ final class AppState {
         return suspectedRedTorrentCount
     }
 
+    var toolsTabBadgeCount: Int {
+        TrackerBadgeCalculator.tabBadgeCount(
+            mode: settings.redTorrentBadgeMode,
+            totalIssueCount: trackerDiagnosticBadgeCount,
+            diagnosedIssueIDs: diagnosedIssueIDs,
+            acknowledgedIssueIDs: acknowledgedDiagnosticIssueIDs,
+            hasAcknowledgedInSession: hasAcknowledgedDiagnosticsInSession,
+            persistedAcknowledgedCount: settings.acknowledgedRedTorrentCount
+        )
+    }
+
+    func acknowledgeTrackerDiagnostics() {
+        hasAcknowledgedDiagnosticsInSession = true
+        if !diagnosedIssueIDs.isEmpty {
+            acknowledgedDiagnosticIssueIDs = diagnosedIssueIDs
+        }
+        let currentCount = trackerDiagnosticBadgeCount
+        if settings.acknowledgedRedTorrentCount != currentCount {
+            settings.acknowledgedRedTorrentCount = currentCount
+            saveSettings()
+        }
+    }
+
     var trackerDiagnosticScopeCount: Int {
         if let sid = trackerDiagnosticsServerFilterID, servers.contains(where: { $0.id == sid }) {
             return torrentsByServer[sid]?.count ?? 0
@@ -858,8 +1002,7 @@ final class AppState {
 
     func openTrackerDiagnostics(serverID: UUID? = nil, autoScan: Bool = true) {
         trackerDiagnosticsServerFilterID = serverID
-        activeDestination = .trackerDiagnostics
-        closeDrawer()
+        navigation.openTrackerDiagnostics()
         if autoScan && !isScanningTrackers && !servers.isEmpty {
             startTrackerDiagnosticsScan()
         }

@@ -6,18 +6,15 @@ import UIKit
 
 private enum BackgroundCropTarget: String, Identifiable {
     case main
-    case drawer
 
     var id: String { rawValue }
-    var forDrawer: Bool { self == .drawer }
-    var title: String { forDrawer ? "选择侧边栏背景区域" : "选择主背景区域" }
+    var title: String { "选择主背景区域" }
 }
 
 struct ThemeSettingsView: View {
     @Environment(AppState.self) private var appState
 
     @State private var bgPickerItem: PhotosPickerItem? = nil
-    @State private var drawerPickerItem: PhotosPickerItem? = nil
     @State private var pickedColor: Color = .blue
     @State private var cropTarget: BackgroundCropTarget? = nil
 
@@ -99,7 +96,7 @@ struct ThemeSettingsView: View {
                 if appState.settings.backgroundMode == .customImage {
                     VStack(alignment: .leading) {
                         HStack {
-                            Text("面板1透明度 (主背景)")
+                            Text("背景图片不透明度")
                             Spacer()
                             Text("\(Int(appState.settings.backgroundAlpha * 100))%")
                                 .monospacedDigit()
@@ -107,20 +104,6 @@ struct ThemeSettingsView: View {
                         }
                         Slider(value: $state.settings.backgroundAlpha, in: 0...1, step: 0.05)
                             .onChange(of: state.settings.backgroundAlpha) { _, _ in
-                                appState.saveSettings()
-                            }
-                    }
-
-                    VStack(alignment: .leading) {
-                        HStack {
-                            Text("面板2透明度 (侧边栏背景)")
-                            Spacer()
-                            Text("\(Int(appState.settings.drawerBackgroundAlpha * 100))%")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $state.settings.drawerBackgroundAlpha, in: 0...1, step: 0.05)
-                            .onChange(of: state.settings.drawerBackgroundAlpha) { _, _ in
                                 appState.saveSettings()
                             }
                     }
@@ -138,7 +121,6 @@ struct ThemeSettingsView: View {
                         Spacer()
                         if hasMainCustom {
                             BackgroundThumbnailView(
-                                forDrawer: false,
                                 aspectRatio: mainAspectRatio,
                                 crop: mainCrop
                             )
@@ -146,7 +128,7 @@ struct ThemeSettingsView: View {
                     }
                 }
                 .onChange(of: bgPickerItem) { _, item in
-                    Task { await savePickedImage(item, forDrawer: false) }
+                    Task { await savePickedImage(item) }
                 }
 
                 if hasMainCustom {
@@ -154,35 +136,6 @@ struct ThemeSettingsView: View {
                         cropTarget = .main
                     } label: {
                         Label("调整主背景显示区域", systemImage: "crop")
-                    }
-                }
-
-                let drawerAspectRatio = appState.drawerBackgroundAspectRatio
-                let drawerCrop = appState.settings.drawerBackgroundCrop
-                let hasDrawerCustom = appState.settings.hasCustomDrawerBackgroundImage || PersistenceService.hasCustomImage(forDrawer: true)
-
-                PhotosPicker(selection: $drawerPickerItem, matching: .images) {
-                    HStack {
-                        Label("选取侧边栏背景图片", systemImage: "sidebar.left")
-                        Spacer()
-                        if hasDrawerCustom {
-                            BackgroundThumbnailView(
-                                forDrawer: true,
-                                aspectRatio: drawerAspectRatio,
-                                crop: drawerCrop
-                            )
-                        }
-                    }
-                }
-                .onChange(of: drawerPickerItem) { _, item in
-                    Task { await savePickedImage(item, forDrawer: true) }
-                }
-
-                if hasDrawerCustom {
-                    Button {
-                        cropTarget = .drawer
-                    } label: {
-                        Label("调整侧边栏背景显示区域", systemImage: "crop")
                     }
                 }
 
@@ -206,12 +159,13 @@ struct ThemeSettingsView: View {
             } header: {
                 Text("自定义壁纸图片")
             } footer: {
-                Text("导入图片后可自由拖动和缩放，选取最合适的画面区域作为侧边栏或主界面背景。")
+                Text("导入图片后可自由拖动和缩放，选取最合适的画面区域作为应用主背景。")
             }
         }
         .scrollContentBackground(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .navigationTitle("主题与背景")
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             pickedColor = appState.settings.accentColor
         }
@@ -220,51 +174,38 @@ struct ThemeSettingsView: View {
         }
     }
 
-    private func savePickedImage(_ item: PhotosPickerItem?, forDrawer: Bool) async {
+    private func savePickedImage(_ item: PhotosPickerItem?) async {
         guard let item else { return }
-        defer {
-            if forDrawer {
-                drawerPickerItem = nil
-            } else {
-                bgPickerItem = nil
-            }
-        }
+        defer { bgPickerItem = nil }
         do {
             if let data = try await item.loadTransferable(type: Data.self) {
-                try PersistenceService.saveCustomImageData(data, forDrawer: forDrawer)
+                try PersistenceService.saveCustomImageData(data, forDrawer: false)
                 appState.settings.backgroundMode = .customImage
-                if forDrawer {
-                    appState.settings.hasCustomDrawerBackgroundImage = true
-                    appState.settings.drawerBackgroundCrop = BackgroundCropSettings()
-                } else {
-                    appState.settings.hasCustomBackgroundImage = true
-                    appState.settings.backgroundCrop = BackgroundCropSettings()
-                }
+                appState.settings.hasCustomBackgroundImage = true
+                appState.settings.backgroundCrop = BackgroundCropSettings()
                 appState.saveSettings()
-                AppLogger.shared.info("Theme", "已导入\(forDrawer ? "侧边栏" : "主界面")自定义背景图片")
-                cropTarget = forDrawer ? .drawer : .main
+                AppLogger.shared.info("Theme", "已导入主界面自定义背景图片")
+                cropTarget = .main
             }
         } catch {
-            AppLogger.shared.error("Theme", "保存\(forDrawer ? "侧边栏" : "主界面")背景失败: \(error.localizedDescription)")
+            AppLogger.shared.error("Theme", "保存主界面背景失败: \(error.localizedDescription)")
             appState.showToast("保存背景错误: \(error.localizedDescription)", isError: true)
         }
     }
 }
 
 private struct BackgroundThumbnailView: View, Sendable {
-    let forDrawer: Bool
     let aspectRatio: CGFloat
     let crop: BackgroundCropSettings
 
-    nonisolated init(forDrawer: Bool, aspectRatio: CGFloat, crop: BackgroundCropSettings) {
-        self.forDrawer = forDrawer
+    nonisolated init(aspectRatio: CGFloat, crop: BackgroundCropSettings) {
         self.aspectRatio = aspectRatio
         self.crop = crop
     }
 
     var body: some View {
         #if canImport(UIKit)
-        if let uiImage = PersistenceService.loadCustomUIImage(forDrawer: forDrawer) {
+        if let uiImage = PersistenceService.loadCustomUIImage(forDrawer: false) {
             let thumbHeight: CGFloat = 44
             let thumbWidth: CGFloat = max(22, min(48, thumbHeight * aspectRatio))
             let layout = BackgroundImageLayout(
@@ -300,7 +241,7 @@ private struct BackgroundCropperSheet: View {
     @State private var isInteracting: Bool = false
 
     private var targetAspectRatio: CGFloat {
-        target.forDrawer ? appState.drawerBackgroundAspectRatio : appState.mainBackgroundAspectRatio
+        appState.mainBackgroundAspectRatio
     }
 
     var body: some View {
@@ -324,16 +265,12 @@ private struct BackgroundCropperSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("应用") {
-                        if target.forDrawer {
-                            appState.settings.drawerBackgroundCrop = draftCrop
-                        } else {
-                            appState.settings.backgroundCrop = draftCrop
-                        }
+                        appState.settings.backgroundCrop = draftCrop
                         appState.settings.backgroundMode = .customImage
                         appState.saveSettings()
                         AppLogger.shared.info(
                             "Theme",
-                            "更新\(target.forDrawer ? "侧边栏" : "主界面")背景裁切区域 (缩放 \(String(format: "%.1fx", draftCrop.scale)))"
+                            "更新主界面背景裁切区域 (缩放 \(String(format: "%.1fx", draftCrop.scale)))"
                         )
                         appState.showToast("已应用背景显示区域")
                         dismiss()
@@ -341,9 +278,7 @@ private struct BackgroundCropperSheet: View {
                 }
             }
             .onAppear {
-                draftCrop = target.forDrawer
-                    ? appState.settings.drawerBackgroundCrop
-                    : appState.settings.backgroundCrop
+                draftCrop = appState.settings.backgroundCrop
             }
         }
     }
@@ -351,7 +286,7 @@ private struct BackgroundCropperSheet: View {
     @ViewBuilder
     private func cropCanvas(in availableSize: CGSize) -> some View {
         #if canImport(UIKit)
-        if let uiImage = PersistenceService.loadCustomUIImage(forDrawer: target.forDrawer) {
+        if let uiImage = PersistenceService.loadCustomUIImage(forDrawer: false) {
             let maxW = max(120, availableSize.width - 48)
             let maxH = max(160, availableSize.height - 32)
             let frameSize = fittedFrameSize(maxWidth: maxW, maxHeight: maxH, aspectRatio: targetAspectRatio)
@@ -360,7 +295,7 @@ private struct BackgroundCropperSheet: View {
                 imageSize: uiImage.size,
                 crop: draftCrop
             )
-            let cornerRadius: CGFloat = target.forDrawer ? 24 : 16
+            let cornerRadius: CGFloat = 16
 
             ZStack {
                 // Dimmed full-image context outside the crop frame
@@ -462,7 +397,7 @@ private struct BackgroundCropperSheet: View {
 
     private var isImageWiderThanFrame: Bool {
         #if canImport(UIKit)
-        guard let uiImage = PersistenceService.loadCustomUIImage(forDrawer: target.forDrawer),
+        guard let uiImage = PersistenceService.loadCustomUIImage(forDrawer: false),
               uiImage.size.height > 0 else {
             return true
         }

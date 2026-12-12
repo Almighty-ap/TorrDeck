@@ -185,9 +185,13 @@ struct TrackerDiagnosticsView: View {
             )
         }
         .task {
+            appState.acknowledgeTrackerDiagnostics()
             if !appState.servers.isEmpty && appState.trackerDiagnosticSummary == nil && !appState.isScanningTrackers {
                 appState.startTrackerDiagnosticsScan()
             }
+        }
+        .onChange(of: appState.trackerDiagnosticSummary?.scannedAt) { _, _ in
+            appState.acknowledgeTrackerDiagnostics()
         }
     }
 
@@ -889,7 +893,7 @@ struct TrackerDiagnosticsView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Button {
-                    appState.activeDestination = .servers
+                    appState.openServersManagement()
                 } label: {
                     Label("前往服务器管理", systemImage: "plus.circle.fill")
                         .font(.subheadline.weight(.semibold))

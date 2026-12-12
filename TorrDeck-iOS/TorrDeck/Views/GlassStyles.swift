@@ -61,21 +61,73 @@ struct AppBackgroundLayer: View {
     }
 }
 
-/// iOS 26 侧栏玻璃背景：面板本身是 inset 的 Liquid Glass，内容从下方透出。
-/// 玻璃放在 `background` 中，规避 Menu 出现时玻璃消失的问题（FB19252414）。
-struct GlassSidebarBackground<S: Shape>: View {
-    let shape: S
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+struct HubSectionHeader: View {
+    let title: String
 
     var body: some View {
-        Group {
-            if reduceTransparency {
-                shape.fill(Material.regular)
-            } else {
-                Color.clear
-                    .glassEffect(.regular, in: shape)
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
+    }
+}
+
+struct HubRowLabel: View {
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let tint: Color
+    var trailingText: String? = nil
+    var statusPillText: String? = nil
+    var statusPillTint: Color = .secondary
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 36, height: 36)
+                .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+            .layoutPriority(1)
+
+            Spacer(minLength: 6)
+
+            if let statusPillText, !statusPillText.isEmpty {
+                Text(statusPillText)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(statusPillTint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(statusPillTint.opacity(0.14), in: Capsule())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            } else if let trailingText, !trailingText.isEmpty {
+                Text(trailingText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
     }
 }
 

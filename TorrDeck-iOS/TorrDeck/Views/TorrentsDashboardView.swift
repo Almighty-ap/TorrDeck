@@ -23,8 +23,6 @@ struct TorrentsDashboardView: View {
     }
 
     var body: some View {
-        @Bindable var state = appState
-
         ScrollView {
             LazyVStack(spacing: 12) {
                 if appState.servers.isEmpty {
@@ -36,8 +34,9 @@ struct TorrentsDashboardView: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 8)
-            .padding(.bottom, appState.isMultiSelectMode ? 148 : 24)
+            .padding(.bottom, appState.isMultiSelectMode ? 152 : 24)
         }
+        .scrollDismissesKeyboard(.interactively)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .refreshable {
             await appState.refreshAllServers(reset: false)
@@ -60,7 +59,6 @@ struct TorrentsDashboardView: View {
                 }
             }
         }
-        .searchable(text: $state.searchText, prompt: "搜索名称、Hash、Tracker、分类、路径")
         .overlay(alignment: .bottom) {
             if appState.isMultiSelectMode {
                 TorrentMultiSelectBar()
@@ -223,8 +221,37 @@ struct TorrentsDashboardView: View {
             trackerBarChartCard
         }
         statusTabsStrip
+        if appState.navigation.selectedTab != .search,
+           !appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            activeSearchFilterChip
+        }
         if appState.selectedStatusTab == .errored {
             trackerDiagnosticsBannerCard
+        }
+    }
+
+    private var activeSearchFilterChip: some View {
+        let query = appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return GlassContentCard(cornerRadius: 16, tint: appState.settings.accentColor.opacity(0.08), padding: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appState.settings.accentColor)
+                Text("搜索筛选：\(query)")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("编辑") {
+                    appState.selectTab(.search)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.glass)
+                Button("清除") {
+                    appState.searchText = ""
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.glass)
+            }
         }
     }
 
@@ -627,7 +654,7 @@ struct TorrentsDashboardView: View {
             isMultiSelectMode: isMultiSelect,
             scrollTracker: scrollTracker,
             onTap: {
-                appState.pendingDetailTorrentID = torrent.id
+                appState.openTorrentDetail(torrent.id)
             },
             onMultiSelectToggle: {
                 if appState.selectedTorrentIDs.contains(torrent.id) {
@@ -670,7 +697,7 @@ struct TorrentsDashboardView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Button {
-                    appState.activeDestination = .servers
+                    appState.openServersManagement()
                 } label: {
                     Label("前往添加服务器", systemImage: "plus.circle.fill")
                 }

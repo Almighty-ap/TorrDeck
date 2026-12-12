@@ -50,6 +50,24 @@ struct SettingsView: View {
             }
 
             Section {
+                Picker("红种底部栏角标", selection: $state.settings.redTorrentBadgeMode) {
+                    ForEach(RedTorrentBadgeMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .onChange(of: state.settings.redTorrentBadgeMode) { _, newMode in
+                    if newMode == .newOnly {
+                        appState.acknowledgeTrackerDiagnostics()
+                    }
+                    appState.saveSettings()
+                }
+            } header: {
+                Text("红种提醒策略")
+            } footer: {
+                Text("日常保种中少量红种难以避免，默认关闭底部栏红点以免长期干扰；设为「仅新增异常」时，进入红种诊断即标记已阅，仅出现新增红种时提示。")
+            }
+
+            Section {
                 Picker("剪贴板磁力/种子嗅探", selection: $state.settings.clipboardSniffMode) {
                     ForEach(ClipboardSniffMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
@@ -125,6 +143,7 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .navigationTitle("应用设置")
+        .navigationBarTitleDisplayMode(.inline)
         .fileExporter(
             isPresented: $showExporter,
             document: BackupDocument(data: exportData),
@@ -179,6 +198,17 @@ struct SettingsView: View {
 struct AboutShareView: View {
     @Environment(AppState.self) private var appState
 
+    private enum UpdateCheckUIState: Equatable {
+        case idle
+        case checking
+        case upToDate(latestTag: String)
+        case updateAvailable(GitHubReleaseInfo)
+        case noReleasesYet
+        case failed(String)
+    }
+
+    @State private var updateState: UpdateCheckUIState = .idle
+
     var body: some View {
         Form {
             Section {
@@ -190,12 +220,112 @@ struct AboutShareView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("TorrDeck")
                             .font(.headline)
-                        Text("版本: v1.0.0")
+                        Text("当前版本 \(AppUpdateService.formattedCurrentVersion)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 6)
+            }
+
+            Section {
+                Link(destination: AppUpdateService.repositoryURL) {
+                    HStack {
+                        Label("GitHub 公开仓库", systemImage: "chevron.left.forwardslash.chevron.right")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(AppUpdateService.repositoryPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Button {
+                    Task { await checkForUpdates() }
+                } label: {
+                    HStack {
+                        Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        switch updateState {
+                        case .idle:
+                            EmptyView()
+                        case .checking:
+                            ProgressView()
+                                .controlSize(.small)
+                        case .upToDate(let latestTag):
+                            Text("已是最新 (\(latestTag))")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        case .updateAvailable(let release):
+                            Text("发现 \(release.tagName)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appState.settings.accentColor)
+                        case .noReleasesYet:
+                            Text("暂无发行版")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        case .failed:
+                            Text("点击重试")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .disabled(updateState == .checking)
+
+                switch updateState {
+                case .updateAvailable(let release):
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(appState.settings.accentColor)
+                            Text("新版本可用：\(release.displayTitle)")
+                                .font(.subheadline.weight(.semibold))
+                        }
+
+                        if !release.body.isEmpty {
+                            Text(release.body)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(6)
+                        }
+
+                        HStack(spacing: 10) {
+                            Link(destination: release.htmlURL) {
+                                Label("前往发布页", systemImage: "safari")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glassProminent)
+
+                            if let ipaURL = release.ipaDownloadURL {
+                                Link(destination: ipaURL) {
+                                    Label("下载 IPA", systemImage: "arrow.down.circle")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.glass)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(.vertical, 4)
+
+                case .failed(let message):
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+
+                default:
+                    EmptyView()
+                }
+            } header: {
+                Text("开源仓库与更新")
+            } footer: {
+                Text("检查更新仅在你手动点击时请求 GitHub 公开仓库 Releases 接口，平时不会在后台联网。")
             }
 
             Section("说明") {
@@ -218,5 +348,89 @@ struct AboutShareView: View {
         .scrollContentBackground(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .navigationTitle("关于")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func checkForUpdates() async {
+        updateState = .checking
+        do {
+            let result = try await AppUpdateService.checkForUpdates()
+            switch result {
+            case .upToDate(_, let latestTag):
+                updateState = .upToDate(latestTag: latestTag)
+                AppLogger.shared.info("Update", "当前已是最新版本 (\(latestTag))")
+            case .updateAvailable(_, let release):
+                updateState = .updateAvailable(release)
+                AppLogger.shared.info("Update", "检测到新版本: \(release.tagName)")
+            case .noReleasesYet:
+                updateState = .noReleasesYet
+                AppLogger.shared.info("Update", "公开仓库尚未发布发行版本")
+            }
+        } catch {
+            let msg = error.localizedDescription
+            updateState = .failed(msg)
+            AppLogger.shared.warn("Update", "检查更新失败: \(msg)")
+        }
+    }
+}
+
+struct PrivacyPolicySheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    @State private var contentHeight: CGFloat = 320
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            privacyContent
+            ScrollView(.vertical) {
+                privacyContent
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(idealWidth: 420, maxWidth: 460)
+        .presentationDetents([.height(contentHeight)])
+        .presentationDragIndicator(appState.settings.agreedPrivacyPolicy ? .visible : .hidden)
+        .presentationSizing(.fitted)
+    }
+
+    private var privacyContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("隐私说明")
+                .font(.title2.bold())
+
+            Text("TorrDeck 尊重并保护用户隐私。所有下载服务器配置与登录凭证均仅保存在本地设备中，不会上传到任何服务器。Peer 归属地查询仅会将目标 IP 发送至第三方公共查询接口，用于展示归属地信息。")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("本应用不包含账号系统、订阅或任何付费功能，所有功能均可离线使用。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                appState.settings.agreedPrivacyPolicy = true
+                appState.saveSettings()
+                dismiss()
+            } label: {
+                Text("同意并继续")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.glassProminent)
+            .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 24)
+        .padding(.top, 24)
+        .padding(.bottom, 20)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            let rounded = ceil(newHeight)
+            if rounded > 0, abs(rounded - contentHeight) >= 1 {
+                contentHeight = rounded
+            }
+        }
     }
 }

@@ -285,6 +285,46 @@ enum ClipboardSniffMode: String, Codable, CaseIterable, Hashable, Sendable, Iden
     }
 }
 
+enum RedTorrentBadgeMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case off = "off"
+    case newOnly = "new_only"
+    case always = "always"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: "关闭（推荐）"
+        case .newOnly: "仅新增异常"
+        case .always: "始终显示总数"
+        }
+    }
+}
+
+enum TrackerBadgeCalculator {
+    static func tabBadgeCount(
+        mode: RedTorrentBadgeMode,
+        totalIssueCount: Int,
+        diagnosedIssueIDs: Set<String>,
+        acknowledgedIssueIDs: Set<String>,
+        hasAcknowledgedInSession: Bool,
+        persistedAcknowledgedCount: Int
+    ) -> Int {
+        guard totalIssueCount > 0 else { return 0 }
+        switch mode {
+        case .off:
+            return 0
+        case .always:
+            return totalIssueCount
+        case .newOnly:
+            if hasAcknowledgedInSession && !diagnosedIssueIDs.isEmpty {
+                return diagnosedIssueIDs.subtracting(acknowledgedIssueIDs).count
+            }
+            return max(0, totalIssueCount - max(0, persistedAcknowledgedCount))
+        }
+    }
+}
+
 struct GlobalSettings: Codable, Hashable, Sendable {
     var pollingIntervalSeconds: Double = 3.0
     var isHideAddress: Bool = false
@@ -325,6 +365,8 @@ struct GlobalSettings: Codable, Hashable, Sendable {
     var savedFilter: TorrentFilterState = TorrentFilterState()
     var clipboardSniffMode: ClipboardSniffMode = .silentBanner
     var ignoreMultiTrackerWarnings: Bool = true
+    var redTorrentBadgeMode: RedTorrentBadgeMode = .off
+    var acknowledgedRedTorrentCount: Int = 0
 
     init() {}
 
@@ -369,6 +411,8 @@ struct GlobalSettings: Codable, Hashable, Sendable {
         savedFilter = try c.decodeIfPresent(TorrentFilterState.self, forKey: .savedFilter) ?? TorrentFilterState()
         clipboardSniffMode = try c.decodeIfPresent(ClipboardSniffMode.self, forKey: .clipboardSniffMode) ?? .silentBanner
         ignoreMultiTrackerWarnings = try c.decodeIfPresent(Bool.self, forKey: .ignoreMultiTrackerWarnings) ?? true
+        redTorrentBadgeMode = try c.decodeIfPresent(RedTorrentBadgeMode.self, forKey: .redTorrentBadgeMode) ?? .off
+        acknowledgedRedTorrentCount = try c.decodeIfPresent(Int.self, forKey: .acknowledgedRedTorrentCount) ?? 0
     }
 
     var themeMode: AppThemeMode {

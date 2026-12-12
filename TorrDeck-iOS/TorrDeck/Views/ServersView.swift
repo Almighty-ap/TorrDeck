@@ -49,14 +49,11 @@ struct ServersView: View {
                             initiallyExpanded: appState.settings.displayGroupExpand,
                             isReordering: $isReorderingServer,
                             onSelect: { srv in
-                                appState.selectedServerID = srv.id
-                                appState.activeDestination = .torrents
-                                Task { await appState.refreshServer(srv, reset: true) }
+                                appState.openServerTorrents(srv)
                             },
                             onEdit: { srv in editingServer = srv },
                             onSettings: { srv in
-                                appState.selectedServerID = srv.id
-                                appState.activeDestination = .serverSettings
+                                appState.openServerSettings(for: srv)
                             },
                             onDelete: { srv in serverToDelete = srv },
                             onMoveStep: { srv, step in
@@ -79,14 +76,11 @@ struct ServersView: View {
                         coordinateSpaceName: "servers-flat-reorder",
                         isReordering: $isReorderingServer,
                         onSelect: { srv in
-                            appState.selectedServerID = srv.id
-                            appState.activeDestination = .torrents
-                            Task { await appState.refreshServer(srv, reset: true) }
+                            appState.openServerTorrents(srv)
                         },
                         onEdit: { srv in editingServer = srv },
                         onSettings: { srv in
-                            appState.selectedServerID = srv.id
-                            appState.activeDestination = .serverSettings
+                            appState.openServerSettings(for: srv)
                         },
                         onMoveStep: { srv, step in
                             withAnimation(.snappy(duration: 0.22)) {
@@ -108,6 +102,7 @@ struct ServersView: View {
         .scrollDisabled(isReorderingServer)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .navigationTitle("服务器管理")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if appState.activeServer?.type == .qbittorrent {
                 ToolbarItem(placement: .topBarTrailing) {

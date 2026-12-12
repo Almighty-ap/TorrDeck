@@ -62,6 +62,14 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+      - name: Read app version
+        id: version
+        run: |
+          APP_VERSION=$(awk -F'"' '/MARKETING_VERSION:/ {print $2; exit}' TorrDeck-iOS/project.yml)
+          test -n "$APP_VERSION"
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected app version: $APP_VERSION"
+
       - name: Package AltStore-compatible IPA
         working-directory: TorrDeck-iOS
         run: |
@@ -85,12 +93,12 @@ jobs:
           ls -la ipa_stage/Payload/TorrDeck.app
           ls -la ipa_stage/Payload/TorrDeck.app/PlugIns
           cd ipa_stage
-          zip -ry ../TorrDeck-v1.0.0-unsigned.ipa Payload
-          ls -lh ../TorrDeck-v1.0.0-unsigned.ipa
+          zip -ry "../TorrDeck-v${{ steps.version.outputs.app_version }}-unsigned.ipa" Payload
+          ls -lh "../TorrDeck-v${{ steps.version.outputs.app_version }}-unsigned.ipa"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TorrDeck-v1.0.0-unsigned-ipa
-          path: TorrDeck-iOS/TorrDeck-v1.0.0-unsigned.ipa
+          name: TorrDeck-v${{ steps.version.outputs.app_version }}-unsigned-ipa
+          path: TorrDeck-iOS/TorrDeck-v${{ steps.version.outputs.app_version }}-unsigned.ipa
           retention-days: 90

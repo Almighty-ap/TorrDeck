@@ -2,90 +2,93 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.horizontalSizeClass) private var sizeClass
 
-    @State private var compactPath: [String] = []
-    @State private var regularPath: [String] = []
+    private var tabSelectionBinding: Binding<AppTab> {
+        Binding(
+            get: { appState.navigation.selectedTab },
+            set: { newTab in
+                if newTab == appState.navigation.selectedTab {
+                    appState.popTabToRoot(newTab)
+                } else {
+                    appState.selectTab(newTab)
+                }
+            }
+        )
+    }
 
     var body: some View {
         @Bindable var state = appState
 
         ZStack {
-            if sizeClass == .regular {
-                NavigationSplitView {
-                    DrawerSidebarContent()
-                        .navigationTitle("TorrDeck")
-                        .navigationSplitViewColumnWidth(min: 260, ideal: 290, max: 330)
-                } detail: {
-                    NavigationStack(path: $regularPath) {
-                        destinationView(appState.activeDestination)
-                            .id(appState.activeDestination)
+            TabView(selection: tabSelectionBinding) {
+                Tab(AppTab.data.title, systemImage: AppTab.data.systemImage, value: AppTab.data) {
+                    NavigationStack(path: $state.navigation.dataPath) {
+                        OverviewDashboardView()
                             .background {
                                 AppBackgroundLayer(settings: appState.settings)
-                                    .backgroundExtensionEffect()
                             }
-                            .navigationDestination(for: String.self) { torrentID in
-                                TorrentDetailView(torrentID: torrentID)
+                            .navigationDestination(for: DataRoute.self) { route in
+                                dataDestinationView(route)
                             }
                     }
-                    .onChange(of: appState.activeDestination) { _, _ in
-                        regularPath.removeAll()
+                    .overlay(alignment: .bottom) {
+                        clipboardBannerOverlay(for: .data)
                     }
-                }
-                .navigationSplitViewStyle(.balanced)
-            } else {
-                NavigationStack(path: $compactPath) {
-                    destinationView(appState.activeDestination)
-                        .id(appState.activeDestination)
-                        .background {
-                            AppBackgroundLayer(settings: appState.settings)
-                        }
-                        .navigationDestination(for: String.self) { torrentID in
-                            TorrentDetailView(torrentID: torrentID)
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button {
-                                    appState.toggleDrawer()
-                                } label: {
-                                    Image(systemName: "sidebar.left")
-                                }
-                                .accessibilityLabel(appState.showDrawer ? "关闭侧边栏" : "打开侧边栏")
-                            }
-                        }
-                }
-                .onChange(of: appState.activeDestination) { _, _ in
-                    compactPath.removeAll()
                 }
 
-                DrawerOverlayView(
-                    isAtNavigationRoot: compactPath.isEmpty
-                )
-                .zIndex(10)
+                Tab(AppTab.tools.title, systemImage: AppTab.tools.systemImage, value: AppTab.tools) {
+                    NavigationStack(path: $state.navigation.toolsPath) {
+                        ToolsHubView()
+                            .background {
+                                AppBackgroundLayer(settings: appState.settings)
+                            }
+                            .navigationDestination(for: ToolsRoute.self) { route in
+                                toolsDestinationView(route)
+                            }
+                    }
+                    .overlay(alignment: .bottom) {
+                        clipboardBannerOverlay(for: .tools)
+                    }
+                }
+                .badge(appState.toolsTabBadgeCount)
+
+                Tab(AppTab.settings.title, systemImage: AppTab.settings.systemImage, value: AppTab.settings) {
+                    NavigationStack(path: $state.navigation.settingsPath) {
+                        SettingsHubView()
+                            .background {
+                                AppBackgroundLayer(settings: appState.settings)
+                            }
+                            .navigationDestination(for: SettingsRoute.self) { route in
+                                settingsDestinationView(route)
+                            }
+                    }
+                    .overlay(alignment: .bottom) {
+                        clipboardBannerOverlay(for: .settings)
+                    }
+                }
+
+                Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search, role: .search) {
+                    NavigationStack(path: $state.navigation.searchPath) {
+                        TorrentsDashboardView()
+                            .background {
+                                AppBackgroundLayer(settings: appState.settings)
+                            }
+                            .navigationDestination(for: DataRoute.self) { route in
+                                dataDestinationView(route)
+                            }
+                    }
+                    .searchable(text: $state.searchText, prompt: "搜索名称、Hash、Tracker、分类、路径")
+                    .overlay(alignment: .bottom) {
+                        clipboardBannerOverlay(for: .search)
+                    }
+                }
+                .hidden(!appState.navigation.showsSearchTab)
             }
+            .tabBarMinimizeBehavior(.onScrollDown)
+            .tabViewSearchActivation(.searchTabSelection)
 
             ToastOverlayView(toast: appState.activeToast)
                 .zIndex(20)
-        }
-        .overlay(alignment: .bottom) {
-            if let prompt = appState.pendingClipboardPrompt, !appState.showDrawer {
-                ClipboardSniffBannerView(
-                    prompt: prompt,
-                    onPasteStrings: { strings in
-                        appState.handleClipboardPastedText(strings.joined(separator: "\n"))
-                    },
-                    onAcceptDetected: { result in
-                        appState.acceptDetectedClipboard(result)
-                    },
-                    onDismiss: {
-                        appState.dismissClipboardPrompt()
-                    }
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, appState.isMultiSelectMode ? 84 : 16)
-                .frame(maxWidth: 480)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
         }
         .animation(.spring(duration: 0.3), value: appState.pendingClipboardPrompt != nil)
         .onGeometryChange(for: CGSize.self) { proxy in
@@ -93,31 +96,14 @@ struct RootView: View {
         } action: { newSize in
             guard newSize.width > 0, newSize.height > 0 else { return }
             appState.viewportSize = newSize
-            appState.isRegularLayout = (sizeClass == .regular)
         }
         .onChange(of: appState.selectedServerID) { _, _ in
-            regularPath.removeAll()
-            compactPath.removeAll()
+            appState.clearTorrentDetailsIfNeeded()
         }
-        .onChange(of: appState.navigationResetToken) { _, _ in
-            regularPath.removeAll()
-            compactPath.removeAll()
-        }
-        .onChange(of: appState.pendingDetailTorrentID) { _, newID in
-            guard let id = newID else { return }
-            appState.pendingDetailTorrentID = nil
-            if sizeClass == .regular {
-                if regularPath.last != id {
-                    regularPath.append(id)
-                }
-            } else {
-                if compactPath.last != id {
-                    compactPath.append(id)
-                }
+        .onChange(of: appState.navigation.isViewingTorrents) { _, isViewing in
+            if !isViewing, appState.isMultiSelectMode {
+                appState.exitMultiSelectMode()
             }
-        }
-        .onChange(of: sizeClass) { _, _ in
-            appState.closeDrawer()
         }
         .sheet(isPresented: $state.showAddTorrentSheet) {
             TorrentAddSheet()
@@ -132,28 +118,112 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func destinationView(_ destination: RootDestination) -> some View {
-        switch destination {
-        case .overview:
-            OverviewDashboardView()
+    private func dataDestinationView(_ route: DataRoute) -> some View {
+        switch route {
         case .torrents:
             TorrentsDashboardView()
-        case .trackerDiagnostics:
-            TrackerDiagnosticsView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        case .torrentDetail(let torrentID):
+            TorrentDetailView(torrentID: torrentID)
         case .servers:
             ServersView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
         case .serverSettings:
             ServerSettingView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func toolsDestinationView(_ route: ToolsRoute) -> some View {
+        switch route {
+        case .trackerDiagnostics:
+            TrackerDiagnosticsView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
         case .qbLogs:
             QbLogsView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
         case .appLogs:
             AppLogsView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        case .servers:
+            ServersView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        case .serverSettings:
+            ServerSettingView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func settingsDestinationView(_ route: SettingsRoute) -> some View {
+        switch route {
         case .theme:
             ThemeSettingsView()
-        case .settings:
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        case .appSettings:
             SettingsView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        case .servers:
+            ServersView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        case .serverSettings:
+            ServerSettingView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
         case .about:
             AboutShareView()
+                .background {
+                    AppBackgroundLayer(settings: appState.settings)
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func clipboardBannerOverlay(for tab: AppTab) -> some View {
+        if appState.navigation.selectedTab == tab,
+           let prompt = appState.pendingClipboardPrompt {
+            let bottomPadding: CGFloat = (tab == .data || tab == .search) && appState.isMultiSelectMode ? 156 : 12
+
+            ClipboardSniffBannerView(
+                prompt: prompt,
+                onPasteStrings: { strings in
+                    appState.handleClipboardPastedText(strings.joined(separator: "\n"))
+                },
+                onAcceptDetected: { result in
+                    appState.acceptDetectedClipboard(result)
+                },
+                onDismiss: {
+                    appState.dismissClipboardPrompt()
+                }
+            )
+            .padding(.horizontal, 14)
+            .padding(.bottom, bottomPadding)
+            .frame(maxWidth: 480)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 }
