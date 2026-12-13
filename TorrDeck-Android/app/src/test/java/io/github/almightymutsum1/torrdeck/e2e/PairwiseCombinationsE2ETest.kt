@@ -419,7 +419,10 @@ class PairwiseCombinationsE2ETest {
                 TorrentDetailScreen(appState = state, torrentId = t1.id, onBack = {})
             }
             composeRule.onNodeWithTag("detail_tab_2").performClick()
-            composeRule.waitForIdle()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodes(androidx.compose.ui.test.hasText("深圳市", substring = true))
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithText("深圳市", substring = true).assertIsDisplayed()
             composeRule.onNodeWithTag("ban_peer_button_223.5.5.5").performClick()
             composeRule.onNodeWithText("确认禁止").performClick()
