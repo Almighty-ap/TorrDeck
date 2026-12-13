@@ -557,14 +557,12 @@ class ScreenSnapshotGeneratorTest {
     @Config(sdk = [35], qualifiers = "w1024dp-h768dp-mdpi")
     fun generateTabletSplitSnapshots() {
         var darkMode by mutableStateOf(false)
-        var destMode by mutableStateOf(RootDestination.OVERVIEW)
         val lightState = buildRichAppState(dark = false)
         val darkState = buildRichAppState(dark = true)
         var capturedView: View? = null
 
         composeRule.setContent {
             val activeState = if (darkMode) darkState else lightState
-            activeState.selectDestination(destMode)
             capturedView = LocalView.current
             TorrDeckTheme(
                 themeMode = activeState.settings.themeMode,
@@ -587,8 +585,11 @@ class ScreenSnapshotGeneratorTest {
             Triple(true, RootDestination.TORRENTS, "split_torrents_tablet_dark.png")
         )
         combos.forEach { (isDark, dest, filename) ->
-            darkMode = isDark
-            destMode = dest
+            composeRule.runOnIdle {
+                darkMode = isDark
+                val targetState = if (isDark) darkState else lightState
+                targetState.selectDestination(dest)
+            }
             composeRule.waitForIdle()
             saveAndVerifyBitmap(capturedView!!, filename, minWidthPx = 1024, minHeightPx = 768)
         }
