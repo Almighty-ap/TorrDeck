@@ -1,0 +1,112 @@
+{
+  "exportedAt": "2026-12-06T17:55:00Z",
+  "savedGlobalData": {
+    "agreedPrivacyPolicy": true,
+    "backgroundAlpha": 0.35,
+    "backgroundCrop": {
+      "offsetX": 0.15,
+      "offsetY": -0.2,
+      "scale": 1.4
+    },
+    "backgroundMode": "glass",
+    "barChartReverseOrder": false,
+    "barChartSortFieldsIndex": 1,
+    "clipboardSniffMode": "auto",
+    "crossCalculation": true,
+    "customStatusOrder": [
+      { "isVisible": true, "key": "all" },
+      { "isVisible": true, "key": "downloading" },
+      { "isVisible": true, "key": "seeding" },
+      { "isVisible": false, "key": "paused" },
+      { "isVisible": true, "key": "active" },
+      { "isVisible": true, "key": "checking" },
+      { "isVisible": true, "key": "errored" }
+    ],
+    "customThemeModeIndex": 2,
+    "deleteDataIfNotCrossSeed": true,
+    "deleteDefaultCrossSeed": false,
+    "deleteDefaultFiles": false,
+    "displayBarChartTrackers": true,
+    "displayFilterSize": true,
+    "displayGroup": true,
+    "displayGroupExpand": true,
+    "displayGroupMode": 1,
+    "displayStatistical": true,
+    "displayTotalSpeed": true,
+    "drawerBackgroundAlpha": 0.85,
+    "drawerBackgroundCrop": {
+      "offsetX": 0.0,
+      "offsetY": 0.0,
+      "scale": 1.0
+    },
+    "hasCustomBackgroundImage": false,
+    "hasCustomDrawerBackgroundImage": false,
+    "ignoreMultiTrackerWarnings": false,
+    "isHideAddress": true,
+    "peerReverseOrder": true,
+    "peerSortIndex": 2,
+    "pollingIntervalSeconds": 5.0,
+    "reannounceBeforeDelete": true,
+    "savedFilter": {
+      "maxSizeMB": 5000.0,
+      "minSizeMB": 100.0,
+      "onlyTrackerIssues": false,
+      "selectedCategories": ["Movies"],
+      "selectedSavePaths": ["/downloads/movies"],
+      "selectedStates": ["downloading", "uploading"],
+      "selectedTags": ["4K"],
+      "selectedTrackers": ["tracker.example.org"]
+    },
+    "sortDescending": false,
+    "sortField": "size",
+    "themeAccentHex": "#30D158"
+  },
+  "savedServers": [
+    {
+      "allowInvalidTLS": true,
+      "customHeaders": [
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "isSensitive": true,
+          "key": "CF-Access-Client-Id",
+          "scope": "remoteOnly",
+          "value": "ios-secret-cf-id"
+        },
+        {
+          "id": "22222222-2222-2222-2222-222222222222",
+          "isSensitive": false,
+          "key": "X-Client-Tag",
+          "scope": "all",
+          "value": "torrdeck-ios"
+        }
+      ],
+      "group": "家用 NAS",
+      "id": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+      "isDefault": true,
+      "localURL": "http://192.168.1.10:8080",
+      "name": "Home-qB",
+      "password": "qb-ios-password",
+      "preferLocalURL": true,
+      "sortOrder": 0,
+      "type": "qb",
+      "url": "https://qb.example.com",
+      "username": "admin"
+    },
+    {
+      "allowInvalidTLS": false,
+      "customHeaders": [],
+      "group": "默认分组",
+      "id": "BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF",
+      "isDefault": false,
+      "localURL": "",
+      "name": "Seedbox-TR",
+      "password": "tr-ios-password",
+      "preferLocalURL": false,
+      "sortOrder": 1,
+      "type": "tr",
+      "url": "https://tr.example.com:9091",
+      "username": "rpcuser"
+    }
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,33 @@
+[
+  {
+    "group" : "",
+    "id" : "44444444-4444-4444-4444-444444444444",
+    "isDefault" : true,
+    "name" : "Legacy-Disk-qB",
+    "password" : "legacySecret123",
+    "sortOrder" : 0,
+    "type" : "qb",
+    "url" : "http://192.168.1.10:8080",
+    "username" : "admin"
+  },
+  {
+    "customHeaders" : [
+      {
+        "id" : "FFFFFFFF-1111-2222-3333-444444444444",
+        "isSensitive" : true,
+        "key" : "CF-Access-Client-Id",
+        "scope" : "remoteOnly",
+        "value" : "legacy-header-secret"
+      }
+    ],
+    "group" : "Seedbox",
+    "id" : "55555555-5555-5555-5555-555555555555",
+    "isDefault" : false,
+    "name" : "Legacy-Disk-TR",
+    "password" : "trPassword456",
+    "sortOrder" : 1,
+    "type" : "tr",
+    "url" : "https://tr.example.org",
+    "username" : "tradmin"
+  }
+]

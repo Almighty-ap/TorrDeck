@@ -1,0 +1,25 @@
+{
+  "exportedAt" : "2025-11-01T08:30:00Z",
+  "savedGlobalData" : {
+    "backgroundAlpha" : 0.3,
+    "backgroundMode" : "default",
+    "customThemeModeIndex" : 1,
+    "drawerBackgroundAlpha" : 0.35,
+    "pollingIntervalSeconds" : 7,
+    "themeAccentHex" : "#5E5CE6"
+  },
+  "savedServers" : [
+    {
+      "group" : "",
+      "id" : "33333333-3333-3333-3333-333333333333",
+      "isDefault" : true,
+      "name" : "Legacy-qB",
+      "password" : "legacy-plaintext-password",
+      "sortOrder" : 0,
+      "type" : "qb",
+      "url" : "http://192.168.1.50:8080/",
+      "username" : "legacyadmin"
+    }
+  ],
+  "version" : "0.9.0"
+}

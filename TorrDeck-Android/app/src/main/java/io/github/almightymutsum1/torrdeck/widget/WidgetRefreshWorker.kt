@@ -1,0 +1,200 @@
+package io.github.almightymutsum1.torrdeck.widget
+
+import android.content.Context
+import androidx.glance.GlanceId
+import androidx.glance.action.ActionParameters
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.action.ActionCallback
+import androidx.glance.appwidget.updateAll
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
+import io.github.almightymutsum1.torrdeck.core.engine.WidgetSnapshotBuilder
+import io.github.almightymutsum1.torrdeck.core.model.ServerConnectionState
+import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
+import io.github.almightymutsum1.torrdeck.core.model.TorrentItem
+import io.github.almightymutsum1.torrdeck.core.model.WidgetDashboardSnapshot
+import io.github.almightymutsum1.torrdeck.core.network.AndroidNetworkPathMonitor
+import io.github.almightymutsum1.torrdeck.core.network.DefaultTorrentClientFactory
+import io.github.almightymutsum1.torrdeck.core.network.NetworkPathProviding
+import io.github.almightymutsum1.torrdeck.core.network.TorrentClientFactory
+import io.github.almightymutsum1.torrdeck.core.security.AndroidKeystoreCredentialStore
+import io.github.almightymutsum1.torrdeck.core.security.InMemoryCredentialStore
+import io.github.almightymutsum1.torrdeck.core.security.KeyValueStorage
+import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
+import io.github.almightymutsum1.torrdeck.core.security.ServerCredentialStoring
+import io.github.almightymutsum1.torrdeck.core.security.WidgetDataStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import java.io.File
+import java.time.Instant
+
+object WidgetRefreshRunner {
+    suspend fun refreshHeadless(
+        storage: KeyValueStorage,
+        credentialStore: ServerCredentialStoring,
+        clientFactory: TorrentClientFactory,
+        networkPathProvider: NetworkPathProviding,
+        snapshotDirectory: File? = null,
+        snapshotStorage: KeyValueStorage? = null,
+        now: Instant = Instant.now()
+    ): WidgetDashboardSnapshot {
+        val servers = PersistenceService.loadServers(storage, credentialStore)
+        val settings = PersistenceService.loadGlobalSettings(storage)
+        if (servers.isEmpty()) {
+            val empty = WidgetSnapshotBuilder.buildSnapshot(
+                servers = emptyList(),
+                torrentsByServer = emptyMap(),
+                transferStateByServer = emptyMap(),
+                connectionStates = emptyMap(),
+                accentHex = settings.themeAccentHex,
+                now = now
+            )
+            WidgetDataStore.saveSnapshot(
+                snapshot = empty,
+                overrideDirectory = snapshotDirectory,
+                overrideStorage = snapshotStorage
+            )
+            return empty
+        }
+
+        val results = coroutineScope {
+            servers.map { srv ->
+                async {
+                    val client = clientFactory.create(srv, networkPathProvider)
+                    try {
+                        val res = client.syncMaindata(reset = true)
+                        Triple(
+                            srv.id,
+                            res.torrents to res.transferState,
+                            ServerConnectionState.Connected(res.version) as ServerConnectionState
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Triple(
+                            srv.id,
+                            emptyList<TorrentItem>() to ServerTransferState(),
+                            ServerConnectionState.Error(e.message ?: "同步失败") as ServerConnectionState
+                        )
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val torrentsByServer = mutableMapOf<String, List<TorrentItem>>()
+        val transferByServer = mutableMapOf<String, ServerTransferState>()
+        val connByServer = mutableMapOf<String, ServerConnectionState>()
+        for ((id, pair, conn) in results) {
+            torrentsByServer[id] = pair.first
+            transferByServer[id] = pair.second
+            connByServer[id] = conn
+        }
+
+        val snapshot = WidgetSnapshotBuilder.buildSnapshot(
+            servers = servers,
+            torrentsByServer = torrentsByServer,
+            transferStateByServer = transferByServer,
+            connectionStates = connByServer,
+            accentHex = settings.themeAccentHex,
+            now = now
+        )
+        WidgetDataStore.saveSnapshot(
+            snapshot = snapshot,
+            overrideDirectory = snapshotDirectory,
+            overrideStorage = snapshotStorage
+        )
+        return snapshot
+    }
+}
+
+class WidgetRefreshWorker(
+    context: Context,
+    params: WorkerParameters
+) : CoroutineWorker(context, params) {
+
+    override suspend fun doWork(): Result {
+        val appContext = applicationContext
+        val storage = PersistenceService.defaultStorage(appContext)
+        val creds: ServerCredentialStoring = try {
+            AndroidKeystoreCredentialStore(appContext)
+        } catch (_: Throwable) {
+            InMemoryCredentialStore()
+        }
+        val networkMonitor = AndroidNetworkPathMonitor(appContext)
+        return try {
+            val snapshot = WidgetRefreshRunner.refreshHeadless(
+                storage = storage,
+                credentialStore = creds,
+                clientFactory = DefaultTorrentClientFactory(),
+                networkPathProvider = networkMonitor
+            )
+            WidgetDataStore.saveSnapshot(appContext, snapshot)
+            TorrDeckOverviewWidget().updateAll(appContext)
+            TorrDeckServerWidget().updateAll(appContext)
+            AppLogger.shared.info("Widget", "后台刷新小组件成功 (${snapshot.onlineServerCount}/${snapshot.totalServerCount} 在线)")
+            Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.shared.error("Widget", "后台刷新小组件失败: ${e.message}")
+            Result.retry()
+        } finally {
+            networkMonitor.unregister()
+        }
+    }
+
+    companion object {
+        const val UNIQUE_WORK_NAME = "torrdeck_widget_refresh_work"
+
+        fun enqueueNow(context: Context) {
+            val request = OneTimeWorkRequestBuilder<WidgetRefreshWorker>().build()
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+        }
+    }
+}
+
+class WidgetRefreshActionCallback : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        try {
+            WidgetRefreshWorker.enqueueNow(context)
+        } catch (_: Throwable) {
+        }
+        try {
+            TorrDeckOverviewWidget().updateAll(context)
+            TorrDeckServerWidget().updateAll(context)
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+class WidgetCycleServerActionCallback : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        val appWidgetId = try {
+            GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
+        } catch (_: Throwable) {
+            0
+        }
+        if (appWidgetId > 0) {
+            WidgetServerPrefs.cycleToNextServer(context, appWidgetId)
+        }
+        try {
+            TorrDeckServerWidget().update(context, glanceId)
+        } catch (_: Throwable) {
+        }
+    }
+}

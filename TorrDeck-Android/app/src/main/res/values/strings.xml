@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TorrDeck</string>
+    <string name="widget_overview_name">全服速率总览</string>
+    <string name="widget_overview_description">实时查看总上传/下载速度、活跃种子数与各服务器连接状态。</string>
+    <string name="widget_server_name">单服务器状态</string>
+    <string name="widget_server_description">监控指定 qBittorrent 或 Transmission 服务器的速率、活跃种子与剩余空间。点击可切换或刷新服务器。</string>
+</resources>

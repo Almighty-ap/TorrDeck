@@ -1,0 +1,173 @@
+package io.github.almightymutsum1.torrdeck.ui.screens.tools
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
+import io.github.almightymutsum1.torrdeck.core.model.ServerType
+import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
+import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
+import io.github.almightymutsum1.torrdeck.ui.theme.HubRowLabel
+import io.github.almightymutsum1.torrdeck.ui.theme.HubSectionHeader
+import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
+import io.github.almightymutsum1.torrdeck.ui.theme.StethoscopeIcon
+import io.github.almightymutsum1.torrdeck.ui.theme.TorrDeckIcons
+import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
+
+@Composable
+fun ToolsHubScreen(
+    appState: AppState
+) {
+    val tokens = LocalTorrDeckTheme.current
+    val qbServers = appState.servers.filter { it.type == ServerType.QBITTORRENT }
+    val diagnosticCount = appState.trackerDiagnosticBadgeCount
+    val summary = appState.trackerDiagnosticSummary
+
+    val diagnosticsSubtitle = when {
+        appState.isScanningTrackers -> {
+            if (appState.trackerScanProgressTotal > 0) {
+                "扫描中 ${appState.trackerScanProgressCompleted}/${appState.trackerScanProgressTotal}"
+            } else {
+                "正在扫描 Tracker 状态"
+            }
+        }
+        summary != null -> {
+            if (summary.totalIssueCount == 0) {
+                "${summary.scannedTorrentsCount} 个种子全部健康"
+            } else {
+                "已扫 ${summary.scannedTorrentsCount} 个 · ${summary.totalIssueCount} 异常"
+            }
+        }
+        else -> "红种排查与一键急救"
+    }
+
+    val diagnosticsPillText = when {
+        diagnosticCount > 0 -> "$diagnosticCount 异常"
+        summary != null -> "健康"
+        else -> null
+    }
+    val diagnosticsPillTint = if (diagnosticCount > 0) tokens.red else tokens.uploadGreen
+
+    val serverCountSummary = if (appState.servers.isEmpty()) {
+        "未添加"
+    } else {
+        "${appState.connectedServerCount}/${appState.servers.size} 在线"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("screen_tools_hub")
+    ) {
+        GlassTopBar(title = "工具")
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item(key = "section_diagnostics") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HubSectionHeader(title = "诊断与排查")
+                    GlassContentCard(
+                        cornerRadius = 22.dp,
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        HubRowLabel(
+                            icon = StethoscopeIcon,
+                            iconTint = tokens.red,
+                            title = "红种与 Tracker 诊断",
+                            subtitle = diagnosticsSubtitle,
+                            statusPillText = diagnosticsPillText,
+                            statusPillTint = diagnosticsPillTint,
+                            onClick = { appState.openTrackerDiagnostics(serverID = null, autoScan = true) },
+                            modifier = Modifier.testTag("tools_hub_diagnostics_row")
+                        )
+                    }
+                }
+            }
+
+            item(key = "section_logs") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HubSectionHeader(title = "日志中心")
+                    GlassContentCard(
+                        cornerRadius = 22.dp,
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HubRowLabel(
+                                icon = TorrDeckIcons.Terminal,
+                                iconTint = tokens.indigo,
+                                title = "QB 实时日志",
+                                subtitle = if (qbServers.isEmpty()) "仅支持 qBittorrent" else "查看下载器实时日志",
+                                trailingText = if (qbServers.isEmpty()) null else "${qbServers.size} 台",
+                                onClick = { appState.openQbLogs() },
+                                modifier = Modifier.testTag("tools_hub_qb_logs_row")
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 62.dp),
+                                color = tokens.textPrimary.copy(alpha = 0.08f)
+                            )
+                            HubRowLabel(
+                                icon = TorrDeckIcons.FindInPage,
+                                iconTint = tokens.downloadBlue,
+                                title = "应用日志",
+                                subtitle = "客户端运行与请求记录",
+                                trailingText = "${AppLogger.shared.entries.size} 条",
+                                onClick = { appState.openAppLogs() },
+                                modifier = Modifier.testTag("tools_hub_app_logs_row")
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "section_ops") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HubSectionHeader(title = "服务器运维")
+                    GlassContentCard(
+                        cornerRadius = 22.dp,
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HubRowLabel(
+                                icon = TorrDeckIcons.Dns,
+                                iconTint = tokens.teal,
+                                title = "服务器管理",
+                                subtitle = "节点管理、排序与分类",
+                                trailingText = serverCountSummary,
+                                onClick = { appState.openServersManagement() },
+                                modifier = Modifier.testTag("tools_hub_servers_row")
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 62.dp),
+                                color = tokens.textPrimary.copy(alpha = 0.08f)
+                            )
+                            HubRowLabel(
+                                icon = TorrDeckIcons.Tune,
+                                iconTint = tokens.orange,
+                                title = "服务器设置",
+                                subtitle = "限速、路径与连接规则",
+                                trailingText = (appState.activeServer ?: appState.servers.firstOrNull())?.name,
+                                onClick = { appState.openServerSettings() },
+                                modifier = Modifier.testTag("tools_hub_server_settings_row")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

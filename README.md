@@ -6,12 +6,11 @@
 
 **本地优先、原生 Liquid Glass 设计的 qBittorrent & Transmission 远程管理客户端**
 
-专为 iPhone 与 iPad 打造 · 零第三方依赖 · 无账号无订阅
+专为 iOS / iPadOS 与 Android 打造 · 本地优先 · 无账号无订阅
 
-![Platform](https://img.shields.io/badge/Platform-iOS%2026.0%2B%20%7C%20iPadOS%2026.0%2B-0A84FF?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-iOS%2026%2B%20%7C%20Android%2010%2B-0A84FF?style=flat-square)
 ![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white)
-![UI](https://img.shields.io/badge/UI-SwiftUI%20Liquid%20Glass-5E5CE6?style=flat-square)
-![Dependencies](https://img.shields.io/badge/Dependencies-Zero-30D158?style=flat-square)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.0%20%7C%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)
 
 </div>
@@ -20,7 +19,7 @@
 
 ## 简介
 
-**TorrDeck** 是一款使用 **Swift 6** 与 **SwiftUI** 原生编写的 BitTorrent 远程管理应用，面向 **iOS 26 / iPadOS 26 Liquid Glass** 设计，同时支持 **qBittorrent** 与 **Transmission** 两大主流下载器。
+**TorrDeck** 是一款双端原生编写的 BitTorrent 远程管理应用（iOS 端采用 **Swift 6 / SwiftUI Liquid Glass**，Android 端采用 **Kotlin / Jetpack Compose + Material 3**），同时支持 **qBittorrent** 与 **Transmission** 两大主流下载器。
 
 无论你是在家里局域网管理 NAS 下载机，还是在外通过公网反代巡检数千个保种任务，TorrDeck 都力求提供流畅、安全且不打扰的原生体验——**所有服务器地址与凭证仅保存在你的设备本地，不包含任何账号体系、云端同步、广告或付费功能。**
 
@@ -72,7 +71,7 @@
 
 ### 5. 数据总览与桌面 / 锁屏小组件
 - **全服数据仪表盘**：汇总展示所有服务器的实时上传/下载速率、剩余空间、任务分布与按站点/状态维度的可视化图表。
-- **原生 WidgetKit 小组件**：内置「**全服速率总览**」与「**单服务器状态**」两款小组件，覆盖主屏（小/中/大号）与锁屏（圆形/矩形/行内），自适应 iOS 26 Liquid Glass 全彩/色调/透明外观；长按「单服务器状态」小组件可随时切换监控目标。
+- **双端原生小组件**：内置「**全服速率总览**」与「**单服务器状态**」两款小组件——iOS 端基于 WidgetKit 覆盖主屏（小/中/大号）与锁屏（圆形/矩形/行内），自适应 iOS 26 Liquid Glass 外观；Android 端基于 Jetpack Glance 提供多尺寸桌面小组件与单机目标切换。
 
 ### 6. 快捷添加与系统集成
 - **剪贴板智能嗅探**：自动识别 `magnet://` 磁力链、独立 InfoHash（40 位 Hex / 32 位 Base32 自动转为磁力链）与 `.torrent` 直链；支持「静默胶囊」（通过系统 `PasteButton` 避免弹窗打扰）与「自动解析」两种模式。
@@ -80,7 +79,7 @@
 - **完整添加选项**：添加时可配置保存路径、分类、标签、暂停添加、跳过校验、AutoTMM、顺序下载、首尾块优先与单种限速。
 
 ### 7. Liquid Glass 界面与个性化
-- **原生底部栏与同排搜索**：采用 iOS 26 原生三栏底部导航（数据 / 工具 / 设置，滚动自动收起），种子列表页在底部栏同排提供独立液态玻璃搜索按钮，点击原地展开实时检索；底部栏红种角标支持「关闭 / 仅新增异常 / 始终显示」三档策略。
+- **原生底部栏与快捷搜索**：双端统一采用三栏主导航（数据 / 工具 / 设置）：iOS 端为 iOS 26 原生悬浮底栏（滚动自动收起）与同排独立玻璃搜索按钮；Android 端在手机上采用 Material 3 贴底 `NavigationBar`、平板上切换左侧 `NavigationRail`，并在种子列表顶栏支持内联展开搜索；红种角标统一支持「关闭 / 仅新增异常 / 始终显示」三档策略。
 - **深度外观定制**：支持浅色 / 深色 / 跟随系统、预设与自定义主题强调色、主背景壁纸裁剪与不透明度调节，并尊重系统「降低透明度」无障碍设置。
 - **配置备份、日志与更新检查**：支持 JSON 格式「完整备份（含密码与敏感头）」与「脱敏备份（不含敏感信息）」导入导出；内置应用运行日志（最多保留 500 条，敏感凭证自动脱敏），并在关于页提供公开仓库入口与手动检查新版本发行版。
 
@@ -110,7 +109,8 @@
 
 ## 系统要求
 
-- **运行设备**：iPhone 或 iPad，需 **iOS 26.0 / iPadOS 26.0** 及以上系统
+- **iOS / iPadOS**：iPhone 或 iPad，需 **iOS 26.0 / iPadOS 26.0** 及以上系统
+- **Android**：Android 手机或平板，需 **Android 10（API 29）** 及以上系统
 - **下载器服务端**：
   - qBittorrent（启用 WebUI，支持 API v2）
   - Transmission（启用 RPC）
@@ -119,13 +119,24 @@
 
 ## 安装方式
 
+### Android 安装
+1. 在本仓库的 **Releases**（或 GitHub Actions 的 **Build & Package TorrDeck Android** 构建产物）中下载最新的 `TorrDeck-*-android.apk` 直接安装（经 R8 精细裁剪 + 本地矢量图标 + DEX 压缩，Release APK 体积约 3.5 MB）。
+2. 从源码构建（需 JDK 21 与 Android SDK 35）：
+   ```bash
+   cd TorrDeck-Android
+   ./gradlew testDebugUnitTest assembleRelease
+   ```
+   仓库内置的 GitHub Actions 工作流 [.github/workflows/build-apk.yml](.github/workflows/build-apk.yml) 会在 `ubuntu-latest` Runner 上自动执行单测并构建 Release `.apk`。
+
+### iOS 安装
+
 TorrDeck 当前不提供 App Store 分发，可通过以下方式安装到 iPhone / iPad：
 
-### 方式一：下载无签名 IPA 自签安装（推荐）
+#### 方式一：下载无签名 IPA 自签安装（推荐）
 1. 在本仓库的 **Releases**（或 GitHub Actions 的 **Build & Package TorrDeck iOS** 构建产物）中下载最新的 `TorrDeck-*-unsigned.ipa`。
 2. 使用 **AltStore**、**SideStore** 或其他 iOS 自签工具导入并签名安装。
 
-### 方式二：从源码自行编译安装
+#### 方式二：从源码自行编译安装
 需准备运行 **macOS** 与 **Xcode 26** 的开发机，以及 [XcodeGen](https://github.com/yonaskolb/XcodeGen)：
 
 ```bash
@@ -180,6 +191,16 @@ TorrDeck-iOS/
 ├── TorrDeckWidget/          # 主屏与锁屏小组件（WidgetKit / AppIntents）
 ├── TorrDeckShared/          # 主应用与小组件共享模型及数据容器
 └── TorrDeckTests/           # 引擎逻辑与协议客户端单元测试
+
+TorrDeck-Android/
+├── app/
+│   ├── build.gradle.kts     # Compose / Material 3 / R8 / DEX 压缩与签名配置
+│   ├── proguard-rules.pro   # 精简 R8 规则（依赖各 AAR consumer rules）
+│   └── src/main/java/.../
+│       ├── core/            # 模型、双协议客户端、路由、诊断与筛选引擎、Keystore 持久化
+│       ├── ui/              # M3 自适应导航壳、本地矢量图标、仪表盘/种子/工具/设置界面
+│       └── widget/          # Jetpack Glance 桌面小组件与 WorkManager 刷新
+└── app/src/test/            # JVM 单元测试与 Compose/Robolectric UI 测试
 ```
 
 ---
@@ -187,7 +208,7 @@ TorrDeck-iOS/
 ## 隐私与安全
 
 - **本地优先**：所有服务器配置、应用设置与自定义壁纸均仅保存在你的设备本地，不上传至任何第三方服务器。
-- **Keychain 加密存储**：服务器登录密码与标记为敏感的自定义 HTTP 请求头均使用 iOS 系统 **Keychain**（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`）加密存储，不会写入运行日志。
+- **系统级加密存储**：服务器登录密码与标记为敏感的自定义 HTTP 请求头在 iOS 端使用系统 **Keychain**（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），在 Android 端使用 **Android Keystore + EncryptedSharedPreferences** 加密存储，均不会写入运行日志。
 - **备份安全提示**：导出的「完整备份」JSON 文件包含明文密码与敏感请求头，请妥善保管；跨设备分享配置结构时建议使用「脱敏导出」。
 - **Peer 归属地第三方接口说明**：在种子详情页查看 Peer 归属地时，应用仅会将目标公网 Peer 的 IP 地址发送至第三方公共查询接口（主接口 `ip9.com.cn`，失败时回退 `api.vv1234.cn`）以展示归属地信息；局域网与回环地址仅在本地识别，不对外发送。
 - **手动版本检查说明**：在关于页点击「检查更新」时，应用才会向 GitHub 公开仓库 Releases 接口发起只读查询以比对最新版本号，平时不会在后台自动联网。
@@ -198,9 +219,10 @@ TorrDeck-iOS/
 ## 反馈与贡献
 
 欢迎提交 Issue 反馈问题或提出功能建议，也欢迎直接发起 Pull Request。贡献代码前请确保：
-- 保持 **零第三方运行时依赖** 与 **Swift 6 严格并发** 编译通过；
-- 修改工程结构请同步更新 `TorrDeck-iOS/project.yml`（不要提交自动生成的 `*.xcodeproj`）；
-- 为纯逻辑改动补充对应的 `TorrDeckTests` 单元测试。
+- **iOS 端**：保持 **零第三方运行时依赖** 与 **Swift 6 严格并发** 编译通过；修改工程结构请同步更新 `TorrDeck-iOS/project.yml`（不要提交自动生成的 `*.xcodeproj`），并为纯逻辑改动补充 `TorrDeckTests` 单元测试。
+- **Android 端**：保持目标平台（API 29+）编译通过；新增图标统一按需提取至 `TorrDeckIcons.kt`（不重新引入全量 `material-icons-extended`），并为引擎或界面改动补充或更新 `app/src/test` 单元测试。
+
+版本变更记录请参阅 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

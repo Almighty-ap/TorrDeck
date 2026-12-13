@@ -1,0 +1,41 @@
+{
+  "exportedAt": "2026-12-06T17:55:00Z",
+  "savedGlobalData": {
+    "backgroundMode": "solid",
+    "clipboardSniffMode": "silent",
+    "drawerBackgroundAlpha": 0.35,
+    "pollingIntervalSeconds": 4.0,
+    "themeAccentHex": "#5E5CE6"
+  },
+  "savedServers": [
+    {
+      "allowInvalidTLS": true,
+      "customHeaders": [
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "isSensitive": true,
+          "key": "Authorization",
+          "scope": "remoteOnly",
+          "value": ""
+        },
+        {
+          "id": "22222222-2222-2222-2222-222222222222",
+          "isSensitive": false,
+          "key": "X-Client-Tag",
+          "scope": "localOnly",
+          "value": "lan-client"
+        }
+      ],
+      "group": "",
+      "id": "CCCCCCCC-DDDD-EEEE-FFFF-111111111111",
+      "isDefault": true,
+      "name": "Sanitized-NAS",
+      "password": "",
+      "sortOrder": 0,
+      "type": "qb",
+      "url": "https://sanitized.example.com",
+      "username": "admin"
+    }
+  ],
+  "version": "1.0.0"
+}
