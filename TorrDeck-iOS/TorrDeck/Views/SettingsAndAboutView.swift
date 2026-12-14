@@ -159,37 +159,29 @@ struct SettingsView: View {
                 appState.showToast("导出备份失败: \(err.localizedDescription)", isError: true)
             }
         }
-        .fileImporter(
+        .documentCopyImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.json],
             allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let data = try Data(contentsOf: url)
-                    let archive = try PersistenceService.importBackupData(data)
-                    PersistenceService.saveServers(archive.savedServers)
-                    PersistenceService.saveGlobalSettings(archive.savedGlobalData)
-                    appState.servers = PersistenceService.loadServers()
-                    appState.settings = archive.savedGlobalData
-                    if let first = archive.savedServers.first(where: \.isDefault) ?? archive.savedServers.first {
-                        appState.selectedServerID = first.id
-                    }
-                    appState.syncWidgetSnapshot(forceReload: true)
-                    AppLogger.shared.info("Backup", "恢复配置备份成功，已恢复 \(archive.savedServers.count) 台服务器")
-                    appState.showToast("恢复配置文件成功, 已恢复服务器: \(archive.savedServers.count) 台")
-                    Task { await appState.refreshAllServers(reset: true) }
-                } catch {
-                    AppLogger.shared.error("Backup", "恢复配置备份失败: \(error.localizedDescription)")
-                    appState.showToast("恢复配置文件失败: \(error.localizedDescription)", isError: true)
+        ) { urls in
+            guard let url = urls.first else { return }
+            do {
+                let data = try DocumentCopyImportHelper.readDataAndCleanupTemporaryCopy(from: url)
+                let archive = try PersistenceService.importBackupData(data)
+                PersistenceService.saveServers(archive.savedServers)
+                PersistenceService.saveGlobalSettings(archive.savedGlobalData)
+                appState.servers = PersistenceService.loadServers()
+                appState.settings = archive.savedGlobalData
+                if let first = archive.savedServers.first(where: \.isDefault) ?? archive.savedServers.first {
+                    appState.selectedServerID = first.id
                 }
-            case .failure(let err):
-                AppLogger.shared.error("Backup", "读取备份文件出错: \(err.localizedDescription)")
-                appState.showToast("读取备份文件出错: \(err.localizedDescription)", isError: true)
+                appState.syncWidgetSnapshot(forceReload: true)
+                AppLogger.shared.info("Backup", "恢复配置备份成功，已恢复 \(archive.savedServers.count) 台服务器")
+                appState.showToast("恢复配置文件成功, 已恢复服务器: \(archive.savedServers.count) 台")
+                Task { await appState.refreshAllServers(reset: true) }
+            } catch {
+                AppLogger.shared.error("Backup", "恢复配置备份失败: \(error.localizedDescription)")
+                appState.showToast("恢复配置文件失败: \(error.localizedDescription)", isError: true)
             }
         }
     }

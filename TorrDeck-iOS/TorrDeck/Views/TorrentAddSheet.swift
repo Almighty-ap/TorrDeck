@@ -150,19 +150,25 @@ struct TorrentAddSheet: View {
                     .disabled(isSubmitting || appState.servers.isEmpty)
                 }
             }
-            .fileImporter(
+            .documentCopyImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
                 allowsMultipleSelection: true
-            ) { result in
-                if case .success(let urls) = result {
-                    for url in urls {
-                        let scoped = url.startAccessingSecurityScopedResource()
-                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        if let data = try? Data(contentsOf: url) {
-                            torrentFiles.append((url.lastPathComponent, data))
-                        }
+            ) { urls in
+                var failedCount = 0
+                var lastErrorMessage = ""
+                for url in urls {
+                    do {
+                        let data = try DocumentCopyImportHelper.readDataAndCleanupTemporaryCopy(from: url)
+                        torrentFiles.append((url.lastPathComponent, data))
+                    } catch {
+                        failedCount += 1
+                        lastErrorMessage = error.localizedDescription
+                        AppLogger.shared.error("AddTorrent", "读取种子文件失败 (\(url.lastPathComponent)): \(error.localizedDescription)")
                     }
+                }
+                if failedCount > 0 {
+                    appState.showToast("读取 \(failedCount) 个种子文件失败: \(lastErrorMessage)", isError: true)
                 }
             }
             .onAppear {

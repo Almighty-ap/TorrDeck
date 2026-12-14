@@ -1331,6 +1331,49 @@ final class EngineTests: XCTestCase {
             .upToDate(currentVersion: "1.2.0", latestTag: "v1.2.0")
         )
     }
+
+    func testDocumentCopyImportHelperReadsAndCleansTemporaryCopy() throws {
+        let fm = FileManager.default
+        let sandboxRoot = fm.temporaryDirectory.appendingPathComponent("TorrDeckImportTest-\(UUID().uuidString)", isDirectory: true)
+        let fakeTempDir = sandboxRoot.appendingPathComponent("tmp", isDirectory: true)
+        let fakeTempInbox = fakeTempDir.appendingPathComponent("io.github.almightymutsum1.torrdeck-Inbox", isDirectory: true)
+        let siblingExternalDir = sandboxRoot.appendingPathComponent("tmp-external", isDirectory: true)
+
+        try fm.createDirectory(at: fakeTempInbox, withIntermediateDirectories: true)
+        try fm.createDirectory(at: siblingExternalDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandboxRoot) }
+
+        // 1. Copy inside temporary inbox is read and cleaned up immediately
+        let tempCopyURL = fakeTempInbox.appendingPathComponent("TorrDeck-serversBackup.json")
+        let expectedBackup = Data("{\"version\":\"1.0.0\"}".utf8)
+        try expectedBackup.write(to: tempCopyURL)
+
+        XCTAssertTrue(DocumentCopyImportHelper.isInsideTemporaryDirectory(tempCopyURL, temporaryDirectory: fakeTempDir))
+        XCTAssertFalse(DocumentCopyImportHelper.isInsideTemporaryDirectory(fakeTempDir, temporaryDirectory: fakeTempDir))
+
+        let loadedTemp = try DocumentCopyImportHelper.readDataAndCleanupTemporaryCopy(
+            from: tempCopyURL,
+            temporaryDirectory: fakeTempDir,
+            fileManager: fm
+        )
+        XCTAssertEqual(loadedTemp, expectedBackup)
+        XCTAssertFalse(fm.fileExists(atPath: tempCopyURL.path))
+
+        // 2. Sibling directory sharing the same string prefix must NOT be treated as temporary or deleted
+        let externalFileURL = siblingExternalDir.appendingPathComponent("sample.torrent")
+        let expectedTorrent = Data("d8:announce10:http://a.be".utf8)
+        try expectedTorrent.write(to: externalFileURL)
+
+        XCTAssertFalse(DocumentCopyImportHelper.isInsideTemporaryDirectory(externalFileURL, temporaryDirectory: fakeTempDir))
+
+        let loadedExternal = try DocumentCopyImportHelper.readDataAndCleanupTemporaryCopy(
+            from: externalFileURL,
+            temporaryDirectory: fakeTempDir,
+            fileManager: fm
+        )
+        XCTAssertEqual(loadedExternal, expectedTorrent)
+        XCTAssertTrue(fm.fileExists(atPath: externalFileURL.path))
+    }
 }
 
 private final class InMemoryCredentialStore: ServerCredentialStoring, @unchecked Sendable {
