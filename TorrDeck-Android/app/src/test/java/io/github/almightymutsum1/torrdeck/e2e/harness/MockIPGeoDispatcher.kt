@@ -7,28 +7,28 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * MockWebServer dispatcher simulating ip9.com.cn primary IP geolocation
- * and api.vv1234.cn fallback endpoints completely offline.
+ * and ipwho.is fallback endpoints completely offline.
  */
 class MockIPGeoDispatcher : Dispatcher() {
     var ip9HttpCode: Int = 200
-    var vv1234HttpCode: Int = 200
+    var ipWhoisHttpCode: Int = 200
     var ip9EmptyData: Boolean = false
     var ip9MalformedJson: Boolean = false
-    var vv1234MalformedJson: Boolean = false
+    var ipWhoisMalformedJson: Boolean = false
 
     val ip9RequestCount = AtomicInteger(0)
-    val vv1234RequestCount = AtomicInteger(0)
+    val ipWhoisRequestCount = AtomicInteger(0)
 
     var ip9ResponseBody: String =
         """{"ret":200,"data":{"country":"中国","prov":"江苏","city":"南京市","isp":"电信"}}"""
 
-    var vv1234ResponseBody: String =
-        """{"data":{"guo":"中国","province":"广东","city":"深圳市","isp":"联通"}}"""
+    var ipWhoisResponseBody: String =
+        """{"ip":"223.5.5.5","success":true,"country":"中国","region":"广东","city":"深圳市","connection":{"isp":"联通"}}"""
 
     override fun dispatch(request: RecordedRequest): MockResponse {
         val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
-        return when (url.encodedPath) {
-            "/get" -> {
+        return when {
+            url.encodedPath == "/get" -> {
                 ip9RequestCount.incrementAndGet()
                 if (ip9HttpCode != 200) {
                     MockResponse().setResponseCode(ip9HttpCode).setBody("Upstream Error")
@@ -43,14 +43,14 @@ class MockIPGeoDispatcher : Dispatcher() {
                 }
             }
 
-            "/ip/api.php" -> {
-                vv1234RequestCount.incrementAndGet()
-                if (vv1234HttpCode != 200) {
-                    MockResponse().setResponseCode(vv1234HttpCode).setBody("Upstream Error")
-                } else if (vv1234MalformedJson) {
+            url.encodedPath.startsWith("/ipwhois/") || url.queryParameter("lang") == "zh-CN" -> {
+                ipWhoisRequestCount.incrementAndGet()
+                if (ipWhoisHttpCode != 200) {
+                    MockResponse().setResponseCode(ipWhoisHttpCode).setBody("Upstream Error")
+                } else if (ipWhoisMalformedJson) {
                     MockResponse().setResponseCode(200).setBody("{invalid-json")
                 } else {
-                    MockResponse().setResponseCode(200).setBody(vv1234ResponseBody)
+                    MockResponse().setResponseCode(200).setBody(ipWhoisResponseBody)
                 }
             }
 

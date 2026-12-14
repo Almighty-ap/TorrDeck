@@ -18,7 +18,7 @@ class IPGeoServiceE2ETest {
     private fun makeService(mock: MockWebServer): IPGeoService = IPGeoService(
         httpClient = DefaultTorrentClientFactory.defaultTorrDeckHttpClient(),
         ip9BaseUrl = mock.url("/get").toString(),
-        vv1234BaseUrl = mock.url("/ip/api.php").toString()
+        ipWhoisBaseUrl = mock.url("/ipwhois").toString()
     )
 
     @Test
@@ -39,7 +39,7 @@ class IPGeoServiceE2ETest {
     }
 
     @Test
-    fun f09_t1_02_ipGeoFallsBackToVv1234WhenIp9Fails() = runTest {
+    fun f09_t1_02_ipGeoFallsBackToIpWhoisWhenIp9Fails() = runTest {
         val disp = MockIPGeoDispatcher().apply {
             ip9HttpCode = 503
         }
@@ -51,7 +51,7 @@ class IPGeoServiceE2ETest {
             assertEquals("广东", info.province)
             assertEquals("深圳市", info.city)
             assertEquals("联通", info.isp)
-            assertEquals("api.vv1234.cn", info.source)
+            assertEquals("ipwho.is", info.source)
         } finally {
             mock.shutdown()
         }
@@ -130,7 +130,7 @@ class IPGeoServiceE2ETest {
     fun f09_t2_02_ipGeoBothProvidersReturn500OrInvalidJsonReturnsNilGracefully() = runTest {
         val disp = MockIPGeoDispatcher().apply {
             ip9HttpCode = 500
-            vv1234HttpCode = 500
+            ipWhoisHttpCode = 500
         }
         val mock = MockWebServer().apply { dispatcher = disp; start() }
         try {
@@ -139,12 +139,12 @@ class IPGeoServiceE2ETest {
 
             // Does not poison cache permanently when providers recover
             disp.ip9HttpCode = 200
-            disp.vv1234HttpCode = 200
+            disp.ipWhoisHttpCode = 200
             assertNotNull(svc.lookup("8.8.4.4"))
 
             // Malformed JSON on both returns null cleanly
             disp.ip9MalformedJson = true
-            disp.vv1234MalformedJson = true
+            disp.ipWhoisMalformedJson = true
             assertNull(svc.lookup("1.1.1.1"))
         } finally {
             mock.shutdown()
@@ -160,9 +160,9 @@ class IPGeoServiceE2ETest {
         try {
             val svc = makeService(mock)
             val info = svc.lookup("9.9.9.9")!!
-            assertEquals("api.vv1234.cn", info.source)
+            assertEquals("ipwho.is", info.source)
             assertEquals(1, disp.ip9RequestCount.get())
-            assertEquals(1, disp.vv1234RequestCount.get())
+            assertEquals(1, disp.ipWhoisRequestCount.get())
         } finally {
             mock.shutdown()
         }
@@ -172,7 +172,7 @@ class IPGeoServiceE2ETest {
     fun f09_t2_04_ipGeoEmptyOrInvalidIpReturnsNilWithoutNetwork() = runTest {
         val disp = MockIPGeoDispatcher().apply {
             ip9EmptyData = true
-            vv1234HttpCode = 404
+            ipWhoisHttpCode = 404
         }
         val mock = MockWebServer().apply { dispatcher = disp; start() }
         try {

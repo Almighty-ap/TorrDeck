@@ -74,13 +74,13 @@ fun PrivacyPolicySheet(
                 )
 
                 Text(
-                    text = "TorrDeck 尊重并保护用户隐私。所有下载服务器配置与登录凭证均仅保存在本地设备中，不会上传到任何服务器。Peer 归属地查询仅会将目标 IP 发送至第三方公共查询接口，用于展示归属地信息。",
+                    text = "服务器地址、账号密码和自定义请求头只保存在本机，不会上传到任何服务器。查看 Peer 归属地时，仅会把公网 IP 发给第三方公共接口，内网地址只在本地识别。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.textSecondary
                 )
 
                 Text(
-                    text = "本应用不包含账号系统、订阅或任何付费功能，所有功能均可离线使用。",
+                    text = "应用不含账号系统、统计埋点、广告或任何付费功能。",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.textSecondary
                 )

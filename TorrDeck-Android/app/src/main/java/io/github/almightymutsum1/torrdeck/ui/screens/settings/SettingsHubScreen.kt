@@ -164,7 +164,7 @@ fun SettingsHubScreen(
                             icon = TorrDeckIcons.Dns,
                             iconTint = tokens.teal,
                             title = "服务器管理",
-                            subtitle = "管理下载器连接节点",
+                            subtitle = "添加、编辑或排序服务器",
                             trailingText = "${appState.servers.size} 台",
                             onClick = { appState.openServersManagement() },
                             modifier = Modifier.testTag("settings_hub_servers_row")

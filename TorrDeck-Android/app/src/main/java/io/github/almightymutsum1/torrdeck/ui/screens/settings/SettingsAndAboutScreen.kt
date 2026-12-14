@@ -308,7 +308,7 @@ fun SettingsScreen(
                         }
                     }
                     Text(
-                        text = "日常保种中少量红种难以避免，默认关闭底部栏红点以免长期干扰；设为「仅新增异常」时，进入红种诊断即标记已阅，仅出现新增红种时提示。",
+                        text = "保种时偶发少量红种很常见，默认不显示底栏角标。设为「仅新增异常」时，打开一次诊断页即清零，之后有新增异常再提醒。",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
@@ -319,7 +319,7 @@ fun SettingsScreen(
             GlassContentCard(cornerRadius = 20.dp, modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "剪贴板智能嗅探",
+                        text = "剪贴板嗅探",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = tokens.textPrimary
                     )
@@ -361,7 +361,7 @@ fun SettingsScreen(
                         }
                     }
                     Text(
-                        text = "「静默胶囊」会在底部显示粘贴胶囊，回到前台不触发系统读取剪贴板提示；「自动解析」会在回到前台检测到磁力链、InfoHash 或种子时直接呼出添加种子页面。",
+                        text = "「静默胶囊」在底部显示粘贴提示条，切回应用不弹系统剪贴板提醒；「自动解析」检测到磁力链、InfoHash 或种子链接时直接打开添加页。",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
@@ -387,7 +387,7 @@ fun SettingsScreen(
                         }
                     )
                     Text(
-                        text = "支持添加「全服速率总览」与「单服务器状态」桌面小组件，自动适配主题强调色；在「单服务器状态」小组件可切换监控目标。",
+                        text = "可在桌面添加「全服速率总览」和「单服务器状态」小组件；点击「单服务器状态」可切换或刷新服务器。",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
@@ -434,7 +434,7 @@ fun SettingsScreen(
                         }
                     )
                     Text(
-                        text = "完整备份 JSON 含明文服务器密码与敏感请求头，请妥善保管；跨设备共享结构时可使用脱敏导出。",
+                        text = "完整备份包含明文密码和敏感请求头，注意保管；只导出配置结构时请用脱敏导出。",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
@@ -743,7 +743,7 @@ fun AboutScreen(
                     }
 
                     Text(
-                        text = "检查更新仅在你手动点击时请求 GitHub 公开仓库 Releases 接口，平时不会在后台联网。",
+                        text = "仅在点击检查更新时访问 GitHub Releases，平时不会后台联网。",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
@@ -758,12 +758,12 @@ fun AboutScreen(
                         color = tokens.textPrimary
                     )
                     Text(
-                        text = "TorrDeck 是一个本地优先的 qBittorrent 与 Transmission 远程管理客户端，所有服务器配置与凭证仅保存在本机。",
+                        text = "用于远程管理 qBittorrent 和 Transmission，服务器配置和密码只保存在本地设备。",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary
                     )
                     Text(
-                        text = "当前版本不包含账号系统、订阅或任何付费功能。",
+                        text = "无账号系统、无广告、无订阅或付费功能。",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary
                     )

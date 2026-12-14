@@ -205,7 +205,7 @@ class TorrentDetailE2ETest {
         try {
             ip9Mock.dispatcher = MockIPGeoDispatcher()
             val httpClient = DualRouteTestServerPair.offlineRoutingClient(
-                routes = mapOf("ip9.com.cn" to ip9Mock, "api.vv1234.cn" to vvMock)
+                routes = mapOf("ip9.com.cn" to ip9Mock, "ipwho.is" to vvMock)
             )
             val geoSvc = IPGeoService(httpClient = httpClient)
 

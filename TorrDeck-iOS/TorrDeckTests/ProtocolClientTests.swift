@@ -197,6 +197,18 @@ final class ProtocolClientTests: XCTestCase {
         let parsed9 = IPGeoService.parseIp9Response(ip: "1.2.3.4", data: ip9Data)
         XCTAssertEqual(parsed9?.country, "中国")
         XCTAssertEqual(parsed9?.isp, "电信")
+        XCTAssertEqual(parsed9?.source, "ip9.com.cn")
+
+        let ipWhoisData = #"{"ip":"114.114.114.114","success":true,"country":"中国","region":"江苏省","city":"南京","connection":{"isp":"Zenlayer Inc","org":"NanJing XinFeng"}}"#.data(using: .utf8)!
+        let parsedWhois = IPGeoService.parseIpWhoisResponse(ip: "114.114.114.114", data: ipWhoisData)
+        XCTAssertEqual(parsedWhois?.country, "中国")
+        XCTAssertEqual(parsedWhois?.province, "江苏省")
+        XCTAssertEqual(parsedWhois?.city, "南京")
+        XCTAssertEqual(parsedWhois?.isp, "Zenlayer Inc")
+        XCTAssertEqual(parsedWhois?.source, "ipwho.is")
+
+        let ipWhoisFail = #"{"ip":"invalid","success":false,"message":"Invalid IP address"}"#.data(using: .utf8)!
+        XCTAssertNil(IPGeoService.parseIpWhoisResponse(ip: "invalid", data: ipWhoisFail))
     }
 
     func testQBittorrentDualURLFailoverAndScopedCustomHeaders() async throws {

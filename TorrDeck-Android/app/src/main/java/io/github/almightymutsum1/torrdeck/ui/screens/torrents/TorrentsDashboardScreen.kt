@@ -844,15 +844,15 @@ private fun TrackerDiagnosticsBannerCard(appState: AppState) {
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "按红种原因聚合诊断与急救",
+                    text = "红种与 Tracker 异常诊断",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                     color = tokens.textPrimary
                 )
                 Text(
                     text = if (suspected > 0) {
-                        "检测到 $suspected 个疑似红种/报错任务，支持按原因聚合、换 Passkey 与辅种安全清理"
+                        "有 $suspected 个任务疑似红种或报错，点此排查原因并批量处理"
                     } else {
-                        "PT 红种常处于“做种等待”态，进入红种诊断可全面定位 unregistered 与超时原因"
+                        "部分 PT 红种在列表里只显示等待做种，进入诊断可查出具体的 Tracker 报错"
                     },
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                     color = tokens.textSecondary,
@@ -1052,7 +1052,7 @@ private fun NoServerEmptyCard(onAddServer: () -> Unit) {
                 color = tokens.textPrimary
             )
             Text(
-                text = "支持远程管理 qBittorrent (v4/v5) 与 Transmission",
+                text = "添加 qBittorrent 或 Transmission 服务器后即可管理种子",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.textSecondary,
                 textAlign = TextAlign.Center

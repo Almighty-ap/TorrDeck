@@ -640,7 +640,7 @@ private fun HealthHeroCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "Tracker 健康中心",
+                            text = "Tracker 诊断",
                             style = MaterialTheme.typography.titleMedium.copy(
                                 fontWeight = FontWeight.Bold
                             ),
@@ -775,7 +775,7 @@ private fun HealthHeroCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "快扫跳过 ${summary.skippedUnscannedCount} 个非疑似任务，排查残留旧 Tracker 或辅报错可切全量深扫",
+                        text = "快扫已跳过 ${summary.skippedUnscannedCount} 个正常任务；如需检查暂停任务或备用 Tracker 报错，可切全量深扫。",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                         color = tokens.textSecondary,
                         modifier = Modifier.weight(1f)
@@ -1041,7 +1041,7 @@ private fun UnregisteredQuickRescueCard(
                         color = tokens.textPrimary
                     )
                     Text(
-                        text = "总占用 ${Formatters.bytes(group.totalSize)} · 其中 $crossSeededCount 个存在同服辅种，清理时自动触发辅种文件保护",
+                        text = "共 ${Formatters.bytes(group.totalSize)} · 其中 $crossSeededCount 个有同服辅种，清理时默认保留共享文件",
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp).withTabularDigits(),
                         color = tokens.textSecondary
                     )
@@ -1072,7 +1072,7 @@ private fun UnregisteredQuickRescueCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "一键辅种安全清理",
+                        text = "辅种安全清理",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1
                     )
@@ -1599,7 +1599,7 @@ private fun AllHealthyDiagnosticsCard(
                 color = tokens.textPrimary
             )
             Text(
-                text = "本次在 ${summary.totalTorrentsInScope} 个任务中扫描了 ${summary.scannedTorrentsCount} 个目标，所有已检 Tracker 均工作正常。",
+                text = "范围内共 ${summary.totalTorrentsInScope} 个任务，实测 ${summary.scannedTorrentsCount} 个，Tracker 均正常。",
                 style = MaterialTheme.typography.bodySmall,
                 color = tokens.textSecondary,
                 textAlign = TextAlign.Center
@@ -1655,12 +1655,12 @@ private fun NotScannedYetCard() {
                 modifier = Modifier.size(38.dp)
             )
             Text(
-                text = "准备就绪，等待诊断",
+                text = "尚未扫描",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = tokens.textPrimary
             )
             Text(
-                text = "点击上方「开始红种诊断」，自动聚合 unregistered、汇报超时、Passkey 异常与连接被拒原因。",
+                text = "点上方「开始红种诊断」，自动归类未注册、超时、Passkey 失效和连接异常。",
                 style = MaterialTheme.typography.bodySmall,
                 color = tokens.textSecondary,
                 textAlign = TextAlign.Center

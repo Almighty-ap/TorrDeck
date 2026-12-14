@@ -64,7 +64,7 @@ struct SettingsView: View {
             } header: {
                 Text("红种提醒策略")
             } footer: {
-                Text("日常保种中少量红种难以避免，默认关闭底部栏红点以免长期干扰；设为「仅新增异常」时，进入红种诊断即标记已阅，仅出现新增红种时提示。")
+                Text("保种时偶发少量红种很常见，默认不显示底栏角标。设为「仅新增异常」时，打开一次诊断页即清零，之后有新增异常再提醒。")
             }
 
             Section {
@@ -80,9 +80,9 @@ struct SettingsView: View {
                     appState.saveSettings()
                 }
             } header: {
-                Text("剪贴板智能嗅探")
+                Text("剪贴板嗅探")
             } footer: {
-                Text("「静默胶囊」会在底部显示系统 PasteButton，回到前台不触发“允许粘贴”弹窗；「自动解析」会在回到前台检测到磁力链、InfoHash 或种子时直接呼出添加种子页面。")
+                Text("「静默胶囊」在底部显示系统粘贴按钮，切回应用不弹“允许粘贴”提示；「自动解析」检测到磁力链、InfoHash 或种子链接时直接打开添加页。")
             }
 
             Section("桌面与锁屏小组件") {
@@ -93,7 +93,7 @@ struct SettingsView: View {
                     Label("立即同步小组件数据", systemImage: "rectangle.3.group.fill")
                 }
 
-                Text("支持添加「全服速率总览」与「单服务器状态」主屏及锁屏小组件，自动适配 iOS 26 液态玻璃（透明/色调/全彩）外观；长按「单服务器状态」小组件可切换监控目标。")
+                Text("可在主屏或锁屏添加「全服速率总览」和「单服务器状态」小组件，长按「单服务器状态」可切换服务器。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -137,7 +137,7 @@ struct SettingsView: View {
             } header: {
                 Text("配置备份与恢复")
             } footer: {
-                Text("完整备份 JSON 含明文服务器密码与敏感请求头，请妥善保管；跨设备共享结构时可使用脱敏导出。")
+                Text("完整备份包含明文密码和敏感请求头，注意保管；只导出配置结构时请用脱敏导出。")
             }
         }
         .scrollContentBackground(.hidden)
@@ -317,14 +317,14 @@ struct AboutShareView: View {
             } header: {
                 Text("开源仓库与更新")
             } footer: {
-                Text("检查更新仅在你手动点击时请求 GitHub 公开仓库 Releases 接口，平时不会在后台联网。")
+                Text("仅在点击检查更新时访问 GitHub Releases，平时不会后台联网。")
             }
 
             Section("说明") {
-                Text("TorrDeck 是一个本地优先的 qBittorrent 与 Transmission 远程管理客户端，所有服务器配置与凭证仅保存在本机。")
+                Text("用于远程管理 qBittorrent 和 Transmission，服务器配置和密码只保存在本地设备。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Text("当前版本不包含账号系统、订阅或任何付费功能。")
+                Text("无账号系统、无广告、无订阅或付费功能。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -390,12 +390,12 @@ struct PrivacyPolicySheet: View {
             Text("隐私说明")
                 .font(.title2.bold())
 
-            Text("TorrDeck 尊重并保护用户隐私。所有下载服务器配置与登录凭证均仅保存在本地设备中，不会上传到任何服务器。Peer 归属地查询仅会将目标 IP 发送至第三方公共查询接口，用于展示归属地信息。")
+            Text("服务器地址、账号密码和自定义请求头只保存在本机，不会上传到任何服务器。查看 Peer 归属地时，仅会把公网 IP 发给第三方公共接口，内网地址只在本地识别。")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("本应用不包含账号系统、订阅或任何付费功能，所有功能均可离线使用。")
+            Text("应用不含账号系统、统计埋点、广告或任何付费功能。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

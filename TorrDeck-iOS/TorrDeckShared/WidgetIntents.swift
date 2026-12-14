@@ -79,7 +79,7 @@ struct WidgetServerEntityQuery: EntityQuery, Sendable {
 
 struct SelectServerWidgetIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "选择下载服务器"
-    static let description = IntentDescription("选择要在主屏或锁屏小组件中监控的服务器。")
+    static let description = IntentDescription("选择小组件要显示的服务器。")
 
     @Parameter(title: "服务器")
     var server: WidgetServerEntity?
@@ -93,7 +93,7 @@ struct SelectServerWidgetIntent: WidgetConfigurationIntent {
 
 struct RefreshTorrDeckWidgetIntent: AppIntent {
     static let title: LocalizedStringResource = "刷新下载状态"
-    static let description = IntentDescription("立即同步服务器速率、活跃种子数与在线状态。")
+    static let description = IntentDescription("刷新服务器速率和在线状态。")
 
     func perform() async throws -> some IntentResult {
         let handled = await WidgetRefreshCoordinator.shared.triggerRefresh()

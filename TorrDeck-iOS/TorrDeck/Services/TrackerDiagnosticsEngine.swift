@@ -51,13 +51,13 @@ enum TrackerIssueCategory: String, CaseIterable, Hashable, Sendable, Identifiabl
 
     var recommendedActionHint: String {
         switch self {
-        case .unregistered: "站点已删种、未过审或已被替代，建议筛选并执行辅种安全清理"
-        case .passkeyAuth: "密钥失效或站点鉴权异常，建议批量替换 Passkey 或域名"
-        case .timeout: "Tracker 响应超时或站点波动，建议一键批量强制汇报"
-        case .connectionRefused: "连接被拒、DNS 或证书异常，可先强制汇报或批量切换备用域名"
-        case .clientOrLimit: "触发汇报频率或客户端白名单限制，建议稍后重试或检查客户端版本"
-        case .localError: "本地文件丢失或磁盘错误，建议先一键验证种子文件或检查路径"
-        case .otherError: "Tracker 未处于工作状态，可尝试强制汇报或检查原始报错信息"
+        case .unregistered: "站点已删种、未过审或已被替代，可筛选后清理"
+        case .passkeyAuth: "密钥失效或鉴权异常，可批量替换 Passkey 或域名"
+        case .timeout: "Tracker 响应超时或站点波动，可批量强制汇报"
+        case .connectionRefused: "连接被拒、DNS 或证书异常，可尝试汇报或切换备用域名"
+        case .clientOrLimit: "触发频率或客户端限制，请稍后重试或检查版本"
+        case .localError: "本地文件丢失或磁盘异常，请先校验种子或检查路径"
+        case .otherError: "Tracker 未正常工作，可尝试汇报或查看原始报错"
         }
     }
 
@@ -93,8 +93,8 @@ enum TrackerScanMode: String, CaseIterable, Hashable, Sendable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .smartFast: "优先检测无工作 Tracker 与报错任务，适配数千保种规模"
-        case .fullDeep: "逐一检查范围内全部任务，覆盖暂停任务与多 Tracker 辅报错"
+        case .smartFast: "只扫疑似异常与无工作 Tracker 的任务，适合保种数量较多时使用"
+        case .fullDeep: "扫描范围内全部任务，包括暂停任务和备用 Tracker 报错"
         }
     }
 }

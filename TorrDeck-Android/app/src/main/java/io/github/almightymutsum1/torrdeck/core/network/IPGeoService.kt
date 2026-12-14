@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 class IPGeoService(
     private val httpClient: OkHttpClient = defaultGeoHttpClient(),
     private val ip9BaseUrl: String = "https://ip9.com.cn/get",
-    private val vv1234BaseUrl: String = "https://api.vv1234.cn/ip/api.php"
+    private val ipWhoisBaseUrl: String = "https://ipwho.is"
 ) {
     private val cache = ConcurrentHashMap<String, PeerGeoInfo>()
 
@@ -39,7 +39,7 @@ class IPGeoService(
             cache[cleaned] = info
             return info
         }
-        fetchVv1234(cleaned)?.let { fallback ->
+        fetchIpWhois(cleaned)?.let { fallback ->
             cache[cleaned] = fallback
             return fallback
         }
@@ -62,17 +62,16 @@ class IPGeoService(
         }
     }
 
-    private suspend fun fetchVv1234(ip: String): PeerGeoInfo? {
-        val base = vv1234BaseUrl.toHttpUrlOrNull() ?: return null
+    private suspend fun fetchIpWhois(ip: String): PeerGeoInfo? {
+        val base = ipWhoisBaseUrl.toHttpUrlOrNull() ?: return null
         val url = base.newBuilder()
-            .addQueryParameter("token", "test")
-            .addQueryParameter("code", "json")
-            .addQueryParameter("ip_url", ip)
+            .addPathSegment(ip)
+            .addQueryParameter("lang", "zh-CN")
             .build()
         return try {
             val result = httpClient.executeCall(Request.Builder().url(url).get().build())
             if (result.code != 200) return null
-            parseVv1234Response(ip = ip, data = result.bodyBytes)
+            parseIpWhoisResponse(ip = ip, data = result.bodyBytes)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -137,42 +136,33 @@ class IPGeoService(
             )
         }
 
-        fun parseVv1234Response(ip: String, data: ByteArray): PeerGeoInfo? =
-            parseVv1234Response(ip = ip, jsonText = data.toString(Charsets.UTF_8))
+        fun parseIpWhoisResponse(ip: String, data: ByteArray): PeerGeoInfo? =
+            parseIpWhoisResponse(ip = ip, jsonText = data.toString(Charsets.UTF_8))
 
-        fun parseVv1234Response(ip: String, jsonText: String): PeerGeoInfo? {
+        fun parseIpWhoisResponse(ip: String, jsonText: String): PeerGeoInfo? {
             val root = try {
                 TorrDeckJson.compact.parseToJsonElement(jsonText) as? JsonObject
             } catch (_: Throwable) {
                 null
             } ?: return null
-            val nested = root.obj("data") ?: root
-            val country = nested.str("country") ?: nested.str("guo") ?: ""
-            val prov = nested.str("prov") ?: nested.str("province") ?: nested.str("region") ?: ""
-            val city = nested.str("city") ?: ""
-            val isp = nested.str("isp") ?: ""
-            val msg = nested.str("address") ?: nested.str("addr") ?: ""
-            if (country.isNotEmpty() || city.isNotEmpty() || prov.isNotEmpty()) {
-                return PeerGeoInfo(
-                    ip = ip,
-                    country = country,
-                    province = prov,
-                    city = city,
-                    isp = isp,
-                    source = "api.vv1234.cn"
-                )
-            }
-            if (msg.isNotEmpty()) {
-                return PeerGeoInfo(
-                    ip = ip,
-                    country = msg,
-                    province = "",
-                    city = "",
-                    isp = isp,
-                    source = "api.vv1234.cn"
-                )
-            }
-            return null
+            if (root.boolOpt("success") == false) return null
+            val country = root.str("country") ?: ""
+            val prov = root.str("region") ?: ""
+            val city = root.str("city") ?: ""
+            val connection = root.obj("connection")
+            val isp = connection?.str("isp")
+                ?: connection?.str("org")
+                ?: root.str("isp")
+                ?: ""
+            if (country.isEmpty() && prov.isEmpty() && city.isEmpty()) return null
+            return PeerGeoInfo(
+                ip = ip,
+                country = country,
+                province = prov,
+                city = city,
+                isp = isp,
+                source = "ipwho.is"
+            )
         }
     }
 }

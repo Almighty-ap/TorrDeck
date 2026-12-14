@@ -26,7 +26,7 @@ actor IPGeoService {
             cache[cleaned] = info
             return info
         }
-        if let fallback = await fetchVv1234(ip: cleaned) {
+        if let fallback = await fetchIpWhois(ip: cleaned) {
             cache[cleaned] = fallback
             return fallback
         }
@@ -36,8 +36,10 @@ actor IPGeoService {
     private func fetchIp9(ip: String) async -> PeerGeoInfo? {
         guard let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://ip9.com.cn/get?ip=\(encoded)") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             return Self.parseIp9Response(ip: ip, data: data)
         } catch {
@@ -45,13 +47,15 @@ actor IPGeoService {
         }
     }
 
-    private func fetchVv1234(ip: String) async -> PeerGeoInfo? {
-        guard let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://api.vv1234.cn/ip/api.php?token=test&code=json&ip_url=\(encoded)") else { return nil }
+    private func fetchIpWhois(ip: String) async -> PeerGeoInfo? {
+        guard let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://ipwho.is/\(encoded)?lang=zh-CN") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            return Self.parseVv1234Response(ip: ip, data: data)
+            return Self.parseIpWhoisResponse(ip: ip, data: data)
         } catch {
             return nil
         }
@@ -68,21 +72,21 @@ actor IPGeoService {
         return PeerGeoInfo(ip: ip, country: country, province: prov, city: city, isp: isp, source: "ip9.com.cn")
     }
 
-    nonisolated static func parseVv1234Response(ip: String, data: Data) -> PeerGeoInfo? {
+    nonisolated static func parseIpWhoisResponse(ip: String, data: Data) -> PeerGeoInfo? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        let nested = (root["data"] as? [String: Any]) ?? root
-        let country = (nested["country"] as? String) ?? (nested["guo"] as? String) ?? ""
-        let prov = (nested["prov"] as? String) ?? (nested["province"] as? String) ?? (nested["region"] as? String) ?? ""
-        let city = (nested["city"] as? String) ?? ""
-        let isp = (nested["isp"] as? String) ?? ""
-        let msg = (nested["address"] as? String) ?? (nested["addr"] as? String) ?? ""
-        if !country.isEmpty || !city.isEmpty || !prov.isEmpty {
-            return PeerGeoInfo(ip: ip, country: country, province: prov, city: city, isp: isp, source: "api.vv1234.cn")
+        if let success = root["success"] as? Bool, !success {
+            return nil
         }
-        if !msg.isEmpty {
-            return PeerGeoInfo(ip: ip, country: msg, province: "", city: "", isp: isp, source: "api.vv1234.cn")
-        }
-        return nil
+        let country = (root["country"] as? String) ?? ""
+        let prov = (root["region"] as? String) ?? ""
+        let city = (root["city"] as? String) ?? ""
+        let connection = root["connection"] as? [String: Any]
+        let isp = (connection?["isp"] as? String)
+            ?? (connection?["org"] as? String)
+            ?? (root["isp"] as? String)
+            ?? ""
+        guard !country.isEmpty || !prov.isEmpty || !city.isEmpty else { return nil }
+        return PeerGeoInfo(ip: ip, country: country, province: prov, city: city, isp: isp, source: "ipwho.is")
     }
 
     private func isPrivateOrLoopback(_ ip: String) -> Bool {

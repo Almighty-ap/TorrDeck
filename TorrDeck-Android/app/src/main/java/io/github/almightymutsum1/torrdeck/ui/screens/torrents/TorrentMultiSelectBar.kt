@@ -464,7 +464,7 @@ private fun BatchDeleteConfirmSheetDialog(
         }
         if (deleteFiles) {
             Text(
-                text = "开启后将永久删除磁盘上的本地数据文件，且无法恢复。",
+                text = "勾选后会永久删除硬盘上的文件，无法恢复。",
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.red
             )
@@ -484,7 +484,7 @@ private fun BatchDeleteConfirmSheetDialog(
                 )
             }
             Text(
-                text = "检测到另有 $crossSeedCount 个辅种；若仅勾选删除文件且启用了辅种保护，将仅在无辅种时删除文件。",
+                text = "另有 $crossSeedCount 个辅种；如果只勾了删文件且开了辅种保护，有辅种时不会删掉共享文件。",
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.textSecondary
             )

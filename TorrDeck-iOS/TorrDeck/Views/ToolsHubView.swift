@@ -20,7 +20,7 @@ struct ToolsHubView: View {
             }
             return "已扫 \(summary.scannedTorrentsCount) 个 · \(summary.allIssues.count) 异常"
         }
-        return "红种排查与一键急救"
+        return "扫描红种并批量处理"
     }
 
     private var diagnosticsStatusPill: (text: String, tint: Color)? {
@@ -80,7 +80,7 @@ struct ToolsHubView: View {
                             NavigationLink(value: ToolsRoute.appLogs) {
                                 HubRowLabel(
                                     title: "应用日志",
-                                    subtitle: "客户端运行与请求记录",
+                                    subtitle: "运行日志与请求记录",
                                     systemImage: "doc.text.magnifyingglass",
                                     tint: .blue,
                                     trailingText: "\(AppLogger.shared.entries.count) 条"
@@ -98,7 +98,7 @@ struct ToolsHubView: View {
                             NavigationLink(value: ToolsRoute.servers) {
                                 HubRowLabel(
                                     title: "服务器管理",
-                                    subtitle: "节点管理、排序与分类",
+                                    subtitle: "添加、排序和分组服务器",
                                     systemImage: "server.rack",
                                     tint: .teal,
                                     trailingText: appState.servers.isEmpty
@@ -115,7 +115,7 @@ struct ToolsHubView: View {
                             NavigationLink(value: ToolsRoute.serverSettings) {
                                 HubRowLabel(
                                     title: "服务器设置",
-                                    subtitle: "限速、路径与连接规则",
+                                    subtitle: "全局限速、默认路径与连接数",
                                     systemImage: "slider.horizontal.3",
                                     tint: .orange,
                                     trailingText: (appState.activeServer ?? appState.servers.first)?.name

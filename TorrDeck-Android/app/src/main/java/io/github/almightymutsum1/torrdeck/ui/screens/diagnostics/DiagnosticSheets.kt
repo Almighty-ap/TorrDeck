@@ -830,7 +830,7 @@ fun TrackerRewriteRescueSheet(
                             }
                         }
                         Text(
-                            text = "仅替换主机名（可选附带端口），自动保留原有路径与 Passkey 参数。",
+                            text = "只替换主机名（可带端口），保留原路径和 Passkey 参数。",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.textSecondary
                         )
@@ -854,7 +854,7 @@ fun TrackerRewriteRescueSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Text(
-                            text = "支持 NexusPHP（?passkey=...）、Gazelle/Unit3D（/<key>/announce）等常见 PT 站点格式。新密钥不会写入应用日志。",
+                            text = "支持 NexusPHP（?passkey=...）、Gazelle/Unit3D（/<key>/announce）等常见格式，新密钥不会写入日志。",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.textSecondary
                         )
@@ -876,7 +876,7 @@ fun TrackerRewriteRescueSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Text(
-                            text = "对命中的 Tracker URL 执行精确子串替换，可用于自定义路径或整条 URL 迁移。",
+                            text = "按输入文本精确替换命中的 Tracker URL，适合改路径或整条迁移。",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.textSecondary
                         )
@@ -1140,7 +1140,7 @@ fun DiagnosticSafeDeleteSheet(
                     item(key = "strategy") {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "清理策略（联动辅种安全保护）",
+                                text = "清理方式（自动检查辅种）",
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                 color = tokens.textPrimary
                             )
@@ -1250,20 +1250,20 @@ fun DiagnosticSafeDeleteSheet(
 
                             if (selectedWorkingWarningCount > 0) {
                                 Text(
-                                    text = "风险提醒：已选任务中包含 $selectedWorkingWarningCount 个仍有可用 Tracker 在正常工作的种子，请确认是否真的删除。",
+                                    text = "注意：所选任务里有 $selectedWorkingWarningCount 个仍有可用 Tracker 在工作，删除前请确认。",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = tokens.orange
                                 )
                             }
                             if (metrics.crossSeedCount > 0 && deleteFiles && !deleteCrossSeed) {
                                 Text(
-                                    text = "辅种保护生效：检测到 ${metrics.crossSeedCount} 个关联辅种，命中辅种的 ${metrics.torrentOnlyCount} 个任务将只移除种子记录，不删除硬盘上的共享文件。",
+                                    text = "检测到 ${metrics.crossSeedCount} 个关联辅种：其中 ${metrics.torrentOnlyCount} 个任务只删种子记录，不删硬盘上的共享文件。",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = tokens.teal
                                 )
                             } else if (deleteFiles && deleteCrossSeed && metrics.crossSeedCount > 0) {
                                 Text(
-                                    text = "注意：已勾选同时删除关联辅种，所有选定任务及其 ${metrics.crossSeedCount} 个辅种与本地文件均将被移除。",
+                                    text = "已勾选同时删除关联辅种：选中的任务连同 ${metrics.crossSeedCount} 个辅种和本地文件都会被删掉。",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = tokens.red
                                 )

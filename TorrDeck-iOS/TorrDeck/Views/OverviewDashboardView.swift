@@ -415,7 +415,7 @@ struct OverviewDashboardView: View {
                     .frame(height: 150)
                 Text("尚未添加下载服务器")
                     .font(.headline)
-                Text("添加 qBittorrent 或 Transmission 后，可在此总览全部服务器的实时速率与累计传输数据")
+                Text("添加 qBittorrent 或 Transmission 后，这里会显示全部服务器的实时速率和统计数据")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

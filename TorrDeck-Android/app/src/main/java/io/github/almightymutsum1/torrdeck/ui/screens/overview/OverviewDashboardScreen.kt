@@ -1131,7 +1131,7 @@ private fun EmptyServersOverviewCard(onAddServer: () -> Unit) {
                 color = tokens.textPrimary
             )
             Text(
-                text = "添加 qBittorrent 或 Transmission 后，可在此总览全部服务器的实时速率与累计传输数据",
+                text = "添加 qBittorrent 或 Transmission 后，这里会显示全部服务器的实时速率和统计数据",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.textSecondary,
                 textAlign = TextAlign.Center

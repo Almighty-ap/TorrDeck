@@ -577,7 +577,7 @@ struct ServerEditorSheet: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                     if !draft.localURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Toggle("局域网优先连接（不可达自动切主地址）", isOn: $draft.preferLocalURL)
+                        Toggle("优先使用局域网地址", isOn: $draft.preferLocalURL)
                     }
                     TextField("用户名", text: $draft.username)
                         .textInputAutocapitalization(.never)
@@ -587,7 +587,7 @@ struct ServerEditorSheet: View {
                     Text("连接配置")
                 } footer: {
                     if !draft.localURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Wi-Fi / VPN 下优先探测局域网地址，超时自动回退公网主地址；纯蜂窝流量将直连主地址。")
+                        Text("连着 Wi-Fi 或 VPN 时优先试连局域网地址，超时切回主地址；移动网络下直接连主地址。")
                     }
                 }
 

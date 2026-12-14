@@ -52,7 +52,7 @@ struct SettingsHubView: View {
                         NavigationLink(value: SettingsRoute.servers) {
                             HubRowLabel(
                                 title: "服务器管理",
-                                subtitle: "管理下载器连接节点",
+                                subtitle: "添加、编辑或排序服务器",
                                 systemImage: "server.rack",
                                 tint: .teal,
                                 trailingText: "\(appState.servers.count) 台"

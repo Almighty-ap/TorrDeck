@@ -396,7 +396,7 @@ class PairwiseCombinationsE2ETest {
             vv.dispatcher = disp
             val geoSvc = IPGeoService(
                 httpClient = DualRouteTestServerPair.offlineRoutingClient(
-                    routes = mapOf("ip9.com.cn" to ip9, "api.vv1234.cn" to vv)
+                    routes = mapOf("ip9.com.cn" to ip9, "ipwho.is" to vv)
                 )
             )
             val srv = ServerConfig.create(name = "qB", url = "https://qb.example.com", isDefault = true)

@@ -47,7 +47,7 @@ fun ToolsHubScreen(
                 "已扫 ${summary.scannedTorrentsCount} 个 · ${summary.totalIssueCount} 异常"
             }
         }
-        else -> "红种排查与一键急救"
+        else -> "扫描红种并批量处理"
     }
 
     val diagnosticsPillText = when {
@@ -123,7 +123,7 @@ fun ToolsHubScreen(
                                 icon = TorrDeckIcons.FindInPage,
                                 iconTint = tokens.downloadBlue,
                                 title = "应用日志",
-                                subtitle = "客户端运行与请求记录",
+                                subtitle = "运行日志与请求记录",
                                 trailingText = "${AppLogger.shared.entries.size} 条",
                                 onClick = { appState.openAppLogs() },
                                 modifier = Modifier.testTag("tools_hub_app_logs_row")
@@ -146,7 +146,7 @@ fun ToolsHubScreen(
                                 icon = TorrDeckIcons.Dns,
                                 iconTint = tokens.teal,
                                 title = "服务器管理",
-                                subtitle = "节点管理、排序与分类",
+                                subtitle = "添加、排序和分组服务器",
                                 trailingText = serverCountSummary,
                                 onClick = { appState.openServersManagement() },
                                 modifier = Modifier.testTag("tools_hub_servers_row")
@@ -159,7 +159,7 @@ fun ToolsHubScreen(
                                 icon = TorrDeckIcons.Tune,
                                 iconTint = tokens.orange,
                                 title = "服务器设置",
-                                subtitle = "限速、路径与连接规则",
+                                subtitle = "全局限速、默认路径与连接数",
                                 trailingText = (appState.activeServer ?: appState.servers.firstOrNull())?.name,
                                 onClick = { appState.openServerSettings() },
                                 modifier = Modifier.testTag("tools_hub_server_settings_row")

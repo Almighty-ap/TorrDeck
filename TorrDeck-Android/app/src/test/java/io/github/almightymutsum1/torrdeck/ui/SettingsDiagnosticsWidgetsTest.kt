@@ -353,7 +353,7 @@ class SettingsDiagnosticsWidgetsTest {
 
         composeRule.onNodeWithTag("screen_trackerDiagnostics").assertIsDisplayed()
         composeRule.onNodeWithTag("diag_health_hero_card").assertIsDisplayed()
-        composeRule.onNodeWithText("Tracker 健康中心").assertIsDisplayed()
+        composeRule.onNodeWithText("Tracker 诊断").assertIsDisplayed()
         composeRule.onNodeWithTag("diag_lazy_column")
             .performScrollToNode(hasTestTag("diag_unregistered_rescue_card"))
         composeRule.onNodeWithTag("diag_unregistered_rescue_card").assertIsDisplayed()

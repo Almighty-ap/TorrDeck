@@ -305,7 +305,7 @@ fun ServerEditorSheet(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "局域网优先连接（不可达自动切主地址）",
+                                text = "优先使用局域网地址",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = tokens.textPrimary,
                                 modifier = Modifier.weight(1f)
@@ -317,7 +317,7 @@ fun ServerEditorSheet(
                             )
                         }
                         Text(
-                            text = "Wi-Fi / VPN 下优先探测局域网地址，超时自动回退公网主地址；纯蜂窝流量将直连主地址。",
+                            text = "连着 Wi-Fi 或 VPN 时优先试连局域网地址，超时切回主地址；移动网络下直接连主地址。",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.textSecondary
                         )

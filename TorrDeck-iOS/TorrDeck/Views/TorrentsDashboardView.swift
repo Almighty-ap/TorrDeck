@@ -610,11 +610,11 @@ struct TorrentsDashboardView: View {
                     .font(.title3)
                     .foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("按红种原因聚合诊断与急救")
+                    Text("红种与 Tracker 异常诊断")
                         .font(.caption.weight(.bold))
                     Text(suspected > 0
-                         ? "检测到 \(suspected) 个疑似红种/报错任务，支持按原因聚合、换 Passkey 与辅种安全清理"
-                         : "PT 红种常处于“做种等待”态，进入红种诊断可全面定位 unregistered 与超时原因")
+                         ? "有 \(suspected) 个任务疑似红种或报错，点此排查原因并批量处理"
+                         : "部分 PT 红种在列表里只显示等待做种，进入诊断可查出具体的 Tracker 报错")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -692,7 +692,7 @@ struct TorrentsDashboardView: View {
                     .frame(height: 150)
                 Text("尚未添加下载服务器")
                     .font(.headline)
-                Text("支持远程管理 qBittorrent (v4/v5) 与 Transmission")
+                Text("添加 qBittorrent 或 Transmission 服务器后即可管理种子")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

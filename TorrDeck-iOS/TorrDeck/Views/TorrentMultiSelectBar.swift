@@ -389,13 +389,13 @@ private struct BatchDeleteConfirmSheetView: View {
                 Section("确认删除 \(selected.count) 个种子（共 \(Formatters.bytes(totalSize))）") {
                     Toggle("同时删除本地文件", isOn: $deleteFiles)
                     if deleteFiles {
-                        Text("开启后将永久删除磁盘上的本地数据文件，且无法恢复。")
+                        Text("勾选后会永久删除硬盘上的文件，无法恢复。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
                     if crossSeedCount > 0 {
                         Toggle("同时删除辅种 (\(crossSeedCount) 个关联种子)", isOn: $deleteCrossSeed)
-                        Text("检测到另有 \(crossSeedCount) 个辅种；若仅勾选删除文件且启用了辅种保护，将仅在无辅种时删除文件。")
+                        Text("另有 \(crossSeedCount) 个辅种；如果只勾了删文件且开了辅种保护，有辅种时不会删掉共享文件。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

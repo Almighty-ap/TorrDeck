@@ -10,7 +10,7 @@ struct TorrDeckOverviewWidget: Widget {
             OverviewWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("全服速率总览")
-        .description("实时查看总上传/下载速度、活跃种子数与各服务器连接状态。")
+        .description("查看所有服务器的总上传/下载速度和在线状态。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -34,7 +34,7 @@ struct TorrDeckServerWidget: Widget {
             ServerWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("单服务器状态")
-        .description("监控指定 qBittorrent 或 Transmission 服务器的速率、活跃种子与剩余空间。长按小组件可切换服务器。")
+        .description("查看单台服务器的速率、活跃种子和剩余空间，长按可切换目标。")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,

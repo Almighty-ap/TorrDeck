@@ -272,7 +272,7 @@ struct TrackerDiagnosticsView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            Text("Tracker 健康中心")
+                            Text("Tracker 诊断")
                                 .font(.headline)
                             if isExecutingAction {
                                 ProgressView()
@@ -369,7 +369,7 @@ struct TrackerDiagnosticsView: View {
                         Image(systemName: "info.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
-                        Text("快扫跳过 \(summary.skippedUnscannedCount) 个非疑似任务，排查残留旧 Tracker 或辅报错可切全量深扫")
+                        Text("快扫已跳过 \(summary.skippedUnscannedCount) 个正常任务；如需检查暂停任务或备用 Tracker 报错，可切全量深扫。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 4)
@@ -481,7 +481,7 @@ struct TrackerDiagnosticsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("发现 \(group.items.count) 个已删种 / 未注册 / 未种审任务")
                             .font(.subheadline.weight(.bold))
-                        Text("总占用 \(Formatters.bytes(group.totalSize)) · 其中 \(crossSeededCount) 个存在同服辅种，清理时自动触发辅种文件保护")
+                        Text("共 \(Formatters.bytes(group.totalSize)) · 其中 \(crossSeededCount) 个有同服辅种，清理时默认保留共享文件")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -495,7 +495,7 @@ struct TrackerDiagnosticsView: View {
                             items: group.items
                         )
                     } label: {
-                        Label("一键辅种安全清理", systemImage: "shield.lefthalf.filled.badge.checkmark")
+                        Label("辅种安全清理", systemImage: "shield.lefthalf.filled.badge.checkmark")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
@@ -842,7 +842,7 @@ struct TrackerDiagnosticsView: View {
                     .foregroundStyle(.green)
                 Text("未发现红种或 Tracker 异常")
                     .font(.headline)
-                Text("本次在 \(summary.totalTorrentsInScope) 个任务中扫描了 \(summary.scannedTorrentsCount) 个目标，所有已检 Tracker 均工作正常。")
+                Text("范围内共 \(summary.totalTorrentsInScope) 个任务，实测 \(summary.scannedTorrentsCount) 个，Tracker 均正常。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -868,9 +868,9 @@ struct TrackerDiagnosticsView: View {
                 Image(systemName: "stethoscope")
                     .font(.system(size: 36))
                     .foregroundStyle(appState.settings.accentColor)
-                Text("准备就绪，等待诊断")
+                Text("尚未扫描")
                     .font(.headline)
-                Text("点击上方「开始红种诊断」，自动聚合 unregistered、汇报超时、Passkey 异常与连接被拒原因。")
+                Text("点上方「开始红种诊断」，自动归类未注册、超时、Passkey 失效和连接异常。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1300,7 +1300,7 @@ struct TrackerRewriteRescueSheet: View {
                     } header: {
                         Text("域名配置")
                     } footer: {
-                        Text("仅替换主机名（可选附带端口），自动保留原有路径与 Passkey 参数。")
+                        Text("只替换主机名（可带端口），保留原路径和 Passkey 参数。")
                     }
 
                 case .replacePasskey:
@@ -1314,7 +1314,7 @@ struct TrackerRewriteRescueSheet: View {
                     } header: {
                         Text("Passkey 配置")
                     } footer: {
-                        Text("支持 NexusPHP（?passkey=...）、Gazelle/Unit3D（/<key>/announce）等常见 PT 站点格式。新密钥不会写入应用日志。")
+                        Text("支持 NexusPHP（?passkey=...）、Gazelle/Unit3D（/<key>/announce）等常见格式，新密钥不会写入日志。")
                     }
 
                 case .replaceSubstring:
@@ -1330,7 +1330,7 @@ struct TrackerRewriteRescueSheet: View {
                     } header: {
                         Text("自定义文本替换")
                     } footer: {
-                        Text("对命中的 Tracker URL 执行精确子串替换，可用于自定义路径或整条 URL 迁移。")
+                        Text("按输入文本精确替换命中的 Tracker URL，适合改路径或整条迁移。")
                     }
                 }
 
@@ -1489,7 +1489,7 @@ struct DiagnosticSafeDeleteSheet: View {
 
         return NavigationStack {
             Form {
-                Section("清理策略（联动辅种安全保护）") {
+                Section("清理方式（自动检查辅种）") {
                     Toggle("同时删除本地文件", isOn: $deleteFiles)
                     if metrics.crossSeedCount > 0 {
                         Toggle("同时删除关联辅种 (\(metrics.crossSeedCount) 个)", isOn: $deleteCrossSeed)
@@ -1515,17 +1515,17 @@ struct DiagnosticSafeDeleteSheet: View {
                     }
 
                     if selectedWorkingWarningCount > 0 {
-                        Text("风险提醒：已选任务中包含 \(selectedWorkingWarningCount) 个仍有可用 Tracker 在正常工作的种子，请确认是否真的删除。")
+                        Text("注意：所选任务里有 \(selectedWorkingWarningCount) 个仍有可用 Tracker 在工作，删除前请确认。")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
 
                     if metrics.crossSeedCount > 0 && deleteFiles && !deleteCrossSeed {
-                        Text("辅种保护生效：检测到 \(metrics.crossSeedCount) 个关联辅种，命中辅种的 \(metrics.torrentOnlyCount) 个任务将只移除种子记录，不删除硬盘上的共享文件。")
+                        Text("检测到 \(metrics.crossSeedCount) 个关联辅种：其中 \(metrics.torrentOnlyCount) 个任务只删种子记录，不删硬盘上的共享文件。")
                             .font(.caption)
                             .foregroundStyle(.teal)
                     } else if deleteFiles && deleteCrossSeed && metrics.crossSeedCount > 0 {
-                        Text("注意：已勾选同时删除关联辅种，所有选定任务及其 \(metrics.crossSeedCount) 个辅种与本地文件均将被移除。")
+                        Text("已勾选同时删除关联辅种：选中的任务连同 \(metrics.crossSeedCount) 个辅种和本地文件都会被删掉。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     }

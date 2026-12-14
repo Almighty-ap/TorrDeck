@@ -159,7 +159,7 @@ struct ThemeSettingsView: View {
             } header: {
                 Text("自定义壁纸图片")
             } footer: {
-                Text("导入图片后可自由拖动和缩放，选取最合适的画面区域作为应用主背景。")
+                Text("选好图片后可拖动和缩放，截取要显示在主界面的区域。")
             }
         }
         .scrollContentBackground(.hidden)
