@@ -132,7 +132,7 @@ class SettingsThemeLogsE2ETest {
 
         composeRule.onNodeWithTag("screen_about").assertIsDisplayed()
         composeRule.onNodeWithText("当前版本 v1.0.1").assertIsDisplayed()
-        composeRule.onNodeWithText("本地优先", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("只保存在本地设备", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("about_privacy_button").performClick()
         assertTrue(state.showPrivacySheet)
     }
