@@ -895,6 +895,126 @@ class ProtocolClientTests {
         assertFalse(SSLHandshakeException("untrusted") is TorrentClientError)
     }
 
+    @Test
+    fun testQBittorrent51IncludeTrackersBatchAndFallback() = runTest {
+        assertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion = "v5.1.0", webApiVersion = "2.11.4"))
+        assertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion = "v5.1.2", webApiVersion = "2.12"))
+        assertFalse(QBittorrentClient.supportsIncludeTrackers(appVersion = "v5.0.4", webApiVersion = "2.11.3"))
+        assertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion = "v5.1.0", webApiVersion = ""))
+        assertFalse(QBittorrentClient.supportsIncludeTrackers(appVersion = "v5.0.4", webApiVersion = ""))
+
+        val infoCalls = AtomicInteger(0)
+        val infoHashesQueries = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val perTorrentTrackerCalls = AtomicInteger(0)
+        val omitTrackersField = AtomicBoolean(false)
+        val maindataTorrents = StringBuilder("{")
+        for (i in 1..200) {
+            if (i > 1) maindataTorrents.append(",")
+            maindataTorrents.append(""""h$i":{"name":"T$i","state":"stalledUP","trackers_count":1,"tracker":"https://pt.example/announce"}""")
+        }
+        maindataTorrents.append("}")
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
+                return when (url.encodedPath) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=qb51sid; path=/")
+                        .setBody("Ok.")
+
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.1.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.4")
+
+                    "/api/v2/sync/maindata" -> MockResponse().setResponseCode(200).setBody(
+                        """{"rid":1,"full_update":true,"torrents":$maindataTorrents,"categories":{},"tags":[],"server_state":{"dl_info_speed":0,"up_info_speed":0}}"""
+                    )
+
+                    "/api/v2/torrents/info" -> {
+                        infoCalls.incrementAndGet()
+                        val includeTrackers = url.queryParameter("includeTrackers")
+                        assertEquals("true", includeTrackers)
+                        val hashesQuery = url.queryParameter("hashes")
+                        infoHashesQueries.add(hashesQuery)
+                        val targetHashes = hashesQuery?.split('|')?.filter { it.isNotEmpty() }
+                            ?: (1..200).map { "h$it" }
+                        val body = targetHashes.joinToString(prefix = "[", postfix = "]") { h ->
+                            if (omitTrackersField.get()) {
+                                """{"hash":"$h","name":"$h"}"""
+                            } else {
+                                val status = if (h == "h1") 4 else 2
+                                val msg = if (h == "h1") "Unregistered torrent" else ""
+                                """{"hash":"$h","name":"$h","trackers":[{"url":"https://pt.example/announce","status":$status,"tier":0,"num_peers":1,"num_seeds":2,"num_leeches":3,"num_downloaded":4,"msg":"$msg"}]}"""
+                            }
+                        }
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+
+                    "/api/v2/torrents/trackers" -> {
+                        perTorrentTrackerCalls.incrementAndGet()
+                        val h = url.queryParameter("hash") ?: ""
+                        val status = if (h == "h1") 4 else 2
+                        val msg = if (h == "h1") "Fallback unregistered" else ""
+                        MockResponse().setResponseCode(200).setBody(
+                            """[{"url":"https://pt.example/announce","status":$status,"tier":0,"msg":"$msg"}]"""
+                        )
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+
+        try {
+            val qbServer = ServerConfig(
+                name = "QB51",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val qbClient = QBittorrentClient(qbServer, FixedNetworkPathProvider())
+            val sync = qbClient.syncMaindata(reset = true)
+            assertEquals(200, sync.torrents.size)
+            assertTrue(qbClient.supportsBatchTrackers())
+
+            // 1. Full batch uses single unfiltered /torrents/info?includeTrackers=true
+            val progressEvents = mutableListOf<Pair<Int, Int>>()
+            val fullBatch = qbClient.fetchTrackersBatch(sync.torrents, maxConcurrency = 8) { done, total ->
+                progressEvents.add(done to total)
+            }
+            assertEquals(200, fullBatch.size)
+            assertEquals(1, infoCalls.get())
+            assertNull(infoHashesQueries.single())
+            assertEquals(0, perTorrentTrackerCalls.get())
+            assertEquals(4, fullBatch["h1"]?.single()?.status)
+            assertEquals("Unregistered torrent", fullBatch["h1"]?.single()?.msg)
+            assertEquals(3, fullBatch["h1"]?.single()?.numLeeches)
+            assertEquals(2, fullBatch["h2"]?.single()?.status)
+            assertEquals(200 to 200, progressEvents.last())
+
+            // 2. Small subset uses hashes=... query filter in single request
+            val subset = sync.torrents.filter { it.hash == "h1" || it.hash == "h2" }
+            val subsetBatch = qbClient.fetchTrackersBatch(subset, maxConcurrency = 8)
+            assertEquals(2, subsetBatch.size)
+            assertEquals(2, infoCalls.get())
+            assertEquals(setOf("h1", "h2"), infoHashesQueries[1]?.split('|')?.toSet())
+            assertEquals(0, perTorrentTrackerCalls.get())
+
+            // 3. Fallback if server omits "trackers" key despite 5.1.0 version
+            omitTrackersField.set(true)
+            val fallbackBatch = qbClient.fetchTrackersBatch(subset, maxConcurrency = 4)
+            assertEquals(2, fallbackBatch.size)
+            assertEquals(2, perTorrentTrackerCalls.get())
+            assertEquals("Fallback unregistered", fallbackBatch["h1"]?.single()?.msg)
+            assertFalse(qbClient.supportsBatchTrackers())
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
     private class FakeSslSession : javax.net.ssl.SSLSession {
         override fun getId(): ByteArray = ByteArray(0)
         override fun getSessionContext() = null

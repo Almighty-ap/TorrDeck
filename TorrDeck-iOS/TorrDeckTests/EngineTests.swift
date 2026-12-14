@@ -1011,6 +1011,16 @@ final class EngineTests: XCTestCase {
         )
         XCTAssertEqual(hugeFastWithMemory.map(\.hash), ["stale"])
 
+        var hugePoolWithPaused = hugePool
+        hugePoolWithPaused.append(makeTorrent(serverID: sid, hash: "hpaused", name: "PausedHuge", state: .pausedUP, tracker: "https://site.org/announce"))
+        let hugeFastBatchCapable = TrackerDiagnosticsEngine.selectScanCandidates(
+            from: hugePoolWithPaused,
+            mode: .smartFast,
+            batchSupportedServerIDs: [sid]
+        )
+        XCTAssertEqual(hugeFastBatchCapable.count, 361)
+        XCTAssertFalse(hugeFastBatchCapable.contains(where: { $0.hash == "hpaused" }))
+
         // 4. Main list quick filter for onlyTrackerIssues (combining diagnosedIssueIDs + suspected anomalies)
         var filterState = TorrentFilterState()
         filterState.onlyTrackerIssues = true

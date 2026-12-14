@@ -347,13 +347,14 @@ enum TrackerDiagnosticsEngine {
     }
 
     /// 为数千保种规模挑选扫描目标：
-    /// - Transmission 的 `trackerStats` 可批量 RPC 一次拉取，智能快扫也覆盖全部 Transmission 种子；
-    /// - qBittorrent 需逐种拉取 `/torrents/trackers`，总量不超过阈值时全扫，大规模时优先扫描疑似红种/报错任务。
+    /// - Transmission 的 `trackerStats` 与 qBittorrent 5.1.0+ (`includeTrackers=true`) 可一次批量拉取，智能快扫覆盖范围内所有非暂停/疑似异常任务；
+    /// - 旧版 qBittorrent 需逐种拉取 `/torrents/trackers`，总量不超过阈值时全扫，大规模时优先扫描疑似红种/报错任务。
     static func selectScanCandidates(
         from torrents: [TorrentItem],
         mode: TrackerScanMode,
         qbFastDirectThreshold: Int = 350,
-        previouslyAnomalousIDs: Set<String> = []
+        previouslyAnomalousIDs: Set<String> = [],
+        batchSupportedServerIDs: Set<UUID> = []
     ) -> [TorrentItem] {
         switch mode {
         case .fullDeep:
@@ -362,17 +363,24 @@ enum TrackerDiagnosticsEngine {
             let qbTorrents = torrents.filter { $0.serverType == .qbittorrent }
             let trTorrents = torrents.filter { $0.serverType == .transmission }
 
-            let selectedQB: [TorrentItem]
-            if qbTorrents.count <= qbFastDirectThreshold {
-                selectedQB = qbTorrents.filter {
+            let batchQB = qbTorrents.filter { batchSupportedServerIDs.contains($0.serverID) }
+            let legacyQB = qbTorrents.filter { !batchSupportedServerIDs.contains($0.serverID) }
+
+            let selectedBatchQB = batchQB.filter {
+                !$0.state.isPausedGroup || isSuspectedAnomaly($0) || previouslyAnomalousIDs.contains($0.id)
+            }
+
+            let selectedLegacyQB: [TorrentItem]
+            if legacyQB.count <= qbFastDirectThreshold {
+                selectedLegacyQB = legacyQB.filter {
                     !$0.state.isPausedGroup || isSuspectedAnomaly($0) || previouslyAnomalousIDs.contains($0.id)
                 }
             } else {
-                selectedQB = qbTorrents.filter {
+                selectedLegacyQB = legacyQB.filter {
                     isSuspectedAnomaly($0) || previouslyAnomalousIDs.contains($0.id)
                 }
             }
-            return trTorrents + selectedQB
+            return trTorrents + selectedBatchQB + selectedLegacyQB
         }
     }
 

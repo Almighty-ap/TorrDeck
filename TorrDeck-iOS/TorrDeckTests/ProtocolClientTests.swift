@@ -460,4 +460,130 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertEqual(trBatch["trh1"]?.first?.msg, "Announce timed out")
         XCTAssertEqual(trBatch["trh2"]?.first?.status, 1)
     }
+
+    func testQBittorrent51IncludeTrackersBatchAndFallback() async throws {
+        XCTAssertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.1.0", webApiVersion: "2.11.4"))
+        XCTAssertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.1.2", webApiVersion: "2.12"))
+        XCTAssertFalse(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.0.4", webApiVersion: "2.11.3"))
+        XCTAssertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.1.0", webApiVersion: ""))
+        XCTAssertFalse(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.0.4", webApiVersion: ""))
+
+        let qbServer = ServerConfig(name: "QB51", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+        var infoCallCount = 0
+        var infoHashesQueries: [String?] = []
+        var perTorrentCalls = 0
+        var omitTrackersField = false
+
+        var maindataTorrents: [String: [String: Any]] = [:]
+        for i in 1...200 {
+            maindataTorrents["h\(i)"] = [
+                "name": "T\(i)",
+                "state": "stalledUP",
+                "trackers_count": 1,
+                "tracker": "https://pt.example/announce"
+            ]
+        }
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            switch url.path {
+            case "/api/v2/auth/login":
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=qb51sid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.1.0".utf8))
+            case "/api/v2/app/webapiVersion":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
+            case "/api/v2/sync/maindata":
+                let payload: [String: Any] = [
+                    "rid": 1,
+                    "full_update": true,
+                    "torrents": maindataTorrents,
+                    "categories": [String: Any](),
+                    "tags": [String](),
+                    "server_state": ["dl_info_speed": 0, "up_info_speed": 0]
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            case "/api/v2/torrents/info":
+                infoCallCount += 1
+                let includeTrackers = components?.queryItems?.first(where: { $0.name == "includeTrackers" })?.value
+                XCTAssertEqual(includeTrackers, "true")
+                let hashesQuery = components?.queryItems?.first(where: { $0.name == "hashes" })?.value
+                infoHashesQueries.append(hashesQuery)
+                let targetHashes = hashesQuery?.split(separator: "|").map(String.init) ?? (1...200).map { "h\($0)" }
+                let items: [[String: Any]] = targetHashes.map { h in
+                    if omitTrackersField {
+                        return ["hash": h, "name": h]
+                    }
+                    let isH1 = h == "h1"
+                    return [
+                        "hash": h,
+                        "name": h,
+                        "trackers": [[
+                            "url": "https://pt.example/announce",
+                            "status": isH1 ? 4 : 2,
+                            "tier": 0,
+                            "num_peers": 1,
+                            "num_seeds": 2,
+                            "num_leeches": 3,
+                            "num_downloaded": 4,
+                            "msg": isH1 ? "Unregistered torrent" : ""
+                        ]]
+                    ]
+                }
+                let data = try JSONSerialization.data(withJSONObject: items)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            case "/api/v2/torrents/trackers":
+                perTorrentCalls += 1
+                let h = components?.queryItems?.first(where: { $0.name == "hash" })?.value ?? ""
+                let isH1 = h == "h1"
+                let payload: [[String: Any]] = [[
+                    "url": "https://pt.example/announce",
+                    "status": isH1 ? 4 : 2,
+                    "tier": 0,
+                    "msg": isH1 ? "Fallback unregistered" : ""
+                ]]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+
+        let qbClient = QBittorrentClient(server: qbServer, session: makeMockSession())
+        let sync = try await qbClient.syncMaindata(reset: true)
+        XCTAssertEqual(sync.torrents.count, 200)
+        let supportsBatch = await qbClient.supportsBatchTrackers
+        XCTAssertTrue(supportsBatch)
+
+        // 1. Full batch uses single unfiltered /torrents/info?includeTrackers=true
+        let fullBatch = try await qbClient.fetchTrackersBatch(for: sync.torrents, maxConcurrency: 8, onProgress: nil)
+        XCTAssertEqual(fullBatch.count, 200)
+        XCTAssertEqual(infoCallCount, 1)
+        XCTAssertNil(infoHashesQueries[0])
+        XCTAssertEqual(perTorrentCalls, 0)
+        XCTAssertEqual(fullBatch["h1"]?.first?.status, 4)
+        XCTAssertEqual(fullBatch["h1"]?.first?.msg, "Unregistered torrent")
+        XCTAssertEqual(fullBatch["h1"]?.first?.numLeeches, 3)
+        XCTAssertEqual(fullBatch["h2"]?.first?.status, 2)
+
+        // 2. Small subset uses hashes=... query filter in single request
+        let subset = sync.torrents.filter { $0.hash == "h1" || $0.hash == "h2" }
+        let subsetBatch = try await qbClient.fetchTrackersBatch(for: subset, maxConcurrency: 8, onProgress: nil)
+        XCTAssertEqual(subsetBatch.count, 2)
+        XCTAssertEqual(infoCallCount, 2)
+        XCTAssertEqual(Set(infoHashesQueries[1]?.split(separator: "|").map(String.init) ?? []), Set(["h1", "h2"]))
+        XCTAssertEqual(perTorrentCalls, 0)
+
+        // 3. Fallback if server omits "trackers" key despite 5.1.0 version
+        omitTrackersField = true
+        let fallbackBatch = try await qbClient.fetchTrackersBatch(for: subset, maxConcurrency: 4, onProgress: nil)
+        XCTAssertEqual(fallbackBatch.count, 2)
+        XCTAssertEqual(perTorrentCalls, 2)
+        XCTAssertEqual(fallbackBatch["h1"]?.first?.msg, "Fallback unregistered")
+        let supportsBatchAfterFallback = await qbClient.supportsBatchTrackers
+        XCTAssertFalse(supportsBatchAfterFallback)
+    }
 }

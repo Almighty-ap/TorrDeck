@@ -710,6 +710,8 @@ actor TransmissionClient: TorrentClientProtocol {
         return (hash, fallback)
     }
 
+    var supportsBatchTrackers: Bool { true }
+
     func fetchTrackersBatch(
         for torrents: [TorrentItem],
         maxConcurrency: Int,

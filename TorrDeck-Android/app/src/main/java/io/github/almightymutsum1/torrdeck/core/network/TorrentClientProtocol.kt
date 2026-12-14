@@ -126,6 +126,7 @@ interface TorrentClientProtocol {
     suspend fun adjustQueue(torrents: List<TorrentItem>, action: QueueAction)
 
     suspend fun fetchTrackers(torrent: TorrentItem): List<TorrentTracker>
+    suspend fun supportsBatchTrackers(): Boolean = false
     suspend fun fetchTrackersBatch(
         torrents: List<TorrentItem>,
         maxConcurrency: Int = 6,

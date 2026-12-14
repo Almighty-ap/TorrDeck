@@ -364,7 +364,8 @@ object TrackerDiagnosticsEngine {
         torrents: List<TorrentItem>,
         mode: TrackerScanMode,
         qbFastDirectThreshold: Int = 350,
-        previouslyAnomalousIDs: Set<String> = emptySet()
+        previouslyAnomalousIDs: Set<String> = emptySet(),
+        batchSupportedServerIDs: Set<String> = emptySet()
     ): List<TorrentItem> {
         return when (mode) {
             TrackerScanMode.FULL_DEEP -> torrents
@@ -372,16 +373,23 @@ object TrackerDiagnosticsEngine {
                 val qbTorrents = torrents.filter { it.serverType == ServerType.QBITTORRENT }
                 val trTorrents = torrents.filter { it.serverType == ServerType.TRANSMISSION }
 
-                val selectedQB = if (qbTorrents.size <= qbFastDirectThreshold) {
-                    qbTorrents.filter {
+                val batchQB = qbTorrents.filter { it.serverID in batchSupportedServerIDs }
+                val legacyQB = qbTorrents.filter { it.serverID !in batchSupportedServerIDs }
+
+                val selectedBatchQB = batchQB.filter {
+                    !it.state.isPausedGroup || isSuspectedAnomaly(it) || it.id in previouslyAnomalousIDs
+                }
+
+                val selectedLegacyQB = if (legacyQB.size <= qbFastDirectThreshold) {
+                    legacyQB.filter {
                         !it.state.isPausedGroup || isSuspectedAnomaly(it) || it.id in previouslyAnomalousIDs
                     }
                 } else {
-                    qbTorrents.filter {
+                    legacyQB.filter {
                         isSuspectedAnomaly(it) || it.id in previouslyAnomalousIDs
                     }
                 }
-                trTorrents + selectedQB
+                trTorrents + selectedBatchQB + selectedLegacyQB
             }
         }
     }

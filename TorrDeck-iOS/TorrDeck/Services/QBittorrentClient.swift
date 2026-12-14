@@ -10,7 +10,9 @@ actor QBittorrentClient: TorrentClientProtocol {
     private var authenticatedRoute: ServerEndpointRoute?
     private var rid: Int = 0
     private var cachedVersion: String = ""
+    private var cachedWebApiVersion: String = ""
     private var usesV5PauseResume: Bool = false
+    private var supportsIncludeTrackers: Bool = false
     private var cachedTorrents: [String: TorrentItem] = [:]
     private var cachedCategories: [String: TorrentCategory] = [:]
     private var cachedTags: Set<String> = []
@@ -131,7 +133,48 @@ actor QBittorrentClient: TorrentClientProtocol {
         if let majorStr = cleaned.split(separator: ".").first, let major = Int(majorStr) {
             usesV5PauseResume = major >= 5
         }
+        if let apiData = try? await sendAuthorizedOnCandidate(
+            candidate,
+            path: "/api/v2/app/webapiVersion",
+            method: "GET",
+            body: nil,
+            contentType: nil,
+            retryOnAuthFailure: false
+        ) {
+            cachedWebApiVersion = String(data: apiData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        } else {
+            cachedWebApiVersion = ""
+        }
+        supportsIncludeTrackers = Self.supportsIncludeTrackers(
+            appVersion: cachedVersion,
+            webApiVersion: cachedWebApiVersion
+        )
         return ver
+    }
+
+    static func parseSemver(_ raw: String) -> (major: Int, minor: Int, patch: Int)? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        guard !cleaned.isEmpty else { return nil }
+        let core = cleaned.split(whereSeparator: { $0 == "-" || $0 == "+" || $0 == " " }).first.map(String.init) ?? cleaned
+        let parts = core.split(separator: ".")
+        guard let majorStr = parts.first, let major = Int(majorStr) else { return nil }
+        let minor = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
+        let patch = parts.count > 2 ? (Int(parts[2]) ?? 0) : 0
+        return (major, minor, patch)
+    }
+
+    static func supportsIncludeTrackers(appVersion: String, webApiVersion: String) -> Bool {
+        if let api = parseSemver(webApiVersion) {
+            return (api.major, api.minor, api.patch) >= (2, 11, 4)
+        }
+        if let app = parseSemver(appVersion) {
+            return (app.major, app.minor, app.patch) >= (5, 1, 0)
+        }
+        return false
     }
 
     private func sendAuthorized(
@@ -270,6 +313,8 @@ actor QBittorrentClient: TorrentClientProtocol {
         sidCookie = nil
         authenticatedRoute = nil
         cachedVersion = ""
+        cachedWebApiVersion = ""
+        supportsIncludeTrackers = false
         let candidate = router.currentCandidate(
             isCellularOnly: networkPath.isCellularOnly,
             pathGeneration: networkPath.pathGeneration,
@@ -809,12 +854,46 @@ actor QBittorrentClient: TorrentClientProtocol {
         try await postForm("/api/v2/torrents/\(suffix)", params: [("hashes", hashesString(torrents))])
     }
 
-    func fetchTrackers(for torrent: TorrentItem) async throws -> [TorrentTracker] {
-        let data = try await sendAuthorized(path: "/api/v2/torrents/trackers?hash=\(torrent.hash)", method: "GET")
-        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
+    var supportsBatchTrackers: Bool {
+        get async {
+            if sidCookie == nil {
+                try? await ensureSessionInitialized()
+            }
+            return supportsIncludeTrackers
         }
-        return arr.map { item in
+    }
+
+    private func ensureSessionInitialized() async throws {
+        if sidCookie != nil { return }
+        let candidate = router.currentCandidate(
+            isCellularOnly: networkPath.isCellularOnly,
+            pathGeneration: networkPath.pathGeneration,
+            forceReprobe: false
+        )
+        do {
+            try await login(using: candidate)
+            router.markSuccess(route: candidate.route)
+        } catch {
+            if candidate.route == .local,
+               EndpointRouter.isFallbackEligible(error),
+               router.recordLocalFailure() {
+                sidCookie = nil
+                authenticatedRoute = nil
+                let fallback = router.currentCandidate(
+                    isCellularOnly: networkPath.isCellularOnly,
+                    pathGeneration: networkPath.pathGeneration,
+                    forceReprobe: false
+                )
+                try await login(using: fallback)
+                router.markSuccess(route: fallback.route)
+                return
+            }
+            throw error
+        }
+    }
+
+    static func parseTrackersArray(_ arr: [[String: Any]]) -> [TorrentTracker] {
+        arr.map { item in
             TorrentTracker(
                 trId: nil,
                 url: (item["url"] as? String) ?? "",
@@ -822,11 +901,153 @@ actor QBittorrentClient: TorrentClientProtocol {
                 tier: (item["tier"] as? Int) ?? 0,
                 numPeers: (item["num_peers"] as? Int) ?? 0,
                 numSeeds: (item["num_seeds"] as? Int) ?? 0,
-                numLeeches: (item["num_leeches"] as? Int) ?? 0,
+                numLeeches: (item["num_leeches"] as? Int) ?? (item["num_leechs"] as? Int) ?? 0,
                 numDownloaded: (item["num_downloaded"] as? Int) ?? 0,
                 msg: (item["msg"] as? String) ?? ""
             )
         }
+    }
+
+    func fetchTrackers(for torrent: TorrentItem) async throws -> [TorrentTracker] {
+        let data = try await sendAuthorized(path: "/api/v2/torrents/trackers?hash=\(torrent.hash)", method: "GET")
+        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return Self.parseTrackersArray(arr)
+    }
+
+    private func fetchTrackersInfoChunk(path: String) async throws -> (byHash: [String: [TorrentTracker]], sawTrackersField: Bool, count: Int) {
+        let data = try await sendAuthorized(path: path, method: "GET")
+        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw TorrentClientError.invalidResponse("torrents/info JSON 解析失败")
+        }
+        var byHash: [String: [TorrentTracker]] = [:]
+        byHash.reserveCapacity(arr.count)
+        var sawTrackersField = false
+        for item in arr {
+            guard let hash = item["hash"] as? String, !hash.isEmpty else { continue }
+            if let rawTrackers = item["trackers"] as? [[String: Any]] {
+                sawTrackersField = true
+                byHash[hash] = Self.parseTrackersArray(rawTrackers)
+            }
+        }
+        return (byHash, sawTrackersField, arr.count)
+    }
+
+    private func fetchTrackersViaInfo(
+        for torrents: [TorrentItem],
+        maxConcurrency: Int,
+        onProgress: (@Sendable (Int, Int) -> Void)?
+    ) async throws -> (results: [String: [TorrentTracker]], supported: Bool) {
+        let total = torrents.count
+        let fetchUnfiltered = (!cachedTorrents.isEmpty && total * 2 >= cachedTorrents.count)
+            || (cachedTorrents.isEmpty && total > 80)
+
+        if fetchUnfiltered {
+            let parsed = try await fetchTrackersInfoChunk(path: "/api/v2/torrents/info?includeTrackers=true")
+            if parsed.count > 0 && !parsed.sawTrackersField {
+                return ([:], false)
+            }
+            var results: [String: [TorrentTracker]] = [:]
+            results.reserveCapacity(total)
+            for t in torrents {
+                if let list = parsed.byHash[t.hash] {
+                    results[t.hash] = list
+                }
+            }
+            onProgress?(total, total)
+            return (results, true)
+        }
+
+        let chunkSize = 80
+        var chunks: [[TorrentItem]] = []
+        var idx = 0
+        while idx < total {
+            let end = min(idx + chunkSize, total)
+            chunks.append(Array(torrents[idx..<end]))
+            idx = end
+        }
+
+        if chunks.count == 1, let onlyChunk = chunks.first {
+            let hashesParam = onlyChunk.map(\.hash).joined(separator: "%7C")
+            let parsed = try await fetchTrackersInfoChunk(path: "/api/v2/torrents/info?includeTrackers=true&hashes=\(hashesParam)")
+            if parsed.count > 0 && !parsed.sawTrackersField {
+                return ([:], false)
+            }
+            var results: [String: [TorrentTracker]] = [:]
+            results.reserveCapacity(onlyChunk.count)
+            for t in onlyChunk {
+                if let list = parsed.byHash[t.hash] {
+                    results[t.hash] = list
+                }
+            }
+            onProgress?(total, total)
+            return (results, true)
+        }
+
+        let limit = max(1, min(maxConcurrency, min(8, chunks.count)))
+        var results: [String: [TorrentTracker]] = [:]
+        results.reserveCapacity(total)
+        var completed = 0
+        var anyNonEmptySawTrackers = false
+        var anyNonEmptyMissingTrackers = false
+
+        try await withThrowingTaskGroup(of: (chunk: [TorrentItem], byHash: [String: [TorrentTracker]], sawTrackersField: Bool, count: Int).self) { group in
+            var nextChunkIdx = 0
+            for _ in 0..<limit {
+                let chunk = chunks[nextChunkIdx]
+                nextChunkIdx += 1
+                group.addTask {
+                    let hashesParam = chunk.map(\.hash).joined(separator: "%7C")
+                    let parsed = try await self.fetchTrackersInfoChunk(path: "/api/v2/torrents/info?includeTrackers=true&hashes=\(hashesParam)")
+                    return (chunk, parsed.byHash, parsed.sawTrackersField, parsed.count)
+                }
+            }
+
+            var lastProgressEmit = ContinuousClock.now
+            while let res = try await group.next() {
+                if res.count > 0 {
+                    if res.sawTrackersField {
+                        anyNonEmptySawTrackers = true
+                    } else {
+                        anyNonEmptyMissingTrackers = true
+                        group.cancelAll()
+                        break
+                    }
+                }
+                for t in res.chunk {
+                    if let list = res.byHash[t.hash] {
+                        results[t.hash] = list
+                    }
+                }
+                completed += res.chunk.count
+                if let onProgress {
+                    let now = ContinuousClock.now
+                    if completed == total || now - lastProgressEmit >= .milliseconds(80) {
+                        lastProgressEmit = now
+                        onProgress(completed, total)
+                    }
+                }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    throw CancellationError()
+                }
+                if nextChunkIdx < chunks.count {
+                    let chunk = chunks[nextChunkIdx]
+                    nextChunkIdx += 1
+                    group.addTask {
+                        let hashesParam = chunk.map(\.hash).joined(separator: "%7C")
+                        let parsed = try await self.fetchTrackersInfoChunk(path: "/api/v2/torrents/info?includeTrackers=true&hashes=\(hashesParam)")
+                        return (chunk, parsed.byHash, parsed.sawTrackersField, parsed.count)
+                    }
+                }
+            }
+        }
+
+        if anyNonEmptyMissingTrackers && !anyNonEmptySawTrackers {
+            return ([:], false)
+        }
+        return (results, true)
     }
 
     func fetchTrackersBatch(
@@ -836,6 +1057,34 @@ actor QBittorrentClient: TorrentClientProtocol {
     ) async throws -> [String: [TorrentTracker]] {
         let total = torrents.count
         guard total > 0 else { return [:] }
+
+        if sidCookie == nil {
+            try await ensureSessionInitialized()
+        }
+
+        if supportsIncludeTrackers {
+            do {
+                let batch = try await fetchTrackersViaInfo(
+                    for: torrents,
+                    maxConcurrency: maxConcurrency,
+                    onProgress: onProgress
+                )
+                if batch.supported {
+                    return batch.results
+                }
+                supportsIncludeTrackers = false
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let err as TorrentClientError {
+                switch err {
+                case .authenticationFailed, .ipBanned, .networkError:
+                    throw err
+                case .invalidURL, .serverError, .invalidResponse, .unsupported:
+                    supportsIncludeTrackers = false
+                }
+            }
+        }
+
         let limit = max(1, min(maxConcurrency, 16))
         var results: [String: [TorrentTracker]] = [:]
         results.reserveCapacity(total)

@@ -541,6 +541,8 @@ class TransmissionClient(
         return parseTrTorrent(first, serverID = server.id).inlineTrackers
     }
 
+    override suspend fun supportsBatchTrackers(): Boolean = true
+
     override suspend fun fetchTrackersBatch(
         torrents: List<TorrentItem>,
         maxConcurrency: Int,

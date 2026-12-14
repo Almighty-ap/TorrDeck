@@ -1092,10 +1092,19 @@ final class AppState {
                 }
                 return Set(self.servers.map(\.id))
             }()
+            var batchSupportedServerIDs = Set<UUID>()
+            for srv in self.servers where scopedServerIDs.contains(srv.id) && srv.type == .qbittorrent {
+                if let cli = self.client(for: srv.id), await cli.supportsBatchTrackers {
+                    batchSupportedServerIDs.insert(srv.id)
+                }
+            }
+            if Task.isCancelled { return }
+
             let candidates = TrackerDiagnosticsEngine.selectScanCandidates(
                 from: scopeTorrents,
                 mode: activeMode,
-                previouslyAnomalousIDs: self.knownAnomalousTorrentIDs
+                previouslyAnomalousIDs: self.knownAnomalousTorrentIDs,
+                batchSupportedServerIDs: batchSupportedServerIDs
             )
             self.trackerScanProgressTotal = candidates.count
 

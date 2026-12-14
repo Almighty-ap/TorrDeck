@@ -1018,6 +1018,15 @@ class EngineTests {
         )
         assertEquals(listOf("stale"), hugeFastWithMemory.map { it.hash })
 
+        val hugePoolWithPaused = hugePool + makeTorrent(serverID = sid, hash = "hpaused", name = "PausedHuge", state = TorrentUnifiedState.PAUSED_UP, tracker = "https://site.org/announce")
+        val hugeFastBatchCapable = TrackerDiagnosticsEngine.selectScanCandidates(
+            torrents = hugePoolWithPaused,
+            mode = TrackerScanMode.SMART_FAST,
+            batchSupportedServerIDs = setOf(sid)
+        )
+        assertEquals(361, hugeFastBatchCapable.size)
+        assertFalse(hugeFastBatchCapable.any { it.hash == "hpaused" })
+
         val filterState = TorrentFilterState(onlyTrackerIssues = true)
         assertFalse(filterState.isEmpty)
         val filtered = TorrentEngine.filter(

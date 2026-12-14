@@ -26,6 +26,7 @@ import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerConnectionState
 import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
 import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
+import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.core.model.SpeedSample
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckWidgetConstants
@@ -1537,10 +1538,23 @@ class AppState(
                     servers.mapTo(mutableSetOf()) { it.id }
                 }
 
+                val batchSupportedServerIDs = mutableSetOf<String>()
+                for (srv in servers) {
+                    if (srv.id in scopedServerIDs && srv.type == ServerType.QBITTORRENT) {
+                        val cli = client(srv.id) ?: continue
+                        if (!isActive) return@launch
+                        if (cli.supportsBatchTrackers()) {
+                            batchSupportedServerIDs.add(srv.id)
+                        }
+                    }
+                }
+                if (!isActive) return@launch
+
                 val candidates = TrackerDiagnosticsEngine.selectScanCandidates(
                     torrents = scopeTorrents,
                     mode = activeMode,
-                    previouslyAnomalousIDs = knownAnomalousTorrentIDs
+                    previouslyAnomalousIDs = knownAnomalousTorrentIDs,
+                    batchSupportedServerIDs = batchSupportedServerIDs
                 )
                 trackerScanProgressTotal = candidates.size
 

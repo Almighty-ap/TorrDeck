@@ -40,6 +40,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
@@ -74,7 +75,13 @@ class QBittorrentClient(
     private var cachedVersion: String = ""
 
     @Volatile
+    private var cachedWebApiVersion: String = ""
+
+    @Volatile
     private var usesV5PauseResume: Boolean = false
+
+    @Volatile
+    private var supportsIncludeTrackers: Boolean = false
 
     private val cachedTorrents = mutableMapOf<String, TorrentItem>()
     private val cachedCategories = mutableMapOf<String, TorrentCategory>()
@@ -159,6 +166,24 @@ class QBittorrentClient(
         if (major != null) {
             usesV5PauseResume = major >= 5
         }
+        cachedWebApiVersion = try {
+            val apiData = sendAuthorizedOnCandidate(
+                candidate = candidate,
+                path = "/api/v2/app/webapiVersion",
+                method = "GET",
+                body = null,
+                retryOnAuthFailure = false
+            )
+            apiData.toString(Charsets.UTF_8).trim()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            ""
+        }
+        supportsIncludeTrackers = supportsIncludeTrackers(
+            appVersion = cachedVersion,
+            webApiVersion = cachedWebApiVersion
+        )
         return ver
     }
 
@@ -301,6 +326,8 @@ class QBittorrentClient(
         sidCookie = null
         authenticatedRoute = null
         cachedVersion = ""
+        cachedWebApiVersion = ""
+        supportsIncludeTrackers = false
         val candidate = router.currentCandidate(
             isCellularOnly = networkPath.isCellularOnly,
             pathGeneration = networkPath.pathGeneration,
@@ -676,6 +703,53 @@ class QBittorrentClient(
         postForm("/api/v2/torrents/$suffix", listOf("hashes" to hashesString(torrents)))
     }
 
+    override suspend fun supportsBatchTrackers(): Boolean {
+        if (sidCookie == null) {
+            try {
+                ensureSessionInitialized()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
+        }
+        return supportsIncludeTrackers
+    }
+
+    private suspend fun ensureSessionInitialized() {
+        if (sidCookie != null) return
+        loginMutex.withLock {
+            if (sidCookie != null) return
+            val candidate = router.currentCandidate(
+                isCellularOnly = networkPath.isCellularOnly,
+                pathGeneration = networkPath.pathGeneration,
+                forceReprobe = false
+            )
+            try {
+                login(candidate)
+                router.markSuccess(candidate.route)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Throwable) {
+                if (candidate.route == ServerEndpointRoute.LOCAL &&
+                    EndpointRouter.isFallbackEligible(error) &&
+                    router.recordLocalFailure()
+                ) {
+                    sidCookie = null
+                    authenticatedRoute = null
+                    val fallback = router.currentCandidate(
+                        isCellularOnly = networkPath.isCellularOnly,
+                        pathGeneration = networkPath.pathGeneration,
+                        forceReprobe = false
+                    )
+                    login(fallback)
+                    router.markSuccess(fallback.route)
+                } else {
+                    throw error
+                }
+            }
+        }
+    }
+
     override suspend fun fetchTrackers(torrent: TorrentItem): List<TorrentTracker> {
         val data = sendAuthorized(path = "/api/v2/torrents/trackers?hash=${torrent.hash}", method = "GET")
         val arr = try {
@@ -683,21 +757,126 @@ class QBittorrentClient(
         } catch (_: Throwable) {
             null
         } ?: return emptyList()
+        return parseTrackersArray(arr)
+    }
 
-        return arr.mapNotNull { elem ->
-            val item = elem as? JsonObject ?: return@mapNotNull null
-            TorrentTracker(
-                trId = null,
-                url = item.str("url") ?: "",
-                status = item.intVal("status"),
-                tier = item.intVal("tier"),
-                numPeers = item.intVal("num_peers"),
-                numSeeds = item.intVal("num_seeds"),
-                numLeeches = item.intVal("num_leechs"),
-                numDownloaded = item.intVal("num_downloaded"),
-                msg = item.str("msg") ?: ""
-            )
+    private data class TrackersInfoChunkResult(
+        val byHash: Map<String, List<TorrentTracker>>,
+        val sawTrackersField: Boolean,
+        val count: Int
+    )
+
+    private suspend fun fetchTrackersInfoChunk(path: String): TrackersInfoChunkResult {
+        val data = sendAuthorized(path = path, method = "GET")
+        val arr = try {
+            TorrDeckJson.compact.parseToJsonElement(data.toString(Charsets.UTF_8)) as? JsonArray
+        } catch (_: Throwable) {
+            null
+        } ?: throw TorrentClientError.InvalidResponse("torrents/info JSON 解析失败")
+
+        val byHash = HashMap<String, List<TorrentTracker>>(arr.size)
+        var sawTrackersField = false
+        for (elem in arr) {
+            val item = elem as? JsonObject ?: continue
+            val hash = item.str("hash") ?: continue
+            if (hash.isEmpty()) continue
+            val rawTrackers = item["trackers"] as? JsonArray
+            if (rawTrackers != null) {
+                sawTrackersField = true
+                byHash[hash] = parseTrackersArray(rawTrackers)
+            }
         }
+        return TrackersInfoChunkResult(byHash = byHash, sawTrackersField = sawTrackersField, count = arr.size)
+    }
+
+    private suspend fun fetchTrackersViaInfo(
+        torrents: List<TorrentItem>,
+        maxConcurrency: Int,
+        onProgress: ((completed: Int, total: Int) -> Unit)?
+    ): Pair<Map<String, List<TorrentTracker>>, Boolean> {
+        val total = torrents.size
+        val cachedTorrentCount = synchronized(stateLock) { cachedTorrents.size }
+        val fetchUnfiltered = (cachedTorrentCount > 0 && total * 2 >= cachedTorrentCount) ||
+            (cachedTorrentCount == 0 && total > 80)
+
+        if (fetchUnfiltered) {
+            val parsed = fetchTrackersInfoChunk("/api/v2/torrents/info?includeTrackers=true")
+            if (parsed.count > 0 && !parsed.sawTrackersField) {
+                return emptyMap<String, List<TorrentTracker>>() to false
+            }
+            val results = LinkedHashMap<String, List<TorrentTracker>>(total)
+            for (t in torrents) {
+                parsed.byHash[t.hash]?.let { results[t.hash] = it }
+            }
+            onProgress?.invoke(total, total)
+            return results to true
+        }
+
+        val chunks = torrents.chunked(80)
+        if (chunks.size == 1) {
+            val onlyChunk = chunks[0]
+            val hashesParam = onlyChunk.joinToString("%7C") { it.hash }
+            val parsed = fetchTrackersInfoChunk("/api/v2/torrents/info?includeTrackers=true&hashes=$hashesParam")
+            if (parsed.count > 0 && !parsed.sawTrackersField) {
+                return emptyMap<String, List<TorrentTracker>>() to false
+            }
+            val results = LinkedHashMap<String, List<TorrentTracker>>(onlyChunk.size)
+            for (t in onlyChunk) {
+                parsed.byHash[t.hash]?.let { results[t.hash] = it }
+            }
+            onProgress?.invoke(total, total)
+            return results to true
+        }
+
+        val limit = maxConcurrency.coerceIn(1, minOf(8, chunks.size))
+        val results = ConcurrentHashMap<String, List<TorrentTracker>>(total)
+        val completedCount = AtomicInteger(0)
+        val cursor = AtomicInteger(0)
+        val anyNonEmptySawTrackers = AtomicBoolean(false)
+        val anyNonEmptyMissingTrackers = AtomicBoolean(false)
+        val progressLock = Any()
+        var lastProgressNanos = System.nanoTime()
+
+        coroutineScope {
+            repeat(limit) {
+                launch {
+                    while (!anyNonEmptyMissingTrackers.get()) {
+                        ensureActive()
+                        val idx = cursor.getAndIncrement()
+                        if (idx >= chunks.size) break
+                        val chunk = chunks[idx]
+                        val hashesParam = chunk.joinToString("%7C") { it.hash }
+                        val parsed = fetchTrackersInfoChunk("/api/v2/torrents/info?includeTrackers=true&hashes=$hashesParam")
+                        if (parsed.count > 0) {
+                            if (parsed.sawTrackersField) {
+                                anyNonEmptySawTrackers.set(true)
+                            } else {
+                                anyNonEmptyMissingTrackers.set(true)
+                                return@launch
+                            }
+                        }
+                        for (t in chunk) {
+                            parsed.byHash[t.hash]?.let { results[t.hash] = it }
+                        }
+                        val done = completedCount.addAndGet(chunk.size)
+                        if (onProgress != null) {
+                            synchronized(progressLock) {
+                                val now = System.nanoTime()
+                                if (done == total || (now - lastProgressNanos) >= 80_000_000L) {
+                                    lastProgressNanos = now
+                                    onProgress(done, total)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (anyNonEmptyMissingTrackers.get() && !anyNonEmptySawTrackers.get()) {
+            return emptyMap<String, List<TorrentTracker>>() to false
+        }
+        return results.toMap() to true
     }
 
     override suspend fun fetchTrackersBatch(
@@ -707,6 +886,38 @@ class QBittorrentClient(
     ): Map<String, List<TorrentTracker>> {
         val total = torrents.size
         if (total == 0) return emptyMap()
+
+        if (sidCookie == null) {
+            ensureSessionInitialized()
+        }
+
+        if (supportsIncludeTrackers) {
+            try {
+                val (batch, supported) = fetchTrackersViaInfo(
+                    torrents = torrents,
+                    maxConcurrency = maxConcurrency,
+                    onProgress = onProgress
+                )
+                if (supported) {
+                    return batch
+                }
+                supportsIncludeTrackers = false
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: TorrentClientError) {
+                when (e) {
+                    is TorrentClientError.AuthenticationFailed,
+                    is TorrentClientError.IpBanned,
+                    is TorrentClientError.NetworkError -> throw e
+                    is TorrentClientError.InvalidURL,
+                    is TorrentClientError.ServerError,
+                    is TorrentClientError.InvalidResponse,
+                    is TorrentClientError.Unsupported -> {
+                        supportsIncludeTrackers = false
+                    }
+                }
+            }
+        }
 
         val limit = maxConcurrency.coerceIn(1, 16)
         val results = ConcurrentHashMap<String, List<TorrentTracker>>(total)
@@ -996,6 +1207,52 @@ class QBittorrentClient(
     }
 
     companion object {
+        fun parseSemver(raw: String): Triple<Int, Int, Int>? {
+            var cleaned = raw.trim()
+            if (cleaned.startsWith("v") || cleaned.startsWith("V")) {
+                cleaned = cleaned.drop(1)
+            }
+            if (cleaned.isEmpty()) return null
+            val core = cleaned.split('-', '+', ' ').firstOrNull().orEmpty()
+            val parts = core.split('.')
+            val major = parts.firstOrNull()?.toIntOrNull() ?: return null
+            val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
+            val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
+            return Triple(major, minor, patch)
+        }
+
+        private fun isVersionAtLeast(v: Triple<Int, Int, Int>, reqMajor: Int, reqMinor: Int, reqPatch: Int): Boolean {
+            if (v.first != reqMajor) return v.first > reqMajor
+            if (v.second != reqMinor) return v.second > reqMinor
+            return v.third >= reqPatch
+        }
+
+        fun supportsIncludeTrackers(appVersion: String, webApiVersion: String): Boolean {
+            parseSemver(webApiVersion)?.let { api ->
+                return isVersionAtLeast(api, 2, 11, 4)
+            }
+            parseSemver(appVersion)?.let { app ->
+                return isVersionAtLeast(app, 5, 1, 0)
+            }
+            return false
+        }
+
+        fun parseTrackersArray(arr: JsonArray): List<TorrentTracker> =
+            arr.mapNotNull { elem ->
+                val item = elem as? JsonObject ?: return@mapNotNull null
+                TorrentTracker(
+                    trId = null,
+                    url = item.str("url") ?: "",
+                    status = item.intVal("status"),
+                    tier = item.intVal("tier"),
+                    numPeers = item.intVal("num_peers"),
+                    numSeeds = item.intVal("num_seeds"),
+                    numLeeches = item.intOpt("num_leeches") ?: item.intVal("num_leechs"),
+                    numDownloaded = item.intVal("num_downloaded"),
+                    msg = item.str("msg") ?: ""
+                )
+            }
+
         fun extractSID(setCookieHeader: String): String? {
             for (part in setCookieHeader.split(';')) {
                 val trimmed = part.trim()

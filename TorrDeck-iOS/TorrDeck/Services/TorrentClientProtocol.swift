@@ -98,6 +98,7 @@ protocol TorrentClientProtocol: Sendable {
         maxConcurrency: Int,
         onProgress: (@Sendable (Int, Int) -> Void)?
     ) async throws -> [String: [TorrentTracker]]
+    var supportsBatchTrackers: Bool { get async }
     func addTrackers(to torrent: TorrentItem, urls: [String]) async throws
     func editTracker(on torrent: TorrentItem, origUrl: String, newUrl: String, trackerId: Int?) async throws
     func removeTrackers(from torrent: TorrentItem, urls: [String], trackerIds: [Int]) async throws
@@ -113,6 +114,12 @@ protocol TorrentClientProtocol: Sendable {
     func fetchPreferences() async throws -> ServerPreferences
     func updatePreferences(_ prefs: ServerPreferences) async throws
     func fetchServerLogs(lastKnownId: Int) async throws -> [QbLogEntry]
+}
+
+extension TorrentClientProtocol {
+    var supportsBatchTrackers: Bool {
+        get async { false }
+    }
 }
 
 enum QueueAction: String, Sendable {
