@@ -12,6 +12,7 @@ struct TorrentDetailView: View {
     @State private var peers: [TorrentPeer] = []
     @State private var files: [TorrentFileEntry] = []
     @State private var peerGeoMap: [String: PeerGeoInfo] = [:]
+    @State private var crossSeeds: [CrossSeedMatch] = []
 
     @State private var showRenameAlert: Bool = false
     @State private var renameText: String = ""
@@ -133,10 +134,26 @@ struct TorrentDetailView: View {
         }
     }
 
+    private func crossSeedStructureKey(for t: TorrentItem, pool: [TorrentItem]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(t.id)
+        hasher.combine(t.contentPath)
+        hasher.combine(t.name)
+        hasher.combine(t.size)
+        hasher.combine(pool.count)
+        for item in pool {
+            hasher.combine(item.id)
+            hasher.combine(item.contentPath)
+            hasher.combine(item.size)
+        }
+        return hasher.finalize()
+    }
+
     // MARK: - Tab 1: General
 
     private func generalTab(_ t: TorrentItem) -> some View {
-        let crossSeeds = TorrentEngine.findCrossSeeds(for: [t], within: appState.allTorrents)
+        let poolSnapshot = appState.allTorrents
+        let structureKey = crossSeedStructureKey(for: t, pool: poolSnapshot)
         let pct = min(max(t.progress, 0), 1)
         let shareKey = "\(t.id):\(t.ratioLimit):\(t.seedingTimeLimit)"
 
@@ -446,6 +463,15 @@ struct TorrentDetailView: View {
             .padding(14)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .task(id: structureKey) {
+            let target = t
+            let pool = poolSnapshot
+            let matches = await Task.detached(priority: .utility) {
+                TorrentEngine.findCrossSeeds(for: [target], within: pool)
+            }.value
+            guard !Task.isCancelled else { return }
+            crossSeeds = matches
+        }
         .onAppear {
             syncShareLimitDraftIfNeeded(for: t, key: shareKey)
         }
@@ -894,7 +920,7 @@ struct TorrentDetailView: View {
                                             guard let cli = appState.client(for: t.serverID) else { return }
                                             do {
                                                 try await cli.removeTrackers(from: t, urls: [tr.url], trackerIds: tr.trId.map { [$0] } ?? [])
-                                                AppLogger.shared.info("Tracker", "已删除 Tracker: \(tr.url)")
+                                                AppLogger.shared.info("Tracker", "已删除 Tracker: \(TrackerDiagnosticsEngine.redactTrackerURL(tr.url))")
                                                 await loadDetails(for: t)
                                                 appState.showToast("删除 tracker 成功")
                                             } catch {
@@ -944,7 +970,10 @@ struct TorrentDetailView: View {
                         guard let cli = appState.client(for: t.serverID) else { return }
                         do {
                             try await cli.editTracker(on: t, origUrl: orig.url, newUrl: editTrackerNewURL, trackerId: orig.trId)
-                            AppLogger.shared.info("Tracker", "已修改 Tracker: \(orig.url) -> \(editTrackerNewURL)")
+                            AppLogger.shared.info(
+                                "Tracker",
+                                "已修改 Tracker: \(TrackerDiagnosticsEngine.redactTrackerURL(orig.url)) -> \(TrackerDiagnosticsEngine.redactTrackerURL(editTrackerNewURL))"
+                            )
                             await loadDetails(for: t)
                             appState.showToast("修改 tracker 成功")
                         } catch {
@@ -962,11 +991,17 @@ struct TorrentDetailView: View {
 
     private func peersTab(_ t: TorrentItem) -> some View {
         let sortedPeers = peers.sorted { lhs, rhs in
+            let reverse = appState.settings.peerReverseOrder
             switch appState.settings.peerSortIndex {
-            case 1: return appState.settings.peerReverseOrder ? lhs.upSpeed < rhs.upSpeed : lhs.upSpeed > rhs.upSpeed
-            case 2: return appState.settings.peerReverseOrder ? lhs.progress < rhs.progress : lhs.progress > rhs.progress
-            default: return appState.settings.peerReverseOrder ? lhs.dlSpeed < rhs.dlSpeed : lhs.dlSpeed > rhs.dlSpeed
+            case 1:
+                if lhs.upSpeed != rhs.upSpeed { return reverse ? lhs.upSpeed < rhs.upSpeed : lhs.upSpeed > rhs.upSpeed }
+            case 2:
+                if lhs.progress != rhs.progress { return reverse ? lhs.progress < rhs.progress : lhs.progress > rhs.progress }
+            default:
+                if lhs.dlSpeed != rhs.dlSpeed { return reverse ? lhs.dlSpeed < rhs.dlSpeed : lhs.dlSpeed > rhs.dlSpeed }
             }
+            if lhs.ip != rhs.ip { return lhs.ip < rhs.ip }
+            return lhs.port < rhs.port
         }
 
         return ScrollView {
@@ -1003,7 +1038,7 @@ struct TorrentDetailView: View {
                         GlassContentCard(cornerRadius: 16) {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Text("\(peer.ip):\(peer.port)")
+                                    Text(Formatters.peerEndpoint(ip: peer.ip, port: peer.port))
                                         .font(.subheadline.weight(.semibold).monospacedDigit())
                                     Spacer()
                                     Text("\(Int(peer.progress * 100))%")
@@ -1026,7 +1061,11 @@ struct TorrentDetailView: View {
                                 }
 
                                 HStack {
-                                    if let geo {
+                                    if !appState.settings.enablePeerGeoLookup {
+                                        Text(peer.country.isEmpty ? "归属地查询已关闭" : peer.country)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    } else if let geo {
                                         Text(geo.summaryText.isEmpty ? "地址查询无结果" : geo.summaryText)
                                             .font(.caption2)
                                             .foregroundStyle(.blue)
@@ -1034,7 +1073,8 @@ struct TorrentDetailView: View {
                                         Text(peer.country.isEmpty ? "详细地址查询中..." : peer.country)
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
-                                            .task {
+                                            .task(id: peer.ip) {
+                                                guard appState.settings.enablePeerGeoLookup else { return }
                                                 if let fetched = await IPGeoService.shared.lookup(ip: peer.ip) {
                                                     peerGeoMap[peer.ip] = fetched
                                                 }
@@ -1063,9 +1103,10 @@ struct TorrentDetailView: View {
         )) {
             Button("确认禁止", role: .destructive) {
                 if let p = banCandidate, let cli = appState.client(for: t.serverID) {
+                    let endpoint = Formatters.peerEndpoint(ip: p.ip, port: p.port)
                     Task {
                         do {
-                            try await cli.banPeer(ipPort: "\(p.ip):\(p.port)")
+                            try await cli.banPeer(ipPort: endpoint)
                             appState.showToast("禁用Peers成功, IP: \(p.ip)")
                             await loadDetails(for: t)
                         } catch {
@@ -1076,7 +1117,7 @@ struct TorrentDetailView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(banCandidate.map { "\($0.ip):\($0.port)" } ?? "")
+            Text(banCandidate.map { Formatters.peerEndpoint(ip: $0.ip, port: $0.port) } ?? "")
         }
     }
 

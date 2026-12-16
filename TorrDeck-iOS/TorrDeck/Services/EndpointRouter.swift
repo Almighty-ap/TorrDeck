@@ -1,6 +1,15 @@
 import Foundation
 import Network
 
+extension Error {
+    var isTaskCancellation: Bool {
+        if self is CancellationError { return true }
+        if let urlError = self as? URLError, urlError.code == .cancelled { return true }
+        let nsErr = self as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
+}
+
 protocol NetworkPathProviding: Sendable {
     var isCellularOnly: Bool { get }
     var pathGeneration: Int { get }
@@ -138,6 +147,9 @@ struct EndpointRouter: Sendable {
     }
 
     static func isFallbackEligible(_ error: Error) -> Bool {
+        if error.isTaskCancellation {
+            return false
+        }
         if let clientErr = error as? TorrentClientError {
             switch clientErr {
             case .networkError:
@@ -148,11 +160,11 @@ struct EndpointRouter: Sendable {
                 return false
             }
         }
-        if error is URLError {
-            return true
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
         }
         let nsErr = error as NSError
-        return nsErr.domain == NSURLErrorDomain
+        return nsErr.domain == NSURLErrorDomain && nsErr.code != NSURLErrorCancelled
     }
 }
 
@@ -207,6 +219,8 @@ enum ServerRequestHeaderInjector {
         for header in active {
             let key = header.key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else { continue }
+            guard !key.contains("\r"), !key.contains("\n"),
+                  !header.value.contains("\r"), !header.value.contains("\n") else { continue }
             let lower = key.lowercased()
             if lower == "cookie" {
                 let val = header.value.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,14 +1,20 @@
 package io.github.almightymutsum1.torrdeck.widget
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import androidx.glance.GlanceId
 import androidx.glance.action.ActionParameters
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.updateAll
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
@@ -22,7 +28,7 @@ import io.github.almightymutsum1.torrdeck.core.network.DefaultTorrentClientFacto
 import io.github.almightymutsum1.torrdeck.core.network.NetworkPathProviding
 import io.github.almightymutsum1.torrdeck.core.network.TorrentClientFactory
 import io.github.almightymutsum1.torrdeck.core.security.AndroidKeystoreCredentialStore
-import io.github.almightymutsum1.torrdeck.core.security.InMemoryCredentialStore
+import io.github.almightymutsum1.torrdeck.core.security.CredentialStorageException
 import io.github.almightymutsum1.torrdeck.core.security.KeyValueStorage
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.security.ServerCredentialStoring
@@ -33,6 +39,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import java.io.File
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 
 object WidgetRefreshRunner {
     suspend fun refreshHeadless(
@@ -121,10 +128,17 @@ class WidgetRefreshWorker(
     override suspend fun doWork(): Result {
         val appContext = applicationContext
         val storage = PersistenceService.defaultStorage(appContext)
+        // Never fall back to an empty in-memory credential store on Keystore errors,
+        // otherwise headless refresh would hit qBittorrent/Transmission with blank passwords
+        // and risk triggering IP bans.
         val creds: ServerCredentialStoring = try {
             AndroidKeystoreCredentialStore(appContext)
-        } catch (_: Throwable) {
-            InMemoryCredentialStore()
+        } catch (e: Throwable) {
+            AppLogger.shared.error(
+                "Widget",
+                "安全凭证库不可用，已中止小组件后台刷新以防触发鉴权封禁: ${e.message ?: e.javaClass.simpleName}"
+            )
+            return Result.failure()
         }
         val networkMonitor = AndroidNetworkPathMonitor(appContext)
         return try {
@@ -141,6 +155,9 @@ class WidgetRefreshWorker(
             Result.success()
         } catch (ce: CancellationException) {
             throw ce
+        } catch (e: CredentialStorageException) {
+            AppLogger.shared.error("Widget", "读取服务器凭证失败，已中止小组件刷新: ${e.message}")
+            Result.failure()
         } catch (e: Exception) {
             AppLogger.shared.error("Widget", "后台刷新小组件失败: ${e.message}")
             Result.retry()
@@ -151,11 +168,53 @@ class WidgetRefreshWorker(
 
     companion object {
         const val UNIQUE_WORK_NAME = "torrdeck_widget_refresh_work"
+        const val PERIODIC_WORK_NAME = "torrdeck_widget_periodic_refresh_work"
+        const val PERIODIC_INTERVAL_MINUTES = 15L
+
+        private fun networkConstraints(): Constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
 
         fun enqueueNow(context: Context) {
-            val request = OneTimeWorkRequestBuilder<WidgetRefreshWorker>().build()
+            val request = OneTimeWorkRequestBuilder<WidgetRefreshWorker>()
+                .setConstraints(networkConstraints())
+                .build()
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+        }
+
+        fun schedulePeriodic(context: Context) {
+            val request = PeriodicWorkRequestBuilder<WidgetRefreshWorker>(
+                PERIODIC_INTERVAL_MINUTES,
+                TimeUnit.MINUTES
+            )
+                .setConstraints(networkConstraints())
+                .build()
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniquePeriodicWork(
+                    PERIODIC_WORK_NAME,
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    request
+                )
+        }
+
+        fun hasActiveWidgets(context: Context): Boolean {
+            val appContext = context.applicationContext
+            val manager = AppWidgetManager.getInstance(appContext) ?: return false
+            val overviewIds = manager.getAppWidgetIds(
+                ComponentName(appContext, TorrDeckOverviewWidgetReceiver::class.java)
+            )
+            val serverIds = manager.getAppWidgetIds(
+                ComponentName(appContext, TorrDeckServerWidgetReceiver::class.java)
+            )
+            return overviewIds.isNotEmpty() || serverIds.isNotEmpty()
+        }
+
+        fun cancelPeriodicIfNoWidgets(context: Context) {
+            if (!hasActiveWidgets(context)) {
+                WorkManager.getInstance(context.applicationContext)
+                    .cancelUniqueWork(PERIODIC_WORK_NAME)
+            }
         }
     }
 }

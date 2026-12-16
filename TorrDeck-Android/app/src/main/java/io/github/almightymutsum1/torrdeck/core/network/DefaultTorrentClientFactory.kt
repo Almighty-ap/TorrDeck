@@ -2,20 +2,26 @@ package io.github.almightymutsum1.torrdeck.core.network
 
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
+import io.github.almightymutsum1.torrdeck.core.model.TorrDeckJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
@@ -58,6 +64,14 @@ internal data class HttpResult(
     val bodyBytes: ByteArray
 )
 
+internal data class StreamingJsonHttpResult(
+    val code: Int,
+    val setCookies: List<String>,
+    val transmissionSessionId: String?,
+    val json: JsonElement?,
+    val errorBody: String
+)
+
 internal fun OkHttpClient.withTimeoutSeconds(timeoutSeconds: Double): OkHttpClient {
     val timeoutMs = (timeoutSeconds * 1000.0).toLong().coerceAtLeast(100L)
     return newBuilder()
@@ -84,6 +98,65 @@ internal suspend fun OkHttpClient.executeCall(request: Request): HttpResult =
                     transmissionSessionId = resp.header("X-Transmission-Session-Id"),
                     bodyBytes = resp.body?.bytes() ?: ByteArray(0)
                 )
+            }
+        } finally {
+            completionHandle?.dispose()
+        }
+    }
+
+/**
+ * Streams JSON responses directly from OkHttp's InputStream via kotlinx.serialization
+ * `decodeFromStream` to avoid holding a full raw ByteArray + UTF-16 String copy in memory
+ * on multi-thousand torrent libraries.
+ */
+@OptIn(ExperimentalSerializationApi::class)
+internal suspend fun OkHttpClient.executeCallStreamingJson(request: Request): StreamingJsonHttpResult =
+    withContext(Dispatchers.IO) {
+        val call = newCall(request)
+        val completionHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        try {
+            call.execute().use { resp ->
+                val code = resp.code
+                val cookies = resp.headers("Set-Cookie")
+                val trSid = resp.header("X-Transmission-Session-Id")
+                val body = resp.body
+                if (code !in 200..299) {
+                    val errText = body?.string() ?: ""
+                    StreamingJsonHttpResult(
+                        code = code,
+                        setCookies = cookies,
+                        transmissionSessionId = trSid,
+                        json = null,
+                        errorBody = errText
+                    )
+                } else {
+                    val parsed = if (body != null) {
+                        try {
+                            body.byteStream().use { stream ->
+                                TorrDeckJson.compact.decodeFromStream<JsonElement>(stream)
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (io: IOException) {
+                            throw io
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    StreamingJsonHttpResult(
+                        code = code,
+                        setCookies = cookies,
+                        transmissionSessionId = trSid,
+                        json = parsed,
+                        errorBody = ""
+                    )
+                }
             }
         } finally {
             completionHandle?.dispose()

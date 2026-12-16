@@ -74,8 +74,6 @@ import io.github.almightymutsum1.torrdeck.core.model.WidgetClientKind
 import io.github.almightymutsum1.torrdeck.core.model.WidgetDashboardSnapshot
 import io.github.almightymutsum1.torrdeck.core.model.WidgetFormatters
 import io.github.almightymutsum1.torrdeck.core.model.WidgetServerSnapshot
-import io.github.almightymutsum1.torrdeck.core.security.AndroidKeystoreCredentialStore
-import io.github.almightymutsum1.torrdeck.core.security.InMemoryCredentialStore
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.security.WidgetDataStore
 import io.github.almightymutsum1.torrdeck.ui.theme.AppBackgroundLayer
@@ -120,10 +118,40 @@ class TorrDeckServerWidget : GlanceAppWidget() {
 class TorrDeckServerWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TorrDeckServerWidget()
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        try {
+            WidgetRefreshWorker.schedulePeriodic(context)
+            WidgetRefreshWorker.enqueueNow(context)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        super.onUpdate(context, appWidgetManager, appWidgetIds)
+        try {
+            WidgetRefreshWorker.schedulePeriodic(context)
+            WidgetRefreshWorker.enqueueNow(context)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         super.onDeleted(context, appWidgetIds)
         for (id in appWidgetIds) {
             WidgetServerPrefs.clearServerId(context, id)
+        }
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        try {
+            WidgetRefreshWorker.cancelPeriodicIfNoWidgets(context)
+        } catch (_: Throwable) {
         }
     }
 }
@@ -403,12 +431,7 @@ class ServerWidgetConfigActivity : ComponentActivity() {
 
         val storage = PersistenceService.defaultStorage(this)
         val settings = PersistenceService.loadGlobalSettings(storage)
-        val creds = try {
-            AndroidKeystoreCredentialStore(this)
-        } catch (_: Throwable) {
-            InMemoryCredentialStore()
-        }
-        val configuredServers = PersistenceService.loadServers(storage, creds)
+        val configuredServers = PersistenceService.loadServerMetadataOnly(storage)
         val snapshot = WidgetDataStore.loadSnapshot(this)
         val currentServerId = WidgetServerPrefs.getServerId(this, appWidgetId)
 

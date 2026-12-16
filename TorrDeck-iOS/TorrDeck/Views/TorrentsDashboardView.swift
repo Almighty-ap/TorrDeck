@@ -576,11 +576,12 @@ struct TorrentsDashboardView: View {
 
     private var statusTabsStrip: some View {
         let visibleTabs = appState.settings.customStatusOrder.filter(\.isVisible)
+        let counts = appState.statusTabCounts
         return ScrollView(.horizontal, showsIndicators: false) {
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     ForEach(visibleTabs) { cfg in
-                        let count = appState.scopedTorrents.filter { cfg.key.matches($0) }.count
+                        let count = counts[cfg.key] ?? 0
                         Button {
                             withAnimation(.snappy) {
                                 appState.selectedStatusTab = cfg.key

@@ -7,6 +7,12 @@ struct SettingsView: View {
     @State private var showExporter: Bool = false
     @State private var showImporter: Bool = false
     @State private var exportData: Data = Data()
+    @State private var exportFilename: String = "TorrDeck-serversBackup.json"
+    @State private var showEncryptExportAlert: Bool = false
+    @State private var encryptPassphrase: String = ""
+    @State private var encryptPassphraseConfirm: String = ""
+    @State private var pendingEncryptedImportData: Data? = nil
+    @State private var importPassphrase: String = ""
 
     var body: some View {
         @Bindable var state = appState
@@ -39,11 +45,12 @@ struct SettingsView: View {
                 appState.saveSettings()
             }
 
-            Section("删种默认策略") {
+            Section("删种默认策略与隐私") {
                 Toggle("删种默认勾选删除文件", isOn: $state.settings.deleteDefaultFiles)
                 Toggle("删种默认勾选无辅种则删除文件", isOn: $state.settings.deleteDataIfNotCrossSeed)
                 Toggle("删种默认勾选同时删除辅种", isOn: $state.settings.deleteDefaultCrossSeed)
-                Toggle("删除前重新汇报", isOn: $state.settings.reannounceBeforeDelete)
+                Toggle("删除前重新汇报（等待约 3 秒生效）", isOn: $state.settings.reannounceBeforeDelete)
+                Toggle("查询 Peer IP 归属地（公网 IP 发送至第三方）", isOn: $state.settings.enablePeerGeoLookup)
             }
             .onChange(of: state.settings) { _, _ in
                 appState.saveSettings()
@@ -100,12 +107,21 @@ struct SettingsView: View {
 
             Section {
                 Button {
+                    encryptPassphrase = ""
+                    encryptPassphraseConfirm = ""
+                    showEncryptExportAlert = true
+                } label: {
+                    Label("加密导出备份 (密码保护，推荐)", systemImage: "lock.shield")
+                }
+
+                Button {
                     do {
                         exportData = try PersistenceService.exportBackupData(
                             servers: appState.servers,
                             settings: appState.settings,
                             includeSecrets: true
                         )
+                        exportFilename = "TorrDeck-serversBackup.json"
                         showExporter = true
                     } catch {
                         appState.showToast("生成备份文件失败: \(error.localizedDescription)", isError: true)
@@ -121,6 +137,7 @@ struct SettingsView: View {
                             settings: appState.settings,
                             includeSecrets: false
                         )
+                        exportFilename = "TorrDeck-serversBackup-sanitized.json"
                         showExporter = true
                     } catch {
                         appState.showToast("生成脱敏备份失败: \(error.localizedDescription)", isError: true)
@@ -132,12 +149,12 @@ struct SettingsView: View {
                 Button {
                     showImporter = true
                 } label: {
-                    Label("恢复备份 (JSON)", systemImage: "square.and.arrow.down")
+                    Label("恢复备份 (JSON / 加密备份)", systemImage: "square.and.arrow.down")
                 }
             } header: {
                 Text("配置备份与恢复")
             } footer: {
-                Text("完整备份包含明文密码和敏感请求头，注意保管；只导出配置结构时请用脱敏导出。")
+                Text("推荐使用「加密导出备份」（PBKDF2 + AES-256-GCM，iOS/Android 互通）；完整备份包含明文密码请妥善保管，只导出配置结构时请用脱敏导出。")
             }
         }
         .scrollContentBackground(.hidden)
@@ -148,7 +165,7 @@ struct SettingsView: View {
             isPresented: $showExporter,
             document: BackupDocument(data: exportData),
             contentType: .json,
-            defaultFilename: "TorrDeck-serversBackup.json"
+            defaultFilename: exportFilename
         ) { result in
             switch result {
             case .success:
@@ -167,22 +184,75 @@ struct SettingsView: View {
             guard let url = urls.first else { return }
             do {
                 let data = try DocumentCopyImportHelper.readDataAndCleanupTemporaryCopy(from: url)
-                let archive = try PersistenceService.importBackupData(data)
-                PersistenceService.saveServers(archive.savedServers)
-                PersistenceService.saveGlobalSettings(archive.savedGlobalData)
-                appState.servers = PersistenceService.loadServers()
-                appState.settings = archive.savedGlobalData
-                if let first = archive.savedServers.first(where: \.isDefault) ?? archive.savedServers.first {
-                    appState.selectedServerID = first.id
+                if PersistenceService.isEncryptedBackup(data) {
+                    pendingEncryptedImportData = data
+                    importPassphrase = ""
+                } else {
+                    _ = try appState.importBackupData(data)
                 }
-                appState.syncWidgetSnapshot(forceReload: true)
-                AppLogger.shared.info("Backup", "恢复配置备份成功，已恢复 \(archive.savedServers.count) 台服务器")
-                appState.showToast("恢复配置文件成功, 已恢复服务器: \(archive.savedServers.count) 台")
-                Task { await appState.refreshAllServers(reset: true) }
             } catch {
                 AppLogger.shared.error("Backup", "恢复配置备份失败: \(error.localizedDescription)")
                 appState.showToast("恢复配置文件失败: \(error.localizedDescription)", isError: true)
             }
+        }
+        .alert("设置备份加密密码", isPresented: $showEncryptExportAlert) {
+            SecureField("加密密码（至少 4 位）", text: $encryptPassphrase)
+            SecureField("确认密码", text: $encryptPassphraseConfirm)
+            Button("导出") {
+                let pwd = encryptPassphrase
+                let confirm = encryptPassphraseConfirm
+                encryptPassphrase = ""
+                encryptPassphraseConfirm = ""
+                guard pwd.count >= 4 else {
+                    appState.showToast("加密密码长度至少 4 位", isError: true)
+                    return
+                }
+                guard pwd == confirm else {
+                    appState.showToast("两次输入的密码不一致", isError: true)
+                    return
+                }
+                do {
+                    exportData = try PersistenceService.exportEncryptedBackupData(
+                        servers: appState.servers,
+                        settings: appState.settings,
+                        passphrase: pwd
+                    )
+                    exportFilename = "TorrDeck-serversBackup.encrypted.json"
+                    showExporter = true
+                } catch {
+                    appState.showToast("生成加密备份失败: \(error.localizedDescription)", isError: true)
+                }
+            }
+            Button("取消", role: .cancel) {
+                encryptPassphrase = ""
+                encryptPassphraseConfirm = ""
+            }
+        } message: {
+            Text("使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密，请妥善记住密码。")
+        }
+        .alert("输入加密备份密码", isPresented: Binding(
+            get: { pendingEncryptedImportData != nil },
+            set: { if !$0 { pendingEncryptedImportData = nil; importPassphrase = "" } }
+        )) {
+            SecureField("解密密码", text: $importPassphrase)
+            Button("解密并恢复") {
+                guard let data = pendingEncryptedImportData else { return }
+                let pwd = importPassphrase
+                pendingEncryptedImportData = nil
+                importPassphrase = ""
+                do {
+                    _ = try appState.importBackupData(data, passphrase: pwd)
+                } catch {
+                    AppLogger.shared.error("Backup", "恢复加密备份失败: \(error.localizedDescription)")
+                    appState.showToast("恢复配置文件失败: \(error.localizedDescription)", isError: true)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingEncryptedImportData = nil
+                importPassphrase = ""
+            }
+        } message: {
+            Text("检测到加密备份文件，请输入导出时设置的密码。")
         }
     }
 }

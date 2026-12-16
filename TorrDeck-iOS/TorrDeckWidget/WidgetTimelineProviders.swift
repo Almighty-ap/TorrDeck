@@ -1,6 +1,10 @@
 import Foundation
 import WidgetKit
 
+private struct UncheckedTimelineCompletion<Entry: TimelineEntry>: @unchecked Sendable {
+    let call: (Timeline<Entry>) -> Void
+}
+
 struct OverviewTimelineEntry: TimelineEntry, Sendable {
     let date: Date
     let snapshot: WidgetDashboardSnapshot
@@ -26,11 +30,14 @@ struct OverviewTimelineProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<OverviewTimelineEntry>) -> Void) {
-        let now = Date()
-        let snapshot = WidgetDataStore.loadSnapshot() ?? .empty
-        let entry = OverviewTimelineEntry(date: now, snapshot: snapshot, isPreview: false)
-        let nextRefresh = now.addingTimeInterval(15 * 60)
-        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+        let box = UncheckedTimelineCompletion(call: completion)
+        Task {
+            let now = Date()
+            let snapshot = await WidgetMainAppSyncBridge.refreshSnapshotIfStale(maxAge: 25)
+            let entry = OverviewTimelineEntry(date: now, snapshot: snapshot, isPreview: false)
+            let nextRefresh = now.addingTimeInterval(15 * 60)
+            box.call(Timeline(entries: [entry], policy: .after(nextRefresh)))
+        }
     }
 }
 
@@ -78,7 +85,7 @@ struct ServerTimelineProvider: AppIntentTimelineProvider {
     func timeline(for configuration: SelectServerWidgetIntent, in context: Context) async -> Timeline<ServerTimelineEntry> {
         let selectedID = configuration.server?.id
         let now = Date()
-        let snapshot = WidgetDataStore.loadSnapshot() ?? .empty
+        let snapshot = await WidgetMainAppSyncBridge.refreshSnapshotIfStale(maxAge: 25)
         let entry = ServerTimelineEntry(
             date: now,
             snapshot: snapshot,

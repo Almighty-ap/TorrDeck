@@ -49,10 +49,21 @@ actor QBittorrentClient: TorrentClientProtocol {
         return url
     }
 
+    private static let formAllowedCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    nonisolated static func formEncode(_ params: [(String, String)]) -> Data {
+        let encoded = params.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+        return Data(encoded.utf8)
+    }
+
     private func formEncode(_ params: [(String, String)]) -> Data? {
-        var components = URLComponents()
-        components.queryItems = params.map { URLQueryItem(name: $0.0, value: $0.1) }
-        return components.percentEncodedQuery?.data(using: .utf8)
+        Self.formEncode(params)
     }
 
     private func login(using candidate: EndpointCandidate) async throws {
@@ -73,6 +84,9 @@ actor QBittorrentClient: TorrentClientProtocol {
         do {
             (data, response) = try await session.data(for: req)
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             throw TorrentClientError.networkError(error.localizedDescription)
         }
         guard let http = response as? HTTPURLResponse else {
@@ -207,16 +221,21 @@ actor QBittorrentClient: TorrentClientProtocol {
             router.markSuccess(route: candidate.route)
             return data
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             if allowFallback,
                candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
                 sidCookie = nil
                 authenticatedRoute = nil
+                #if TORRDECK_MAIN_APP
                 let serverName = server.name
                 Task { @MainActor in
                     AppLogger.shared.info("Route[\(serverName)]", "内网地址不可达，已自动回退至公网/主地址")
                 }
+                #endif
                 return try await sendAuthorized(
                     path: path,
                     method: method,
@@ -264,6 +283,9 @@ actor QBittorrentClient: TorrentClientProtocol {
         do {
             (data, response) = try await session.data(for: req)
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             throw TorrentClientError.networkError(error.localizedDescription)
         }
 
@@ -327,6 +349,9 @@ actor QBittorrentClient: TorrentClientProtocol {
             }
             return cachedVersion
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             if candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
@@ -874,6 +899,9 @@ actor QBittorrentClient: TorrentClientProtocol {
             try await login(using: candidate)
             router.markSuccess(route: candidate.route)
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             if candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
@@ -1229,7 +1257,144 @@ actor QBittorrentClient: TorrentClientProtocol {
     }
 
     func banPeer(ipPort: String) async throws {
-        try await postForm("/api/v2/transfer/banPeers", params: [("peers", ipPort)])
+        let normalized = Self.normalizeBanPeerEndpoint(ipPort)
+        try await postForm("/api/v2/transfer/banPeers", params: [("peers", normalized)])
+    }
+
+    nonisolated static func normalizeBanPeerEndpoint(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") { return trimmed }
+        if let firstColon = trimmed.firstIndex(of: ":"),
+           let lastColon = trimmed.lastIndex(of: ":"),
+           firstColon != lastColon {
+            let host = String(trimmed[..<lastColon])
+            let port = String(trimmed[trimmed.index(after: lastColon)...])
+            if !port.isEmpty, port.allSatisfy(\.isNumber) {
+                return "[\(host)]:\(port)"
+            }
+        }
+        return trimmed
+    }
+
+    private struct WidgetQBTransferDTO: Decodable {
+        let dl_info_speed: Int64?
+        let up_info_speed: Int64?
+        let dl_info_data: Int64?
+        let up_info_data: Int64?
+        let dl_rate_limit: Int64?
+        let up_rate_limit: Int64?
+        let connection_status: String?
+    }
+
+    private struct WidgetQBTorrentDTO: Decodable {
+        let hash: String?
+        let name: String?
+        let progress: Double?
+        let state: String?
+        let dlspeed: Int64?
+        let upspeed: Int64?
+    }
+
+    /// Low-memory widget sync using minimal Decodable DTOs to stay well within WidgetKit's 30MB cap.
+    func syncForWidget() async throws -> SyncDeltaResult {
+        let transferData = try await sendAuthorized(path: "/api/v2/transfer/info", method: "GET", forceReprobe: true)
+        let torrentsData = try await sendAuthorized(path: "/api/v2/torrents/info", method: "GET")
+        let decoder = JSONDecoder()
+        let transferDTO = try? decoder.decode(WidgetQBTransferDTO.self, from: transferData)
+        let torrentDTOs = (try? decoder.decode([WidgetQBTorrentDTO].self, from: torrentsData)) ?? []
+
+        var useAlt = false
+        if let altData = try? await sendAuthorized(path: "/api/v2/transfer/speedLimitsMode", method: "GET"),
+           let altText = String(data: altData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            useAlt = (altText == "1")
+        }
+
+        let transfer = ServerTransferState(
+            dlInfoSpeed: transferDTO?.dl_info_speed ?? 0,
+            upInfoSpeed: transferDTO?.up_info_speed ?? 0,
+            dlInfoData: transferDTO?.dl_info_data ?? 0,
+            upInfoData: transferDTO?.up_info_data ?? 0,
+            alltimeDl: 0,
+            alltimeUl: 0,
+            freeSpaceOnDisk: 0,
+            dlRateLimit: transferDTO?.dl_rate_limit ?? 0,
+            upRateLimit: transferDTO?.up_rate_limit ?? 0,
+            useAltSpeedLimits: useAlt,
+            connectionStatus: transferDTO?.connection_status ?? "connected"
+        )
+
+        let items: [TorrentItem] = torrentDTOs.compactMap { dto in
+            guard let hash = dto.hash, !hash.isEmpty else { return nil }
+            let rawState = dto.state ?? "unknown"
+            return TorrentItem(
+                id: "\(server.id.uuidString)::\(hash)",
+                serverID: server.id,
+                serverType: .qbittorrent,
+                trNumericID: nil,
+                hash: hash,
+                name: dto.name ?? hash,
+                size: 0,
+                totalSize: 0,
+                progress: dto.progress ?? 0,
+                state: TorrentUnifiedState.fromQbState(rawState),
+                rawState: rawState,
+                dlSpeed: dto.dlspeed ?? 0,
+                upSpeed: dto.upspeed ?? 0,
+                eta: 0,
+                ratio: 0,
+                category: "",
+                tags: [],
+                savePath: "",
+                contentPath: "",
+                tracker: "",
+                trackersCount: 0,
+                numSeeds: 0,
+                numComplete: 0,
+                numLeechs: 0,
+                numIncomplete: 0,
+                downloaded: 0,
+                uploaded: 0,
+                amountLeft: 0,
+                addedOn: 0,
+                completionOn: 0,
+                lastActivity: 0,
+                timeActive: 0,
+                seedingTime: 0,
+                availability: 0,
+                priority: 0,
+                autoTmm: false,
+                forceStart: false,
+                superSeeding: false,
+                sequentialDownload: false,
+                firstLastPiecePrio: false,
+                dlLimit: 0,
+                upLimit: 0,
+                ratioLimit: -2,
+                seedingTimeLimit: -2,
+                magnetUri: "",
+                comment: "",
+                errorString: "",
+                inlineTrackers: [],
+                inlinePeers: [],
+                inlineFiles: [],
+                trackerDomain: "无 Tracker"
+            )
+        }
+
+        return SyncDeltaResult(
+            fullUpdate: true,
+            rid: 1,
+            version: cachedVersion,
+            torrents: items,
+            removedHashes: [],
+            updatedTorrents: [:],
+            categories: [],
+            categoriesRemoved: [],
+            tags: [],
+            tagsRemoved: [],
+            transferState: transfer,
+            activeRoute: router.activeRoute
+        )
     }
 
     func fetchFiles(for torrent: TorrentItem) async throws -> [TorrentFileEntry] {

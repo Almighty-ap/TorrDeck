@@ -1,5 +1,6 @@
 package io.github.almightymutsum1.torrdeck.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
@@ -73,6 +74,36 @@ class TorrDeckOverviewWidget : GlanceAppWidget() {
 
 class TorrDeckOverviewWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TorrDeckOverviewWidget()
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        try {
+            WidgetRefreshWorker.schedulePeriodic(context)
+            WidgetRefreshWorker.enqueueNow(context)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        super.onUpdate(context, appWidgetManager, appWidgetIds)
+        try {
+            WidgetRefreshWorker.schedulePeriodic(context)
+            WidgetRefreshWorker.enqueueNow(context)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        try {
+            WidgetRefreshWorker.cancelPeriodicIfNoWidgets(context)
+        } catch (_: Throwable) {
+        }
+    }
 }
 
 @Composable

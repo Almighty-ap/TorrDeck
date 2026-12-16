@@ -3,6 +3,7 @@ package io.github.almightymutsum1.torrdeck.ui.viewmodel
 import io.github.almightymutsum1.torrdeck.ui.theme.TorrDeckIcons
 import io.github.almightymutsum1.torrdeck.ui.theme.StethoscopeIcon
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,8 @@ import io.github.almightymutsum1.torrdeck.core.network.NetworkPathProviding
 import io.github.almightymutsum1.torrdeck.core.network.TorrentClientFactory
 import io.github.almightymutsum1.torrdeck.core.network.TorrentClientProtocol
 import io.github.almightymutsum1.torrdeck.core.network.TorrentFileUpload
+import io.github.almightymutsum1.torrdeck.core.security.CredentialStorageException
+import io.github.almightymutsum1.torrdeck.core.security.EncryptedBackupPassphraseRequiredException
 import io.github.almightymutsum1.torrdeck.core.security.KeyValueStorage
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.security.ServerCredentialStoring
@@ -310,12 +313,17 @@ class AppState(
     private val onWidgetSnapshotUpdated: (WidgetDashboardSnapshot) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val clock: () -> Instant = { Instant.now() }
+    private val clock: () -> Instant = { Instant.now() },
+    private val reannounceBeforeDeleteDelayMs: Long = DEFAULT_REANNOUNCE_GRACE_MS
 ) {
     companion object {
         const val MAX_SPEED_SAMPLES = 60
+        const val DEFAULT_REANNOUNCE_GRACE_MS = 3_000L
         private const val TOAST_DURATION_MS = 2600L
     }
+
+    var credentialStoreError by mutableStateOf<String?>(null)
+        private set
 
     var servers by mutableStateOf<List<ServerConfig>>(emptyList())
     var settings by mutableStateOf(GlobalSettings())
@@ -387,7 +395,14 @@ class AppState(
     private var lastSpeedHistorySavedInstant: Instant = Instant.EPOCH
 
     init {
-        val loadedServers = PersistenceService.loadServers(storage, credentialStore)
+        val loadedServers = try {
+            PersistenceService.loadServers(storage, credentialStore)
+        } catch (e: CredentialStorageException) {
+            val reason = e.message ?: "系统安全凭证库不可用"
+            credentialStoreError = reason
+            AppLogger.shared.error("Security", "$reason（已暂停自动连接以防使用空密码触发服务器封禁）")
+            PersistenceService.loadServerMetadataOnly(storage)
+        }
         val loadedSettings = PersistenceService.loadGlobalSettings(storage)
         servers = loadedServers
         settings = loadedSettings
@@ -413,9 +428,14 @@ class AppState(
         selectedServerID = initialServer?.id
 
         val initialConn = mutableMapOf<String, ServerConnectionState>()
+        val credErr = credentialStoreError
         for (srv in loadedServers) {
-            clients[srv.id] = makeClient(srv)
-            initialConn[srv.id] = ServerConnectionState.Idle
+            if (credErr != null) {
+                initialConn[srv.id] = ServerConnectionState.Error("安全凭证库不可用")
+            } else {
+                clients[srv.id] = makeClient(srv)
+                initialConn[srv.id] = ServerConnectionState.Idle
+            }
         }
         connectionStates = initialConn
 
@@ -423,7 +443,9 @@ class AppState(
             showPrivacySheet = true
         }
 
-        if (loadedServers.isEmpty()) {
+        if (credErr != null) {
+            showToast(credErr, isError = true)
+        } else if (loadedServers.isEmpty()) {
             AppLogger.shared.info("App", "TorrDeck 启动完成，尚未配置下载服务器")
         } else {
             AppLogger.shared.info("App", "TorrDeck 启动完成，已加载 ${loadedServers.count()} 台服务器")
@@ -591,86 +613,120 @@ class AppState(
         }
     }
 
-    // MARK: - Derived Collections
+    // MARK: - Derived Collections (cached via derivedStateOf to avoid recomputing on every recomposition)
 
-    val activeServer: ServerConfig?
-        get() {
-            val sid = selectedServerID ?: return null
-            return servers.firstOrNull { it.id == sid }
+    val activeServer: ServerConfig? by derivedStateOf {
+        val sid = selectedServerID ?: return@derivedStateOf null
+        servers.firstOrNull { it.id == sid }
+    }
+
+    val allTorrents: List<TorrentItem> by derivedStateOf {
+        torrentsByServer.values.flatten()
+    }
+
+    val scopedTorrents: List<TorrentItem> by derivedStateOf {
+        val sid = selectedServerID
+        if (sid != null) {
+            torrentsByServer[sid].orEmpty()
+        } else {
+            allTorrents
         }
+    }
 
-    val allTorrents: List<TorrentItem>
-        get() = torrentsByServer.values.flatten()
-
-    val scopedTorrents: List<TorrentItem>
-        get() {
-            val sid = selectedServerID
-            return if (sid != null) {
-                torrentsByServer[sid].orEmpty()
-            } else {
-                allTorrents
-            }
+    /** Single-pass status tab counts across all StatusTabKeys to avoid 7x rescans in UI. */
+    val statusTabCounts: Map<StatusTabKey, Int> by derivedStateOf {
+        val items = scopedTorrents
+        var downloading = 0
+        var seeding = 0
+        var paused = 0
+        var active = 0
+        var checking = 0
+        var errored = 0
+        for (t in items) {
+            if (t.state.isDownloadingGroup) downloading += 1
+            if (t.state.isSeedingGroup) seeding += 1
+            if (t.state.isPausedGroup) paused += 1
+            if (t.state.isActiveTransfer || t.dlSpeed > 0L || t.upSpeed > 0L) active += 1
+            if (t.state.isCheckingGroup) checking += 1
+            if (t.state.isErroredGroup) errored += 1
         }
+        mapOf(
+            StatusTabKey.ALL to items.size,
+            StatusTabKey.DOWNLOADING to downloading,
+            StatusTabKey.SEEDING to seeding,
+            StatusTabKey.PAUSED to paused,
+            StatusTabKey.ACTIVE to active,
+            StatusTabKey.CHECKING to checking,
+            StatusTabKey.ERRORED to errored
+        )
+    }
 
-    val filteredTorrents: List<TorrentItem>
-        get() {
-            val filtered = TorrentEngine.filter(
-                torrents = scopedTorrents,
-                searchText = searchText,
-                statusTab = selectedStatusTab,
-                filterState = settings.savedFilter,
-                diagnosedIssueIDs = diagnosedIssueIDs
-            )
-            return TorrentEngine.sort(
-                torrents = filtered,
-                field = settings.sortField,
-                descending = settings.sortDescending
-            )
-        }
+    val filteredTorrents: List<TorrentItem> by derivedStateOf {
+        val filtered = TorrentEngine.filter(
+            torrents = scopedTorrents,
+            searchText = searchText,
+            statusTab = selectedStatusTab,
+            filterState = settings.savedFilter,
+            diagnosedIssueIDs = diagnosedIssueIDs
+        )
+        TorrentEngine.sort(
+            torrents = filtered,
+            field = settings.sortField,
+            descending = settings.sortDescending
+        )
+    }
 
-    val allServersTransferState: ServerTransferState
-        get() = TorrentEngine.aggregateTransferStates(
+    val allServersTransferState: ServerTransferState by derivedStateOf {
+        TorrentEngine.aggregateTransferStates(
             servers.mapNotNull { transferStateByServer[it.id] }
         )
+    }
 
-    val aggregatedTransferState: ServerTransferState
-        get() {
-            val targets = if (selectedServerID != null) {
-                listOfNotNull(selectedServerID)
-            } else {
-                servers.map { it.id }
-            }
-            return TorrentEngine.aggregateTransferStates(
-                targets.mapNotNull { transferStateByServer[it] }
-            )
+    val aggregatedTransferState: ServerTransferState by derivedStateOf {
+        val targets = if (selectedServerID != null) {
+            listOfNotNull(selectedServerID)
+        } else {
+            servers.map { it.id }
         }
+        TorrentEngine.aggregateTransferStates(
+            targets.mapNotNull { transferStateByServer[it] }
+        )
+    }
 
-    val connectedServerCount: Int
-        get() = servers.count { connectionStates[it.id]?.isConnected == true }
+    val connectedServerCount: Int by derivedStateOf {
+        servers.count { connectionStates[it.id]?.isConnected == true }
+    }
 
-    val scopedCategories: List<TorrentCategory>
-        get() {
-            val sid = selectedServerID
-            if (sid != null) return categoriesByServer[sid].orEmpty()
+    val scopedCategories: List<TorrentCategory> by derivedStateOf {
+        val sid = selectedServerID
+        if (sid != null) {
+            categoriesByServer[sid].orEmpty()
+        } else {
             val seen = mutableSetOf<String>()
-            return categoriesByServer.values.flatten().filter { seen.add(it.name) }
+            categoriesByServer.values.flatten().filter { seen.add(it.name) }
         }
+    }
 
-    val scopedTags: List<String>
-        get() {
-            val sid = selectedServerID
-            if (sid != null) return tagsByServer[sid].orEmpty()
-            return tagsByServer.values.flatten().toSet().sorted()
+    val scopedTags: List<String> by derivedStateOf {
+        val sid = selectedServerID
+        if (sid != null) {
+            tagsByServer[sid].orEmpty()
+        } else {
+            tagsByServer.values.flatten().toSet().sorted()
         }
+    }
 
-    val scopedSavePaths: List<String>
-        get() = scopedTorrents.map { it.savePath }.filter { it.isNotEmpty() }.toSet().sorted()
+    val scopedSavePaths: List<String> by derivedStateOf {
+        scopedTorrents.map { it.savePath }.filter { it.isNotEmpty() }.toSet().sorted()
+    }
 
-    val selectedTorrents: List<TorrentItem>
-        get() = scopedTorrents.filter { it.id in selectedTorrentIDs }
+    val selectedTorrents: List<TorrentItem> by derivedStateOf {
+        scopedTorrents.filter { it.id in selectedTorrentIDs }
+    }
 
-    val selectedTorrentsTotalSize: Long
-        get() = selectedTorrents.sumOf { max(0L, it.size) }
+    val selectedTorrentsTotalSize: Long by derivedStateOf {
+        selectedTorrents.sumOf { max(0L, it.size) }
+    }
 
     // MARK: - Polling & Sync
 
@@ -747,6 +803,11 @@ class AppState(
 
     suspend fun refreshServer(server: ServerConfig, reset: Boolean = false) {
         val cli = client(server.id) ?: return
+        val credErr = credentialStoreError
+        if (credErr != null) {
+            connectionStates = connectionStates + (server.id to ServerConnectionState.Error("安全凭证库不可用"))
+            return
+        }
         val currentState = connectionStates[server.id]
         val wasConnected = currentState?.isConnected == true
         val prevCount = torrentsByServer[server.id]?.size
@@ -837,9 +898,18 @@ class AppState(
         } else {
             mutable
         }
+        try {
+            PersistenceService.saveServers(finalized, storage, credentialStore)
+        } catch (e: CredentialStorageException) {
+            val msg = e.message ?: "写入系统安全凭证库失败"
+            credentialStoreError = msg
+            AppLogger.shared.error("Security", "保存服务器「${savedServer.name}」凭证失败: $msg")
+            showToast("保存失败: $msg", isError = true)
+            return
+        }
+        credentialStoreError = null
         servers = finalized
         clients[savedServer.id] = makeClient(savedServer)
-        PersistenceService.saveServers(finalized, storage, credentialStore)
         syncWidgetSnapshot(forceReload = true)
         AppLogger.shared.info(
             "Server",
@@ -853,6 +923,16 @@ class AppState(
         val updated = servers
             .filter { it.id != server.id }
             .mapIndexed { idx, srv -> srv.copy(sortOrder = idx) }
+        try {
+            PersistenceService.deleteServerCredentials(server.id, credentialStore)
+            PersistenceService.saveServers(updated, storage, credentialStore)
+        } catch (e: CredentialStorageException) {
+            val msg = e.message ?: "更新系统安全凭证库失败"
+            credentialStoreError = msg
+            AppLogger.shared.error("Security", "删除服务器「${server.name}」凭证失败: $msg")
+            showToast("删除失败: $msg", isError = true)
+            return
+        }
         servers = updated
         clients.remove(server.id)
         torrentsByServer = torrentsByServer - server.id
@@ -869,8 +949,6 @@ class AppState(
             selectedServerID = updated.firstOrNull()?.id
         }
 
-        PersistenceService.deleteServerCredentials(server.id, credentialStore)
-        PersistenceService.saveServers(updated, storage, credentialStore)
         syncWidgetSnapshot(forceReload = true)
         AppLogger.shared.info("Server", "删除服务器: ${server.name}")
         showToast("已删除服务器: ${server.name}")
@@ -886,7 +964,14 @@ class AppState(
     }
 
     fun commitServerOrder() {
-        PersistenceService.saveServers(servers, storage, credentialStore)
+        try {
+            PersistenceService.saveServers(servers, storage, credentialStore)
+        } catch (e: CredentialStorageException) {
+            val msg = e.message ?: "保存服务器排序失败"
+            AppLogger.shared.error("Security", msg)
+            showToast(msg, isError = true)
+            return
+        }
         syncWidgetSnapshot(forceReload = true)
         AppLogger.shared.debug("Server", "已调整服务器排序")
     }
@@ -928,11 +1013,19 @@ class AppState(
             exportedAt = clock()
         )
 
-    fun importBackupJson(json: String): Result<Int> = try {
-        val archive = PersistenceService.importBackupData(json)
+    fun exportEncryptedBackupJson(passphrase: String): String =
+        PersistenceService.exportEncryptedBackupJson(
+            servers = servers,
+            settings = settings,
+            passphrase = passphrase,
+            exportedAt = clock()
+        )
+
+    fun importBackupJson(json: String, passphrase: String? = null): Result<Int> = try {
+        val archive = PersistenceService.importBackupData(json, passphrase = passphrase)
         val previousIds = (
             servers.map { it.id } +
-                PersistenceService.loadServers(storage, credentialStore).map { it.id }
+                PersistenceService.loadServerMetadataOnly(storage).map { it.id }
             ).toSet()
         val importedIds = archive.savedServers.map { it.id }.toSet()
         val removedServerIds = previousIds - importedIds
@@ -945,6 +1038,7 @@ class AppState(
 
         val reloadedServers = PersistenceService.loadServers(storage, credentialStore)
         val reloadedSettings = PersistenceService.loadGlobalSettings(storage)
+        credentialStoreError = null
         servers = reloadedServers
         settings = reloadedSettings
 
@@ -961,6 +1055,14 @@ class AppState(
         tagsByServer = emptyMap()
         activeRouteByServer = emptyMap()
         suspectedRedCountByServer = emptyMap()
+        speedHistoryByServer = speedHistoryByServer.filterKeys { it in importedIds }
+        PersistenceService.saveSpeedHistory(speedHistoryByServer, storage)
+        lastSyncErrorByServer.clear()
+        isMultiSelectMode = false
+        selectedTorrentIDs = emptySet()
+        trackerDiagnosticSummary = null
+        diagnosedIssueByTorrentID = emptyMap()
+        diagnosedIssueIDs = emptySet()
 
         selectedServerID = (reloadedServers.firstOrNull { it.isDefault } ?: reloadedServers.firstOrNull())?.id
         syncWidgetSnapshot(forceReload = true)
@@ -968,6 +1070,8 @@ class AppState(
         showToast("已导入配置 (${reloadedServers.size} 台服务器)")
         scope.launch { refreshAllServers(reset = true, includeAllServers = true) }
         Result.success(reloadedServers.size)
+    } catch (e: EncryptedBackupPassphraseRequiredException) {
+        Result.failure(e)
     } catch (e: Exception) {
         val msg = e.message ?: "备份文件解析失败"
         AppLogger.shared.error("Backup", "导入配置失败: $msg")
@@ -1160,9 +1264,15 @@ class AppState(
     ) {
         val grouped = torrents.groupBy { it.serverID }
         var okCount = 0
+        var failedCount = 0
         var lastError: String? = null
         for ((sid, items) in grouped) {
-            val cli = client(sid) ?: continue
+            val cli = client(sid)
+            if (cli == null) {
+                failedCount += items.size
+                lastError = "未找到对应服务器客户端"
+                continue
+            }
             try {
                 operation(cli, items)
                 okCount += items.size
@@ -1173,15 +1283,24 @@ class AppState(
                 throw ce
             } catch (e: Exception) {
                 val msg = e.message ?: "操作失败"
+                failedCount += items.size
                 lastError = msg
                 AppLogger.shared.error(label, msg)
             }
         }
-        if (lastError != null && okCount == 0) {
-            showToast("${label}失败: $lastError", isError = true)
-        } else {
-            AppLogger.shared.info(label, "成功处理 $okCount 个种子")
-            showToast("${label}成功 ($okCount)")
+        when {
+            failedCount > 0 && okCount == 0 -> {
+                showToast("${label}失败: ${lastError ?: "未知错误"}", isError = true)
+            }
+            failedCount > 0 && okCount > 0 -> {
+                val detail = lastError?.let { " ($it)" } ?: ""
+                AppLogger.shared.warn(label, "部分失败: 成功 $okCount, 失败 $failedCount$detail")
+                showToast("${label}部分失败 (成功 $okCount，失败 $failedCount)", isError = true)
+            }
+            else -> {
+                AppLogger.shared.info(label, "成功处理 $okCount 个种子")
+                showToast("${label}成功 ($okCount)")
+            }
         }
     }
 
@@ -1243,29 +1362,33 @@ class AppState(
                 deleteDataIfNotCrossSeed = deleteFiles
             )
         }
+        val allToDelete = split.withFiles + split.torrentOnly
+        if (settings.reannounceBeforeDelete && allToDelete.isNotEmpty()) {
+            val grouped = allToDelete.groupBy { it.serverID }
+            var anyReannounced = false
+            for ((sid, items) in grouped) {
+                val cli = client(sid) ?: continue
+                try {
+                    cli.reannounceTorrents(items)
+                    anyReannounced = true
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    AppLogger.shared.warn("Reannounce", "删除前强制汇报失败，将继续执行删除: ${e.message ?: "未知错误"}")
+                }
+            }
+            if (anyReannounced && reannounceBeforeDeleteDelayMs > 0L) {
+                showToast("正在向 Tracker 汇报，稍候执行删除...")
+                delay(reannounceBeforeDeleteDelayMs)
+            }
+        }
         if (split.withFiles.isNotEmpty()) {
             performAction(split.withFiles, "删除种子及文件") { cli, items ->
-                if (settings.reannounceBeforeDelete) {
-                    try {
-                        cli.reannounceTorrents(items)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                    }
-                }
                 cli.deleteTorrents(items, deleteFiles = true)
             }
         }
         if (split.torrentOnly.isNotEmpty()) {
             performAction(split.torrentOnly, "删除种子(保留辅种文件)") { cli, items ->
-                if (settings.reannounceBeforeDelete) {
-                    try {
-                        cli.reannounceTorrents(items)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                    }
-                }
                 cli.deleteTorrents(items, deleteFiles = false)
             }
         }
@@ -1301,7 +1424,7 @@ class AppState(
         if (success > 0) {
             AppLogger.shared.info("BatchAddTracker", "添加 Tracker 成功: $success, 失败: $fail")
         }
-        showToast("添加 Tracker 完成 (成功: $success, 失败: $fail)", isError = success == 0 && fail > 0)
+        showToast("添加 Tracker 完成 (成功: $success, 失败: $fail)", isError = fail > 0)
     }
 
     suspend fun batchReplaceTracker(origUrl: String, newUrl: String, torrents: List<TorrentItem>) {
@@ -1340,7 +1463,7 @@ class AppState(
         if (success > 0) {
             AppLogger.shared.info("BatchEditTracker", "修改 Tracker 成功: $success, 跳过: $skipped, 失败: $fail")
         }
-        showToast("修改 Tracker 完成 (成功: $success, 跳过: $skipped, 失败: $fail)")
+        showToast("修改 Tracker 完成 (成功: $success, 跳过: $skipped, 失败: $fail)", isError = fail > 0)
     }
 
     suspend fun batchRemoveTracker(url: String, torrents: List<TorrentItem>) {
@@ -1378,7 +1501,7 @@ class AppState(
         if (success > 0) {
             AppLogger.shared.info("BatchRemoveTracker", "删除 Tracker 成功: $success, 跳过: $skipped, 失败: $fail")
         }
-        showToast("删除 Tracker 完成 (成功: $success, 跳过: $skipped, 失败: $fail)")
+        showToast("删除 Tracker 完成 (成功: $success, 跳过: $skipped, 失败: $fail)", isError = fail > 0)
     }
 
     // MARK: - Tracker Health & Red Torrent Diagnostics

@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
 
     private var syntheticClipboardToken: Int = 0
     private var lastClipDescriptionStamp: Long = -1L
+    private var pendingForegroundClipboardCheck: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,11 +100,26 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         appState.startPolling()
-        triggerClipboardSniffOnForeground()
+        // Android 10+ (API 29+) restricts clipboard reads until the Activity window actually gains focus.
+        if (hasWindowFocus()) {
+            pendingForegroundClipboardCheck = false
+            triggerClipboardSniffOnForeground()
+        } else {
+            pendingForegroundClipboardCheck = true
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pendingForegroundClipboardCheck) {
+            pendingForegroundClipboardCheck = false
+            triggerClipboardSniffOnForeground()
+        }
     }
 
     override fun onPause() {
         super.onPause()
+        pendingForegroundClipboardCheck = false
         appState.stopPolling()
     }
 

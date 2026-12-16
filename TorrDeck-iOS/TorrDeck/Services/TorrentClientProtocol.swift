@@ -62,6 +62,7 @@ struct SyncDeltaResult: Sendable {
 protocol TorrentClientProtocol: Sendable {
     func testConnection() async throws -> String
     func syncMaindata(reset: Bool) async throws -> SyncDeltaResult
+    func syncForWidget() async throws -> SyncDeltaResult
     func addTorrents(_ request: AddTorrentRequest) async throws
 
     func startTorrents(_ torrents: [TorrentItem]) async throws
@@ -119,6 +120,10 @@ protocol TorrentClientProtocol: Sendable {
 extension TorrentClientProtocol {
     var supportsBatchTrackers: Bool {
         get async { false }
+    }
+
+    func syncForWidget() async throws -> SyncDeltaResult {
+        try await syncMaindata(reset: true)
     }
 }
 

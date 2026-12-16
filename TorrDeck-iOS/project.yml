@@ -57,10 +57,19 @@ targets:
           - "Resources/Info.plist"
           - "Resources/TorrDeckWidget.entitlements"
       - path: TorrDeckShared
+      - path: TorrDeck/Models/ServerConfig.swift
+      - path: TorrDeck/Models/TorrentModels.swift
+      - path: TorrDeck/Services/EndpointRouter.swift
+      - path: TorrDeck/Services/TorrentClientProtocol.swift
+      - path: TorrDeck/Services/QBittorrentClient.swift
+      - path: TorrDeck/Services/TransmissionClient.swift
+      - path: TorrDeck/Services/WidgetSnapshotBuilder.swift
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
       - sdk: AppIntents.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
     settings:
       base:
         PRODUCT_NAME: TorrDeckWidgetExtension

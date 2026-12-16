@@ -110,7 +110,12 @@ enum WidgetSnapshotBuilder {
             )
         }
 
-        activeCandidates.sort { ($0.dlSpeed + $0.upSpeed) > ($1.dlSpeed + $1.upSpeed) }
+        activeCandidates.sort { lhs, rhs in
+            let lhsSpeed = lhs.dlSpeed + lhs.upSpeed
+            let rhsSpeed = rhs.dlSpeed + rhs.upSpeed
+            if lhsSpeed != rhsSpeed { return lhsSpeed > rhsSpeed }
+            return lhs.id < rhs.id
+        }
         let topActive = activeCandidates.prefix(3).map { item in
             WidgetActiveTorrentSnapshot(
                 id: item.id,
@@ -144,6 +149,26 @@ enum WidgetSnapshotBuilder {
     }
 }
 
+private actor WidgetLiveSyncCoordinator {
+    static let shared = WidgetLiveSyncCoordinator()
+    private var inFlightTask: Task<WidgetDashboardSnapshot, Never>?
+
+    func coalesce(
+        operation: @escaping @Sendable () async -> WidgetDashboardSnapshot
+    ) async -> WidgetDashboardSnapshot {
+        if let existing = inFlightTask {
+            return await existing.value
+        }
+        let task = Task {
+            await operation()
+        }
+        inFlightTask = task
+        let result = await task.value
+        inFlightTask = nil
+        return result
+    }
+}
+
 enum WidgetMainAppSyncBridge {
     private struct SingleServerFetchOutcome: Sendable {
         let serverID: UUID
@@ -152,19 +177,56 @@ enum WidgetMainAppSyncBridge {
         let connectionState: ServerConnectionState
     }
 
-    static func refreshSnapshotHeadless() async {
-        let servers = PersistenceService.loadServers()
-        let settings = PersistenceService.loadGlobalSettings()
+    /// Reuses a recently-updated snapshot when multiple widgets reload together
+    /// (e.g. immediately after RefreshTorrDeckWidgetIntent or main-app sync),
+    /// otherwise performs a live low-memory network sync.
+    @discardableResult
+    static func refreshSnapshotIfStale(
+        maxAge: TimeInterval = 25,
+        credentialStore: any ServerCredentialStoring = KeychainCredentialStore.shared
+    ) async -> WidgetDashboardSnapshot {
+        if let cached = WidgetDataStore.loadSnapshot(),
+           cached.hasServers,
+           Date().timeIntervalSince(cached.updatedAt) < maxAge {
+            return cached
+        }
+        return await refreshSnapshotHeadless(credentialStore: credentialStore)
+    }
+
+    @discardableResult
+    static func refreshSnapshotHeadless(
+        credentialStore: any ServerCredentialStoring = KeychainCredentialStore.shared
+    ) async -> WidgetDashboardSnapshot {
+        await WidgetLiveSyncCoordinator.shared.coalesce {
+            await performLiveRefresh(credentialStore: credentialStore)
+        }
+    }
+
+    private static func performLiveRefresh(
+        credentialStore: any ServerCredentialStoring
+    ) async -> WidgetDashboardSnapshot {
+        let previousSnapshot = WidgetDataStore.loadSnapshot()
+        let loaded = loadServersAndAccent(
+            credentialStore: credentialStore,
+            fallbackAccent: previousSnapshot?.accentHex
+        )
+        let servers = loaded.servers
+        let missingCredentialIDs = loaded.missingCredentialIDs
+        let accentHex = loaded.accentHex
+
         guard !servers.isEmpty else {
+            if let previousSnapshot, previousSnapshot.hasServers {
+                return previousSnapshot
+            }
             let empty = WidgetSnapshotBuilder.buildSnapshot(
                 servers: [],
                 torrentsByServer: [:],
                 transferStateByServer: [:],
                 connectionStates: [:],
-                accentHex: settings.themeAccentHex
+                accentHex: accentHex
             )
             WidgetDataStore.saveSnapshot(empty)
-            return
+            return empty
         }
 
         var torrentsByServer: [UUID: [TorrentItem]] = [:]
@@ -173,13 +235,20 @@ enum WidgetMainAppSyncBridge {
 
         await withTaskGroup(of: SingleServerFetchOutcome.self) { group in
             for srv in servers {
+                if missingCredentialIDs.contains(srv.id) {
+                    // Fail closed: never send blank passwords when Keychain is locked or inaccessible
+                    torrentsByServer[srv.id] = []
+                    transferByServer[srv.id] = ServerTransferState()
+                    connByServer[srv.id] = .error("钥匙串未就绪，请打开主应用")
+                    continue
+                }
                 group.addTask {
                     let client: any TorrentClientProtocol = switch srv.type {
                     case .qbittorrent: QBittorrentClient(server: srv)
                     case .transmission: TransmissionClient(server: srv)
                     }
                     do {
-                        let res = try await client.syncMaindata(reset: true)
+                        let res = try await client.syncForWidget()
                         return SingleServerFetchOutcome(
                             serverID: srv.id,
                             torrents: res.torrents,
@@ -209,8 +278,45 @@ enum WidgetMainAppSyncBridge {
             torrentsByServer: torrentsByServer,
             transferStateByServer: transferByServer,
             connectionStates: connByServer,
-            accentHex: settings.themeAccentHex
+            accentHex: accentHex
         )
         WidgetDataStore.saveSnapshot(snapshot)
+        return snapshot
+    }
+
+    private static func loadServersAndAccent(
+        credentialStore: any ServerCredentialStoring,
+        fallbackAccent: String?
+    ) -> (servers: [ServerConfig], missingCredentialIDs: Set<UUID>, accentHex: String) {
+        #if TORRDECK_MAIN_APP
+        let servers = PersistenceService.loadServers(credentialStore: credentialStore)
+        let settings = PersistenceService.loadGlobalSettings()
+        return (servers, [], settings.themeAccentHex)
+        #else
+        let accent = WidgetDataStore.loadSharedAccentHex() ?? fallbackAccent ?? "#0A84FF"
+        guard let rawData = WidgetDataStore.loadSharedServersMetadata(),
+              var servers = try? JSONDecoder().decode([ServerConfig].self, from: rawData) else {
+            return ([], [], accent)
+        }
+        let protectedIDs = WidgetDataStore.loadSharedPasswordProtectedServerIDs()
+        var missingIDs: Set<UUID> = []
+        for idx in servers.indices {
+            let serverID = servers[idx].id
+            if let pwd = credentialStore.loadPassword(for: serverID), !pwd.isEmpty {
+                servers[idx].password = pwd
+            } else if protectedIDs.contains(serverID) {
+                missingIDs.insert(serverID)
+            }
+            let headerSecrets = credentialStore.loadHeaderSecrets(for: serverID)
+            for hIdx in servers[idx].customHeaders.indices {
+                let header = servers[idx].customHeaders[hIdx]
+                guard header.isSensitive else { continue }
+                if let val = headerSecrets[header.id], !val.isEmpty {
+                    servers[idx].customHeaders[hIdx].value = val
+                }
+            }
+        }
+        return (servers, missingIDs, accent)
+        #endif
     }
 }

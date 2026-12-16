@@ -137,4 +137,77 @@ struct WidgetDataStore: Sendable {
 
         return nil
     }
+
+    // MARK: - Shared Sanitized Server Metadata (Zero Secrets) for Widget Extension Live Sync
+
+    private static let sharedServersKey = "torrdeck.widget.sanitizedServersMetadata"
+    private static let sharedPasswordProtectedIDsKey = "torrdeck.widget.passwordProtectedServerIDs"
+    private static let sharedAccentHexKey = "torrdeck.widget.accentHex"
+
+    static func saveSharedServersMetadata(
+        _ sanitizedServersJSON: Data,
+        passwordProtectedServerIDs: Set<UUID> = []
+    ) {
+        let protectedIDStrings = passwordProtectedServerIDs.map(\.uuidString).sorted()
+        if let shared = resolvedSharedContainer(),
+           let suiteDefaults = UserDefaults(suiteName: shared.groupID) {
+            suiteDefaults.set(sanitizedServersJSON, forKey: sharedServersKey)
+            suiteDefaults.set(protectedIDStrings, forKey: sharedPasswordProtectedIDsKey)
+        }
+        if let fallbackSuite = UserDefaults(suiteName: TorrDeckWidgetConstants.defaultAppGroupID) {
+            fallbackSuite.set(sanitizedServersJSON, forKey: sharedServersKey)
+            fallbackSuite.set(protectedIDStrings, forKey: sharedPasswordProtectedIDsKey)
+        }
+    }
+
+    static func loadSharedServersMetadata() -> Data? {
+        if let shared = resolvedSharedContainer(),
+           let suiteDefaults = UserDefaults(suiteName: shared.groupID),
+           let data = suiteDefaults.data(forKey: sharedServersKey) {
+            return data
+        }
+        if let fallbackSuite = UserDefaults(suiteName: TorrDeckWidgetConstants.defaultAppGroupID),
+           let data = fallbackSuite.data(forKey: sharedServersKey) {
+            return data
+        }
+        return UserDefaults.standard.data(forKey: "savedServers")
+    }
+
+    static func loadSharedPasswordProtectedServerIDs() -> Set<UUID> {
+        let raw: [String]
+        if let shared = resolvedSharedContainer(),
+           let suiteDefaults = UserDefaults(suiteName: shared.groupID),
+           let list = suiteDefaults.stringArray(forKey: sharedPasswordProtectedIDsKey) {
+            raw = list
+        } else if let fallbackSuite = UserDefaults(suiteName: TorrDeckWidgetConstants.defaultAppGroupID),
+                  let list = fallbackSuite.stringArray(forKey: sharedPasswordProtectedIDsKey) {
+            raw = list
+        } else {
+            return []
+        }
+        return Set(raw.compactMap(UUID.init(uuidString:)))
+    }
+
+    static func saveSharedAccentHex(_ hex: String) {
+        if let shared = resolvedSharedContainer(),
+           let suiteDefaults = UserDefaults(suiteName: shared.groupID) {
+            suiteDefaults.set(hex, forKey: sharedAccentHexKey)
+        }
+        if let fallbackSuite = UserDefaults(suiteName: TorrDeckWidgetConstants.defaultAppGroupID) {
+            fallbackSuite.set(hex, forKey: sharedAccentHexKey)
+        }
+    }
+
+    static func loadSharedAccentHex() -> String? {
+        if let shared = resolvedSharedContainer(),
+           let suiteDefaults = UserDefaults(suiteName: shared.groupID),
+           let hex = suiteDefaults.string(forKey: sharedAccentHexKey), !hex.isEmpty {
+            return hex
+        }
+        if let fallbackSuite = UserDefaults(suiteName: TorrDeckWidgetConstants.defaultAppGroupID),
+           let hex = fallbackSuite.string(forKey: sharedAccentHexKey), !hex.isEmpty {
+            return hex
+        }
+        return nil
+    }
 }

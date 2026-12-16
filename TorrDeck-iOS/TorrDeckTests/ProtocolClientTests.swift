@@ -586,4 +586,86 @@ final class ProtocolClientTests: XCTestCase {
         let supportsBatchAfterFallback = await qbClient.supportsBatchTrackers
         XCTAssertFalse(supportsBatchAfterFallback)
     }
+
+    func testQBittorrentFormEncodePreservesPlusAndIPv6BanPeerNormalization() {
+        let data = QBittorrentClient.formEncode([
+            ("username", "admin+pt"),
+            ("password", "a+b&c=d%20e"),
+            ("urls", "https://tracker.example/announce?a=1&b=2+3")
+        ])
+        let body = String(data: data, encoding: .utf8) ?? ""
+        XCTAssertTrue(body.contains("username=admin%2Bpt"))
+        XCTAssertTrue(body.contains("password=a%2Bb%26c%3Dd%2520e"))
+        XCTAssertTrue(body.contains("urls=https%3A%2F%2Ftracker.example%2Fannounce%3Fa%3D1%26b%3D2%2B3"))
+
+        XCTAssertEqual(QBittorrentClient.normalizeBanPeerEndpoint("2001:db8::1:51413"), "[2001:db8::1]:51413")
+        XCTAssertEqual(QBittorrentClient.normalizeBanPeerEndpoint("[2001:db8::1]:51413"), "[2001:db8::1]:51413")
+        XCTAssertEqual(QBittorrentClient.normalizeBanPeerEndpoint("192.0.2.1:6881"), "192.0.2.1:6881")
+    }
+
+    func testTransmissionIncrementalRecentlyActiveSyncAndPrunedFields() async throws {
+        let server = ServerConfig(name: "TRDelta", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+        var torrentGetArgsHistory: [[String: Any]] = []
+        var torrentGetCalls = 0
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            let rawBody = req.httpBody ?? Data()
+            let json = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+            let method = (json["method"] as? String) ?? ""
+            let args = (json["arguments"] as? [String: Any]) ?? [:]
+            let respPayload: [String: Any]
+            switch method {
+            case "session-get":
+                respPayload = ["result": "success", "arguments": ["version": "4.0.6", "download-dir-free-space": 500_000]]
+            case "session-stats":
+                respPayload = ["result": "success", "arguments": ["downloadSpeed": 0, "uploadSpeed": 0]]
+            case "torrent-get":
+                torrentGetArgsHistory.append(args)
+                torrentGetCalls += 1
+                if torrentGetCalls == 1 {
+                    respPayload = [
+                        "result": "success",
+                        "arguments": [
+                            "torrents": [
+                                ["id": 10, "hashString": "h10", "name": "One", "totalSize": 1000, "percentDone": 0.5, "status": 4, "rateDownload": 100],
+                                ["id": 20, "hashString": "h20", "name": "Two", "totalSize": 2000, "percentDone": 1.0, "status": 6, "rateUpload": 50]
+                            ]
+                        ]
+                    ]
+                } else {
+                    respPayload = [
+                        "result": "success",
+                        "arguments": [
+                            "torrents": [
+                                ["id": 10, "hashString": "h10", "name": "One", "totalSize": 1000, "percentDone": 1.0, "status": 6, "rateUpload": 300]
+                            ],
+                            "removed": [20]
+                        ]
+                    ]
+                }
+            default:
+                respPayload = ["result": "success", "arguments": [:]]
+            }
+            let data = try JSONSerialization.data(withJSONObject: respPayload)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+
+        let client = TransmissionClient(server: server, session: makeMockSession())
+        let first = try await client.syncMaindata(reset: true)
+        XCTAssertTrue(first.fullUpdate)
+        XCTAssertEqual(first.torrents.count, 2)
+        let fields = (torrentGetArgsHistory.first?["fields"] as? [String]) ?? []
+        XCTAssertFalse(fields.contains("comment"))
+        XCTAssertFalse(fields.contains("magnetLink"))
+        XCTAssertNil(torrentGetArgsHistory.first?["ids"])
+
+        let second = try await client.syncMaindata(reset: false)
+        XCTAssertFalse(second.fullUpdate)
+        XCTAssertEqual(torrentGetArgsHistory.last?["ids"] as? String, "recently-active")
+        XCTAssertEqual(second.removedHashes, ["h20"])
+        XCTAssertEqual(second.torrents.count, 1)
+        XCTAssertEqual(second.torrents.first?.hash, "h10")
+        XCTAssertEqual(second.torrents.first?.upSpeed, 300)
+    }
 }

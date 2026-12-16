@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -111,7 +112,23 @@ class QBittorrentClient(
         }
     }
 
-    private suspend fun login(candidate: EndpointCandidate) {
+    private suspend fun performStreamingJsonCall(request: Request, timeoutSeconds: Double): StreamingJsonHttpResult {
+        return try {
+            httpClient.withTimeoutSeconds(timeoutSeconds).executeCallStreamingJson(request)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw TorrentClientError.NetworkError(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * Performs ONLY the `/api/v2/auth/login` handshake.
+     * Caller MUST hold [loginMutex]; this function must NEVER call back into
+     * [sendAuthorizedOnCandidate] or re-acquire [loginMutex] to avoid non-reentrant deadlock.
+     */
+    private suspend fun loginLocked(candidate: EndpointCandidate): String {
         val url = endpoint("/api/v2/auth/login", candidate.baseURL)
         val reqBuilder = Request.Builder()
             .url(url)
@@ -138,28 +155,86 @@ class QBittorrentClient(
             throw TorrentClientError.AuthenticationFailed("账号或密码错误")
         }
 
-        val extractedSid = result.setCookies.firstNotNullOfOrNull { extractSID(it) }
-        sidCookie = extractedSid ?: ""
+        val extractedSid = result.setCookies.firstNotNullOfOrNull { extractSID(it) } ?: ""
+        sidCookie = extractedSid
         authenticatedRoute = candidate.route
         router.markSuccess(candidate.route)
-        try {
-            detectVersion(candidate)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            // Version detection failure after successful login is non-fatal
-        }
+        return extractedSid
     }
 
-    private suspend fun detectVersion(candidate: EndpointCandidate): String {
-        val data = sendAuthorizedOnCandidate(
+    /**
+     * Acquires a valid SID under [loginMutex], releases the lock, and then runs
+     * version detection lock-free so concurrent route changes can never deadlock.
+     */
+    private suspend fun ensureAuthenticated(
+        candidate: EndpointCandidate,
+        forceReloginIfMatchingSid: String? = null
+    ): String {
+        var didLogin = false
+        val resolvedSid = loginMutex.withLock {
+            val current = sidCookie
+            val needsLogin = if (forceReloginIfMatchingSid != null) {
+                current == null || current == forceReloginIfMatchingSid
+            } else {
+                current == null || authenticatedRoute != candidate.route
+            }
+            if (needsLogin) {
+                didLogin = true
+                loginLocked(candidate)
+            } else {
+                current ?: ""
+            }
+        }
+        if (didLogin) {
+            try {
+                detectVersion(candidate, resolvedSid)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Version detection failure after successful login is non-fatal
+            }
+        }
+        return resolvedSid
+    }
+
+    /** Executes an authorized HTTP call directly with an explicit [sid], never acquiring [loginMutex]. */
+    private suspend fun executeAuthorizedRaw(
+        candidate: EndpointCandidate,
+        sid: String,
+        path: String,
+        method: String,
+        body: RequestBody?
+    ): HttpResult {
+        val url = endpoint(path, candidate.baseURL)
+        val reqBuilder = Request.Builder().url(url)
+        if (method == "POST") {
+            reqBuilder.post(body ?: FormBody.Builder(Charsets.UTF_8).build())
+        } else {
+            reqBuilder.method(method, body)
+        }
+        val defaultCookie = if (sid.isNotEmpty()) "SID=$sid" else null
+        ServerRequestHeaderInjector.applyHeaders(
+            server = server,
+            route = candidate.route,
+            builder = reqBuilder,
+            defaultCookie = defaultCookie,
+            defaultReferer = candidate.baseURL
+        )
+        return performCall(reqBuilder.build(), candidate.timeout)
+    }
+
+    private suspend fun detectVersion(candidate: EndpointCandidate, sid: String): String {
+        val verResult = executeAuthorizedRaw(
             candidate = candidate,
+            sid = sid,
             path = "/api/v2/app/version",
             method = "GET",
-            body = null,
-            retryOnAuthFailure = false
+            body = null
         )
-        val ver = data.toString(Charsets.UTF_8).trim()
+        if (verResult.code !in 200..299) {
+            throw TorrentClientError.ServerError(verResult.code, verResult.bodyBytes.toString(Charsets.UTF_8))
+        }
+        val ver = verResult.bodyBytes.toString(Charsets.UTF_8).trim()
         cachedVersion = ver
         val cleaned = ver.lowercase().replace("v", "")
         val major = cleaned.split('.').firstOrNull()?.toIntOrNull()
@@ -167,14 +242,18 @@ class QBittorrentClient(
             usesV5PauseResume = major >= 5
         }
         cachedWebApiVersion = try {
-            val apiData = sendAuthorizedOnCandidate(
+            val apiResult = executeAuthorizedRaw(
                 candidate = candidate,
+                sid = sid,
                 path = "/api/v2/app/webapiVersion",
                 method = "GET",
-                body = null,
-                retryOnAuthFailure = false
+                body = null
             )
-            apiData.toString(Charsets.UTF_8).trim()
+            if (apiResult.code in 200..299) {
+                apiResult.bodyBytes.toString(Charsets.UTF_8).trim()
+            } else {
+                ""
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -200,9 +279,6 @@ class QBittorrentClient(
             pathGeneration = networkPath.pathGeneration,
             forceReprobe = forceReprobe
         )
-        if (authenticatedRoute != candidate.route) {
-            sidCookie = null
-        }
 
         return try {
             val data = sendAuthorizedOnCandidate(
@@ -239,22 +315,63 @@ class QBittorrentClient(
         }
     }
 
-    private suspend fun sendAuthorizedOnCandidate(
+    private suspend fun sendAuthorizedStreamingJson(
+        path: String,
+        method: String = "GET",
+        body: RequestBody? = null,
+        retryOnAuthFailure: Boolean = true,
+        forceReprobe: Boolean = false,
+        allowFallback: Boolean = true
+    ): JsonElement? {
+        val candidate = router.currentCandidate(
+            isCellularOnly = networkPath.isCellularOnly,
+            pathGeneration = networkPath.pathGeneration,
+            forceReprobe = forceReprobe
+        )
+
+        return try {
+            val json = sendAuthorizedStreamingJsonOnCandidate(
+                candidate = candidate,
+                path = path,
+                method = method,
+                body = body,
+                retryOnAuthFailure = retryOnAuthFailure
+            )
+            router.markSuccess(candidate.route)
+            json
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Throwable) {
+            if (allowFallback &&
+                candidate.route == ServerEndpointRoute.LOCAL &&
+                EndpointRouter.isFallbackEligible(error) &&
+                router.recordLocalFailure()
+            ) {
+                sidCookie = null
+                authenticatedRoute = null
+                AppLogger.shared.info("Route[${server.name}]", "内网地址不可达，已自动回退至公网/主地址")
+                sendAuthorizedStreamingJson(
+                    path = path,
+                    method = method,
+                    body = body,
+                    retryOnAuthFailure = retryOnAuthFailure,
+                    forceReprobe = false,
+                    allowFallback = false
+                )
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private suspend fun sendAuthorizedStreamingJsonOnCandidate(
         candidate: EndpointCandidate,
         path: String,
         method: String,
         body: RequestBody?,
         retryOnAuthFailure: Boolean
-    ): ByteArray {
-        if (sidCookie == null) {
-            loginMutex.withLock {
-                if (sidCookie == null) {
-                    login(candidate)
-                }
-            }
-        }
-
-        val currentSid = sidCookie
+    ): JsonElement? {
+        val currentSid = ensureAuthenticated(candidate)
         val url = endpoint(path, candidate.baseURL)
         val reqBuilder = Request.Builder().url(url)
         if (method == "POST") {
@@ -262,7 +379,7 @@ class QBittorrentClient(
         } else {
             reqBuilder.method(method, body)
         }
-        val defaultCookie = if (!currentSid.isNullOrEmpty()) "SID=$currentSid" else null
+        val defaultCookie = if (currentSid.isNotEmpty()) "SID=$currentSid" else null
         ServerRequestHeaderInjector.applyHeaders(
             server = server,
             route = candidate.route,
@@ -271,15 +388,47 @@ class QBittorrentClient(
             defaultReferer = candidate.baseURL
         )
 
-        val result = performCall(reqBuilder.build(), candidate.timeout)
+        val result = performStreamingJsonCall(reqBuilder.build(), candidate.timeout)
         if (result.code == 403) {
             if (retryOnAuthFailure) {
-                loginMutex.withLock {
-                    if (sidCookie == null || sidCookie == currentSid) {
-                        sidCookie = null
-                        login(candidate)
-                    }
-                }
+                ensureAuthenticated(candidate, forceReloginIfMatchingSid = currentSid)
+                return sendAuthorizedStreamingJsonOnCandidate(
+                    candidate = candidate,
+                    path = path,
+                    method = method,
+                    body = body,
+                    retryOnAuthFailure = false
+                )
+            }
+            if (result.errorBody.lowercase().contains("banned") || result.errorBody.contains("禁止")) {
+                throw TorrentClientError.IpBanned()
+            }
+            throw TorrentClientError.AuthenticationFailed("会话已失效 (403)")
+        }
+        if (result.code !in 200..299) {
+            throw TorrentClientError.ServerError(result.code, result.errorBody)
+        }
+        return result.json
+    }
+
+    private suspend fun sendAuthorizedOnCandidate(
+        candidate: EndpointCandidate,
+        path: String,
+        method: String,
+        body: RequestBody?,
+        retryOnAuthFailure: Boolean
+    ): ByteArray {
+        val currentSid = ensureAuthenticated(candidate)
+        val result = executeAuthorizedRaw(
+            candidate = candidate,
+            sid = currentSid,
+            path = path,
+            method = method,
+            body = body
+        )
+        if (result.code == 403) {
+            if (retryOnAuthFailure) {
+                ensureAuthenticated(candidate, forceReloginIfMatchingSid = currentSid)
                 return sendAuthorizedOnCandidate(
                     candidate = candidate,
                     path = path,
@@ -334,9 +483,9 @@ class QBittorrentClient(
             forceReprobe = true
         )
         return try {
-            login(candidate)
+            val sid = ensureAuthenticated(candidate)
             if (cachedVersion.isEmpty()) {
-                detectVersion(candidate)
+                detectVersion(candidate, sid)
             } else {
                 cachedVersion
             }
@@ -354,9 +503,9 @@ class QBittorrentClient(
                     pathGeneration = networkPath.pathGeneration,
                     forceReprobe = false
                 )
-                login(fallback)
+                val sid = ensureAuthenticated(fallback)
                 if (cachedVersion.isEmpty()) {
-                    detectVersion(fallback)
+                    detectVersion(fallback, sid)
                 } else {
                     cachedVersion
                 }
@@ -377,16 +526,11 @@ class QBittorrentClient(
             }
         }
         val currentRid = rid
-        val data = sendAuthorized(
+        val root = (sendAuthorizedStreamingJson(
             path = "/api/v2/sync/maindata?rid=$currentRid",
             method = "GET",
             forceReprobe = reset
-        )
-        val root = try {
-            TorrDeckJson.compact.parseToJsonElement(data.toString(Charsets.UTF_8)) as? JsonObject
-        } catch (_: Throwable) {
-            null
-        } ?: throw TorrentClientError.InvalidResponse("maindata JSON 解析失败")
+        ) as? JsonObject) ?: throw TorrentClientError.InvalidResponse("maindata JSON 解析失败")
 
         return synchronized(stateLock) {
             val nextRid = root.intOpt("rid") ?: rid
@@ -717,35 +861,32 @@ class QBittorrentClient(
 
     private suspend fun ensureSessionInitialized() {
         if (sidCookie != null) return
-        loginMutex.withLock {
-            if (sidCookie != null) return
-            val candidate = router.currentCandidate(
-                isCellularOnly = networkPath.isCellularOnly,
-                pathGeneration = networkPath.pathGeneration,
-                forceReprobe = false
-            )
-            try {
-                login(candidate)
-                router.markSuccess(candidate.route)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (error: Throwable) {
-                if (candidate.route == ServerEndpointRoute.LOCAL &&
-                    EndpointRouter.isFallbackEligible(error) &&
-                    router.recordLocalFailure()
-                ) {
-                    sidCookie = null
-                    authenticatedRoute = null
-                    val fallback = router.currentCandidate(
-                        isCellularOnly = networkPath.isCellularOnly,
-                        pathGeneration = networkPath.pathGeneration,
-                        forceReprobe = false
-                    )
-                    login(fallback)
-                    router.markSuccess(fallback.route)
-                } else {
-                    throw error
-                }
+        val candidate = router.currentCandidate(
+            isCellularOnly = networkPath.isCellularOnly,
+            pathGeneration = networkPath.pathGeneration,
+            forceReprobe = false
+        )
+        try {
+            ensureAuthenticated(candidate)
+            router.markSuccess(candidate.route)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Throwable) {
+            if (candidate.route == ServerEndpointRoute.LOCAL &&
+                EndpointRouter.isFallbackEligible(error) &&
+                router.recordLocalFailure()
+            ) {
+                sidCookie = null
+                authenticatedRoute = null
+                val fallback = router.currentCandidate(
+                    isCellularOnly = networkPath.isCellularOnly,
+                    pathGeneration = networkPath.pathGeneration,
+                    forceReprobe = false
+                )
+                ensureAuthenticated(fallback)
+                router.markSuccess(fallback.route)
+            } else {
+                throw error
             }
         }
     }
@@ -767,12 +908,8 @@ class QBittorrentClient(
     )
 
     private suspend fun fetchTrackersInfoChunk(path: String): TrackersInfoChunkResult {
-        val data = sendAuthorized(path = path, method = "GET")
-        val arr = try {
-            TorrDeckJson.compact.parseToJsonElement(data.toString(Charsets.UTF_8)) as? JsonArray
-        } catch (_: Throwable) {
-            null
-        } ?: throw TorrentClientError.InvalidResponse("torrents/info JSON 解析失败")
+        val arr = (sendAuthorizedStreamingJson(path = path, method = "GET") as? JsonArray)
+            ?: throw TorrentClientError.InvalidResponse("torrents/info JSON 解析失败")
 
         val byHash = HashMap<String, List<TorrentTracker>>(arr.size)
         var sawTrackersField = false
@@ -1066,7 +1203,24 @@ class QBittorrentClient(
     }
 
     override suspend fun banPeer(ipPort: String) {
-        postForm("/api/v2/transfer/banPeers", listOf("peers" to ipPort))
+        val normalized = normalizeBanPeerEndpoint(ipPort)
+        postForm("/api/v2/transfer/banPeers", listOf("peers" to normalized))
+    }
+
+    private fun normalizeBanPeerEndpoint(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("[")) return trimmed
+        val firstColon = trimmed.indexOf(':')
+        val lastColon = trimmed.lastIndexOf(':')
+        // Unbracketed IPv6 with trailing :port -> [ipv6]:port
+        if (firstColon >= 0 && lastColon > firstColon) {
+            val host = trimmed.substring(0, lastColon)
+            val port = trimmed.substring(lastColon + 1)
+            if (port.all { it.isDigit() } && port.isNotEmpty()) {
+                return "[$host]:$port"
+            }
+        }
+        return trimmed
     }
 
     override suspend fun fetchFiles(torrent: TorrentItem): List<TorrentFileEntry> {

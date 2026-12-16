@@ -1,8 +1,6 @@
 package io.github.almightymutsum1.torrdeck.ui.theme
 
 import android.graphics.Bitmap
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -40,9 +38,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
@@ -347,23 +343,13 @@ fun LiquidGlassSurface(
             .clip(shape)
             .semantics { glassSurfaceMode = mode }
     ) {
-        // Separated backdrop layer. Avoid applying self-box RenderEffect blur on floating overlays
-        // because RenderEffect on a bounded fill feathers capsule alpha inward without blurring
-        // underlying sibling views, causing sharp text bleed-through.
+        // Separated backdrop layer using translucent base fill + optional tint + subtle specular
+        // highlight. Avoid applying RenderEffect.createBlurEffect on a self-contained solid fill Box:
+        // Android RenderEffect only blurs the node's own content (not underlying sibling views), so
+        // blurring a solid color wastes GPU offscreen passes and per-recomposition object allocations.
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .then(
-                    if (hasLiveBlur && !isFloatingOverlay) {
-                        Modifier.graphicsLayer {
-                            renderEffect = RenderEffect
-                                .createBlurEffect(blurRadiusPx, blurRadiusPx, Shader.TileMode.CLAMP)
-                                .asComposeRenderEffect()
-                        }
-                    } else {
-                        Modifier
-                    }
-                )
                 .background(baseFill, shape)
                 .then(
                     if (tint != null && !isSelected) {

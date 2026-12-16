@@ -9,6 +9,10 @@ actor TransmissionClient: TorrentClientProtocol {
     private var sessionId: String?
     private var authenticatedRoute: ServerEndpointRoute?
     private var cachedVersion: String = ""
+    private var cachedTorrentsByHash: [String: TorrentItem] = [:]
+    private var numericIdToHash: [Int: String] = [:]
+    private var hasFullSync: Bool = false
+    private var syncRid: Int = 0
 
     private static let torrentFields: [String] = [
         "id", "hashString", "name", "totalSize", "percentDone", "status",
@@ -19,8 +23,13 @@ actor TransmissionClient: TorrentClientProtocol {
         "secondsSeeding", "downloadedEver", "uploadedEver", "leftUntilDone",
         "downloadLimit", "downloadLimited", "uploadLimit", "uploadLimited",
         "seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode",
-        "queuePosition", "magnetLink", "comment", "error", "errorString",
+        "queuePosition", "error", "errorString",
         "isFinished", "isStalled", "bandwidthPriority"
+    ]
+
+    private static let widgetTorrentFields: [String] = [
+        "id", "hashString", "name", "percentDone", "status",
+        "rateDownload", "rateUpload", "error", "isFinished", "isStalled"
     ]
 
     init(
@@ -82,16 +91,22 @@ actor TransmissionClient: TorrentClientProtocol {
             router.markSuccess(route: candidate.route)
             return result
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             if allowFallback,
                candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
                 sessionId = nil
                 authenticatedRoute = nil
+                hasFullSync = false
+                #if TORRDECK_MAIN_APP
                 let serverName = server.name
                 Task { @MainActor in
                     AppLogger.shared.info("Route[\(serverName)]", "内网地址不可达，已自动回退至公网/主地址")
                 }
+                #endif
                 return try await rpcCall(
                     method: method,
                     arguments: arguments,
@@ -141,6 +156,9 @@ actor TransmissionClient: TorrentClientProtocol {
         do {
             (data, response) = try await session.data(for: req)
         } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
             throw TorrentClientError.networkError(error.localizedDescription)
         }
 
@@ -199,12 +217,23 @@ actor TransmissionClient: TorrentClientProtocol {
     }
 
     func syncMaindata(reset: Bool) async throws -> SyncDeltaResult {
+        let doFullSync = reset || !hasFullSync
+        if doFullSync {
+            cachedTorrentsByHash.removeAll()
+            numericIdToHash.removeAll()
+            hasFullSync = false
+        }
+
         // session-get 先行确保 sessionId 有效，再串行拉取 stats 和种子列表
         // 注：actor 隔离要求 rpcCall 返回的 non-Sendable [String: Any] 不可跨隔离边界，
         // 因此不能使用 async let 并发（Swift 6 严格并发限制）
         let sessionArgs = try await rpcCall(method: "session-get", forceReprobe: reset)
         let statsArgs = try await rpcCall(method: "session-stats")
-        let torrentArgs = try await rpcCall(method: "torrent-get", arguments: ["fields": Self.torrentFields])
+        var torrentReqArgs: [String: Any] = ["fields": Self.torrentFields]
+        if !doFullSync {
+            torrentReqArgs["ids"] = "recently-active"
+        }
+        let torrentArgs = try await rpcCall(method: "torrent-get", arguments: torrentReqArgs)
 
         if let v = sessionArgs["version"] as? String, !v.isEmpty {
             cachedVersion = v
@@ -236,26 +265,102 @@ actor TransmissionClient: TorrentClientProtocol {
             connectionStatus: "connected"
         )
 
+        if doFullSync {
+            cachedTorrentsByHash.removeAll()
+            numericIdToHash.removeAll()
+        }
+
+        var removedHashes: [String] = []
+        if let rawRemoved = torrentArgs["removed"] as? [Any] {
+            for elem in rawRemoved {
+                let removedId: Int? = if let i = elem as? Int { i }
+                else if let i64 = elem as? Int64 { Int(i64) }
+                else if let d = elem as? Double { Int(d) }
+                else { nil }
+                if let removedId, let removedHash = numericIdToHash.removeValue(forKey: removedId) {
+                    cachedTorrentsByHash.removeValue(forKey: removedHash)
+                    removedHashes.append(removedHash)
+                }
+            }
+        }
+
         let rawList = (torrentArgs["torrents"] as? [[String: Any]]) ?? []
-        let items = rawList.map { Self.parseTrTorrent($0, serverID: server.id) }
+        let parsedBatch = rawList.map { Self.parseTrTorrent($0, serverID: server.id) }
+        var deltaMap: [String: TorrentItem] = [:]
+        for t in parsedBatch {
+            cachedTorrentsByHash[t.hash] = t
+            if let numId = t.trNumericID {
+                numericIdToHash[numId] = t.hash
+            }
+            deltaMap[t.hash] = t
+        }
+
+        hasFullSync = true
+        syncRid += 1
+
+        let allItems = Array(cachedTorrentsByHash.values)
         var allTagsSet = Set<String>()
-        for t in items {
+        for t in allItems {
             allTagsSet.formUnion(t.tags)
         }
 
-        var map: [String: TorrentItem] = [:]
-        for t in items { map[t.hash] = t }
+        return SyncDeltaResult(
+            fullUpdate: doFullSync,
+            rid: syncRid,
+            version: cachedVersion,
+            torrents: allItems,
+            removedHashes: removedHashes,
+            updatedTorrents: deltaMap,
+            categories: [],
+            categoriesRemoved: [],
+            tags: allTagsSet.sorted(),
+            tagsRemoved: [],
+            transferState: transfer,
+            activeRoute: router.activeRoute
+        )
+    }
 
+    /// Lightweight widget sync requesting only the 10 minimal status/speed fields
+    /// to stay well under WidgetKit's 30MB extension memory limit.
+    func syncForWidget() async throws -> SyncDeltaResult {
+        let sessionArgs = try await rpcCall(method: "session-get", forceReprobe: true)
+        let statsArgs = try await rpcCall(method: "session-stats")
+        let torrentArgs = try await rpcCall(method: "torrent-get", arguments: ["fields": Self.widgetTorrentFields])
+
+        if let v = sessionArgs["version"] as? String, !v.isEmpty {
+            cachedVersion = v
+        }
+        let freeSpace = (sessionArgs["download-dir-free-space"] as? Int64) ?? Int64((sessionArgs["download-dir-free-space"] as? Int) ?? 0)
+        let dlSpeed = (statsArgs["downloadSpeed"] as? Int64) ?? Int64((statsArgs["downloadSpeed"] as? Int) ?? 0)
+        let upSpeed = (statsArgs["uploadSpeed"] as? Int64) ?? Int64((statsArgs["uploadSpeed"] as? Int) ?? 0)
+        let curStats = statsArgs["current-stats"] as? [String: Any]
+        let cumStats = statsArgs["cumulative-stats"] as? [String: Any]
+
+        let transfer = ServerTransferState(
+            dlInfoSpeed: dlSpeed,
+            upInfoSpeed: upSpeed,
+            dlInfoData: (curStats?["downloadedBytes"] as? Int64) ?? 0,
+            upInfoData: (curStats?["uploadedBytes"] as? Int64) ?? 0,
+            alltimeDl: (cumStats?["downloadedBytes"] as? Int64) ?? 0,
+            alltimeUl: (cumStats?["uploadedBytes"] as? Int64) ?? 0,
+            freeSpaceOnDisk: freeSpace,
+            dlRateLimit: Int64(((sessionArgs["speed-limit-down"] as? Int) ?? 0)) * 1024,
+            upRateLimit: Int64(((sessionArgs["speed-limit-up"] as? Int) ?? 0)) * 1024,
+            useAltSpeedLimits: (sessionArgs["alt-speed-enabled"] as? Bool) ?? false,
+            connectionStatus: "connected"
+        )
+        let rawList = (torrentArgs["torrents"] as? [[String: Any]]) ?? []
+        let items = rawList.map { Self.parseTrTorrent($0, serverID: server.id) }
         return SyncDeltaResult(
             fullUpdate: true,
             rid: 1,
             version: cachedVersion,
             torrents: items,
             removedHashes: [],
-            updatedTorrents: map,
+            updatedTorrents: [:],
             categories: [],
             categoriesRemoved: [],
-            tags: allTagsSet.sorted(),
+            tags: [],
             tagsRemoved: [],
             transferState: transfer,
             activeRoute: router.activeRoute

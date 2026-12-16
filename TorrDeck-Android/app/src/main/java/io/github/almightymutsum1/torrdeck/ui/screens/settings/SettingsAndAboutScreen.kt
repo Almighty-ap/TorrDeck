@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,9 +36,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +57,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,6 +68,8 @@ import io.github.almightymutsum1.torrdeck.core.model.RedTorrentBadgeMode
 import io.github.almightymutsum1.torrdeck.core.network.AppUpdateCheckResult
 import io.github.almightymutsum1.torrdeck.core.network.AppUpdateService
 import io.github.almightymutsum1.torrdeck.core.network.GitHubReleaseInfo
+import io.github.almightymutsum1.torrdeck.core.security.EncryptedBackupPassphraseRequiredException
+import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
@@ -84,6 +90,11 @@ fun SettingsScreen(
     var pendingExportJson by remember { mutableStateOf("") }
     var sniffMenuExpanded by remember { mutableStateOf(false) }
     var badgeModeMenuExpanded by remember { mutableStateOf(false) }
+    var showEncryptExportDialog by remember { mutableStateOf(false) }
+    var encryptPassphrase by remember { mutableStateOf("") }
+    var encryptPassphraseConfirm by remember { mutableStateOf("") }
+    var pendingEncryptedImportJson by remember { mutableStateOf<String?>(null) }
+    var importPassphrase by remember { mutableStateOf("") }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -116,7 +127,16 @@ fun SettingsScreen(
                 appState.showToast("备份文件内容为空", isError = true)
                 return@rememberLauncherForActivityResult
             }
-            appState.importBackupJson(raw)
+            if (PersistenceService.isEncryptedBackup(raw)) {
+                pendingEncryptedImportJson = raw
+                importPassphrase = ""
+            } else {
+                val res = appState.importBackupJson(raw)
+                if (res.exceptionOrNull() is EncryptedBackupPassphraseRequiredException) {
+                    pendingEncryptedImportJson = raw
+                    importPassphrase = ""
+                }
+            }
         } catch (e: Exception) {
             AppLogger.shared.error("Backup", "读取备份文件出错: ${e.message}")
             appState.showToast("读取备份文件出错: ${e.message}", isError = true)
@@ -253,11 +273,18 @@ fun SettingsScreen(
                         appState.updateSettings { it.copy(deleteDefaultCrossSeed = v) }
                     }
                     SettingsToggleItem(
-                        label = "删除前重新汇报",
+                        label = "删除前重新汇报 (等待约 3 秒生效)",
                         checked = settings.reannounceBeforeDelete,
                         tag = "settings_toggle_reannounce_before_delete"
                     ) { v ->
                         appState.updateSettings { it.copy(reannounceBeforeDelete = v) }
+                    }
+                    SettingsToggleItem(
+                        label = "查询 Peer IP 归属地 (公网 IP 发送至第三方)",
+                        checked = settings.enablePeerGeoLookup,
+                        tag = "settings_toggle_peer_geo_lookup"
+                    ) { v ->
+                        appState.updateSettings { it.copy(enablePeerGeoLookup = v) }
                     }
                 }
             }
@@ -403,6 +430,18 @@ fun SettingsScreen(
                         color = tokens.textPrimary
                     )
                     SettingsActionRow(
+                        icon = TorrDeckIcons.Lock,
+                        label = "加密导出备份 (密码保护，推荐)",
+                        tint = tokens.accent,
+                        tag = "settings_export_encrypted_button",
+                        onClick = {
+                            encryptPassphrase = ""
+                            encryptPassphraseConfirm = ""
+                            showEncryptExportDialog = true
+                        }
+                    )
+                    HorizontalDivider(color = tokens.textSecondary.copy(alpha = 0.12f))
+                    SettingsActionRow(
                         icon = TorrDeckIcons.FileUpload,
                         label = "完整导出备份 (含密码与敏感头)",
                         tint = tokens.accent,
@@ -426,7 +465,7 @@ fun SettingsScreen(
                     HorizontalDivider(color = tokens.textSecondary.copy(alpha = 0.12f))
                     SettingsActionRow(
                         icon = TorrDeckIcons.Download,
-                        label = "恢复备份 (JSON)",
+                        label = "恢复备份 (JSON / 加密备份)",
                         tint = tokens.accent,
                         tag = "settings_import_backup_button",
                         onClick = {
@@ -434,13 +473,109 @@ fun SettingsScreen(
                         }
                     )
                     Text(
-                        text = "完整备份包含明文密码和敏感请求头，注意保管；只导出配置结构时请用脱敏导出。",
+                        text = "推荐使用「加密导出备份」（PBKDF2 + AES-256-GCM，iOS/Android 互通）；完整导出为明文 JSON 请注意保管，仅分享结构请用脱敏导出。",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
                 }
             }
         }
+    }
+
+    if (showEncryptExportDialog) {
+        val mismatch = encryptPassphraseConfirm.isNotEmpty() && encryptPassphrase != encryptPassphraseConfirm
+        val canConfirm = encryptPassphrase.length >= 4 && encryptPassphrase == encryptPassphraseConfirm
+        AlertDialog(
+            onDismissRequest = { showEncryptExportDialog = false },
+            title = { Text("设置备份加密密码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "备份将使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密，请妥善记住密码（至少 4 位）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = encryptPassphrase,
+                        onValueChange = { encryptPassphrase = it },
+                        label = { Text("加密密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = encryptPassphraseConfirm,
+                        onValueChange = { encryptPassphraseConfirm = it },
+                        label = { Text("确认密码") },
+                        singleLine = true,
+                        isError = mismatch,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = canConfirm,
+                    onClick = {
+                        val pwd = encryptPassphrase
+                        showEncryptExportDialog = false
+                        encryptPassphrase = ""
+                        encryptPassphraseConfirm = ""
+                        try {
+                            pendingExportJson = appState.exportEncryptedBackupJson(pwd)
+                            exportLauncher.launch("TorrDeck-serversBackup.encrypted.json")
+                        } catch (e: Exception) {
+                            appState.showToast("生成加密备份失败: ${e.message ?: "未知错误"}", isError = true)
+                        }
+                    }
+                ) { Text("导出") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEncryptExportDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    val pendingEncrypted = pendingEncryptedImportJson
+    if (pendingEncrypted != null) {
+        AlertDialog(
+            onDismissRequest = {
+                pendingEncryptedImportJson = null
+                importPassphrase = ""
+            },
+            title = { Text("输入加密备份密码") },
+            text = {
+                OutlinedTextField(
+                    value = importPassphrase,
+                    onValueChange = { importPassphrase = it },
+                    label = { Text("解密密码") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = importPassphrase.isNotEmpty(),
+                    onClick = {
+                        val pwd = importPassphrase
+                        val payload = pendingEncrypted
+                        pendingEncryptedImportJson = null
+                        importPassphrase = ""
+                        appState.importBackupJson(payload, passphrase = pwd)
+                    }
+                ) { Text("解密并恢复") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingEncryptedImportJson = null
+                        importPassphrase = ""
+                    }
+                ) { Text("取消") }
+            }
+        )
     }
 }
 

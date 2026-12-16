@@ -59,14 +59,24 @@ class TransmissionClient(
     @Volatile
     private var cachedVersion: String = ""
 
+    private val stateLock = Any()
+    private val cachedTorrentsByHash = LinkedHashMap<String, TorrentItem>()
+    private val numericIdToHash = HashMap<Int, String>()
+
+    @Volatile
+    private var hasFullSync: Boolean = false
+
+    @Volatile
+    private var syncRid: Int = 0
+
     private fun rpcEndpoint(baseURL: String): HttpUrl {
         val full = if (baseURL.endsWith("/transmission/rpc")) baseURL else "$baseURL/transmission/rpc"
         return full.toHttpUrlOrNull() ?: throw TorrentClientError.InvalidURL()
     }
 
-    private suspend fun performCall(request: Request, timeoutSeconds: Double): HttpResult {
+    private suspend fun performStreamingJsonCall(request: Request, timeoutSeconds: Double): StreamingJsonHttpResult {
         return try {
-            httpClient.withTimeoutSeconds(timeoutSeconds).executeCall(request)
+            httpClient.withTimeoutSeconds(timeoutSeconds).executeCallStreamingJson(request)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: IOException) {
@@ -111,6 +121,9 @@ class TransmissionClient(
             ) {
                 sessionId = null
                 authenticatedRoute = null
+                synchronized(stateLock) {
+                    hasFullSync = false
+                }
                 AppLogger.shared.info("Route[${server.name}]", "内网地址不可达，已自动回退至公网/主地址")
                 rpcCall(
                     method = method,
@@ -161,7 +174,7 @@ class TransmissionClient(
             reqBuilder.header("Authorization", Credentials.basic(server.username, server.password, Charsets.UTF_8))
         }
 
-        val result = performCall(reqBuilder.build(), candidate.timeout)
+        val result = performStreamingJsonCall(reqBuilder.build(), candidate.timeout)
         if (result.code == 409) {
             val nextSid = result.transmissionSessionId
             if (!nextSid.isNullOrEmpty() && retriesLeft > 0) {
@@ -182,15 +195,11 @@ class TransmissionClient(
         }
 
         if (result.code !in 200..299) {
-            val text = result.bodyBytes.toString(Charsets.UTF_8)
-            throw TorrentClientError.ServerError(result.code, text)
+            throw TorrentClientError.ServerError(result.code, result.errorBody)
         }
 
-        val root = try {
-            TorrDeckJson.compact.parseToJsonElement(result.bodyBytes.toString(Charsets.UTF_8)) as? JsonObject
-        } catch (_: Throwable) {
-            null
-        } ?: throw TorrentClientError.InvalidResponse("Transmission JSON 解析失败")
+        val root = (result.json as? JsonObject)
+            ?: throw TorrentClientError.InvalidResponse("Transmission JSON 解析失败")
 
         val resultStr = root.str("result") ?: ""
         if (resultStr != "success") {
@@ -219,11 +228,25 @@ class TransmissionClient(
     }
 
     override suspend fun syncMaindata(reset: Boolean): SyncDeltaResult {
+        val doFullSync = synchronized(stateLock) {
+            if (reset || !hasFullSync) {
+                cachedTorrentsByHash.clear()
+                numericIdToHash.clear()
+                hasFullSync = false
+                true
+            } else {
+                false
+            }
+        }
+
         val sessionArgs = rpcCall(method = "session-get", forceReprobe = reset)
         val statsArgs = rpcCall(method = "session-stats")
         val torrentArgs = rpcCall(
             method = "torrent-get",
             arguments = buildJsonObject {
+                if (!doFullSync) {
+                    put("ids", "recently-active")
+                }
                 put("fields", buildJsonArray {
                     for (field in TORRENT_FIELDS) add(JsonPrimitive(field))
                 })
@@ -271,32 +294,62 @@ class TransmissionClient(
         )
 
         val rawList = torrentArgs.arr("torrents")
-        val items = rawList?.mapNotNull { elem ->
+        val parsedBatch = rawList?.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             parseTrTorrent(obj, serverID = server.id)
         } ?: emptyList()
 
-        val allTagsSet = mutableSetOf<String>()
-        val map = LinkedHashMap<String, TorrentItem>(items.size)
-        for (t in items) {
-            allTagsSet.addAll(t.tags)
-            map[t.hash] = t
-        }
+        val removedNumericIds = torrentArgs.arr("removed")?.mapNotNull { elem ->
+            val p = elem as? JsonPrimitive ?: return@mapNotNull null
+            p.content.toIntOrNull()
+        } ?: emptyList()
 
-        return SyncDeltaResult(
-            fullUpdate = true,
-            rid = 1,
-            version = cachedVersion,
-            torrents = items,
-            removedHashes = emptyList(),
-            updatedTorrents = map,
-            categories = emptyList(),
-            categoriesRemoved = emptyList(),
-            tags = allTagsSet.sorted(),
-            tagsRemoved = emptyList(),
-            transferState = transfer,
-            activeRoute = router.activeRoute
-        )
+        return synchronized(stateLock) {
+            if (doFullSync) {
+                cachedTorrentsByHash.clear()
+                numericIdToHash.clear()
+            }
+
+            val removedHashes = mutableListOf<String>()
+            for (removedId in removedNumericIds) {
+                val removedHash = numericIdToHash.remove(removedId)
+                if (removedHash != null) {
+                    cachedTorrentsByHash.remove(removedHash)
+                    removedHashes.add(removedHash)
+                }
+            }
+
+            val updatedMap = LinkedHashMap<String, TorrentItem>(parsedBatch.size)
+            for (t in parsedBatch) {
+                cachedTorrentsByHash[t.hash] = t
+                t.trNumericID?.let { numericIdToHash[it] = t.hash }
+                updatedMap[t.hash] = t
+            }
+
+            hasFullSync = true
+            syncRid += 1
+
+            val allItems = cachedTorrentsByHash.values.toList()
+            val allTagsSet = mutableSetOf<String>()
+            for (t in allItems) {
+                allTagsSet.addAll(t.tags)
+            }
+
+            SyncDeltaResult(
+                fullUpdate = doFullSync,
+                rid = syncRid,
+                version = cachedVersion,
+                torrents = allItems,
+                removedHashes = removedHashes,
+                updatedTorrents = updatedMap,
+                categories = emptyList(),
+                categoriesRemoved = emptyList(),
+                tags = allTagsSet.sorted(),
+                tagsRemoved = emptyList(),
+                transferState = transfer,
+                activeRoute = router.activeRoute
+            )
+        }
     }
 
     override suspend fun addTorrents(request: AddTorrentRequest) {
@@ -778,7 +831,7 @@ class TransmissionClient(
             "secondsSeeding", "downloadedEver", "uploadedEver", "leftUntilDone",
             "downloadLimit", "downloadLimited", "uploadLimit", "uploadLimited",
             "seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode",
-            "queuePosition", "magnetLink", "comment", "error", "errorString",
+            "queuePosition", "error", "errorString",
             "isFinished", "isStalled", "bandwidthPriority"
         )
 

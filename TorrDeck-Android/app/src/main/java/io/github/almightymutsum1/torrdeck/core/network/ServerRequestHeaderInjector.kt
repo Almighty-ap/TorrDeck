@@ -1,10 +1,28 @@
 package io.github.almightymutsum1.torrdeck.core.network
 
+import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
 import okhttp3.Request
 
 object ServerRequestHeaderInjector {
+    private fun setHeaderSafely(
+        builder: Request.Builder,
+        key: String,
+        value: String,
+        labelForLog: String = key
+    ) {
+        if (key.any { it == '\r' || it == '\n' } || value.any { it == '\r' || it == '\n' }) {
+            AppLogger.shared.warn("Headers", "已忽略包含换行控制字符的请求头「$labelForLog」")
+            return
+        }
+        try {
+            builder.header(key, value)
+        } catch (_: IllegalArgumentException) {
+            AppLogger.shared.warn("Headers", "已忽略不合法或包含非 ASCII 字符的请求头「$labelForLog」")
+        }
+    }
+
     fun applyHeaders(
         server: ServerConfig,
         route: ServerEndpointRoute,
@@ -29,7 +47,7 @@ object ServerRequestHeaderInjector {
                 if (lower == "referer") {
                     hasCustomReferer = true
                 }
-                builder.header(key, header.value)
+                setHeaderSafely(builder, key, header.value)
             }
         }
 
@@ -37,11 +55,11 @@ object ServerRequestHeaderInjector {
             customCookieParts.add(defaultCookie)
         }
         if (customCookieParts.isNotEmpty()) {
-            builder.header("Cookie", customCookieParts.joinToString("; "))
+            setHeaderSafely(builder, "Cookie", customCookieParts.joinToString("; "), labelForLog = "Cookie")
         }
 
         if (!hasCustomReferer && !defaultReferer.isNullOrEmpty()) {
-            builder.header("Referer", defaultReferer)
+            setHeaderSafely(builder, "Referer", defaultReferer, labelForLog = "Referer")
         }
     }
 

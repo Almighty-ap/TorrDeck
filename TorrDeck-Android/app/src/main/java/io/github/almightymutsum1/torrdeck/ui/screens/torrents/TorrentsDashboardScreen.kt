@@ -793,7 +793,7 @@ private fun StatMiniItem(
 @Composable
 private fun StatusTabsStrip(appState: AppState) {
     val visibleTabs = appState.settings.customStatusOrder.filter { it.isVisible }
-    val scoped = appState.scopedTorrents
+    val counts = appState.statusTabCounts
 
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -804,7 +804,7 @@ private fun StatusTabsStrip(appState: AppState) {
             items = visibleTabs,
             key = { it.key.rawValue }
         ) { cfg ->
-            val count = scoped.count { cfg.key.matches(it) }
+            val count = counts[cfg.key] ?: 0
             GlassChip(
                 title = "${cfg.key.displayName} $count",
                 isSelected = appState.selectedStatusTab == cfg.key,

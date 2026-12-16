@@ -97,13 +97,9 @@ struct RefreshTorrDeckWidgetIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         let handled = await WidgetRefreshCoordinator.shared.triggerRefresh()
-        #if TORRDECK_MAIN_APP
         if !handled {
-            await WidgetMainAppSyncBridge.refreshSnapshotHeadless()
+            _ = await WidgetMainAppSyncBridge.refreshSnapshotHeadless()
         }
-        #else
-        _ = handled
-        #endif
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }

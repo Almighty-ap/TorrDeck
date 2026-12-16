@@ -367,6 +367,7 @@ struct GlobalSettings: Codable, Hashable, Sendable {
     var ignoreMultiTrackerWarnings: Bool = true
     var redTorrentBadgeMode: RedTorrentBadgeMode = .off
     var acknowledgedRedTorrentCount: Int = 0
+    var enablePeerGeoLookup: Bool = true
 
     init() {}
 
@@ -413,6 +414,7 @@ struct GlobalSettings: Codable, Hashable, Sendable {
         ignoreMultiTrackerWarnings = try c.decodeIfPresent(Bool.self, forKey: .ignoreMultiTrackerWarnings) ?? true
         redTorrentBadgeMode = try c.decodeIfPresent(RedTorrentBadgeMode.self, forKey: .redTorrentBadgeMode) ?? .off
         acknowledgedRedTorrentCount = try c.decodeIfPresent(Int.self, forKey: .acknowledgedRedTorrentCount) ?? 0
+        enablePeerGeoLookup = try c.decodeIfPresent(Bool.self, forKey: .enablePeerGeoLookup) ?? true
     }
 
     var themeMode: AppThemeMode {
@@ -492,6 +494,16 @@ struct Formatters {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         return trimmed.lowercased().hasPrefix("v") ? trimmed : "v\(trimmed)"
+    }
+
+    /// 格式化 Peer 地址端点：IPv4 为 `ip:port`，IPv6 为 `[ipv6]:port`（满足 qBittorrent banPeers 接口要求）。
+    static func peerEndpoint(ip: String, port: Int) -> String {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ":\(port)" }
+        if trimmed.contains(":"), !(trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
+            return "[\(trimmed)]:\(port)"
+        }
+        return "\(trimmed):\(port)"
     }
 }
 

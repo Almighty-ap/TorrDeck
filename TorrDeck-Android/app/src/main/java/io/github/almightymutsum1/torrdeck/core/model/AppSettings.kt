@@ -448,7 +448,8 @@ data class GlobalSettings(
     val clipboardSniffMode: ClipboardSniffMode = ClipboardSniffMode.SILENT_BANNER,
     val ignoreMultiTrackerWarnings: Boolean = true,
     val redTorrentBadgeMode: RedTorrentBadgeMode = RedTorrentBadgeMode.OFF,
-    val acknowledgedRedTorrentCount: Int = 0
+    val acknowledgedRedTorrentCount: Int = 0,
+    val enablePeerGeoLookup: Boolean = true
 ) {
     val themeMode: AppThemeMode
         get() = AppThemeMode.fromRaw(customThemeModeIndex)
@@ -516,6 +517,18 @@ object Formatters {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         return if (trimmed.lowercase().startsWith("v")) trimmed else "v$trimmed"
+    }
+
+    /** Formats IPv4 as `ip:port` and IPv6 as `[ipv6]:port` for qBittorrent banPeers / display. */
+    fun peerEndpoint(ip: String, port: Int): String {
+        val trimmed = ip.trim()
+        if (trimmed.isEmpty()) return ":$port"
+        val isIPv6 = trimmed.contains(':')
+        return if (isIPv6 && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+            "[$trimmed]:$port"
+        } else {
+            "$trimmed:$port"
+        }
     }
 }
 

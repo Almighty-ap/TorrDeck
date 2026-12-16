@@ -344,28 +344,46 @@ enum TorrentEngine {
         }
     }
 
+    private static func compareComparable<T: Comparable>(_ lhs: T, _ rhs: T) -> ComparisonResult {
+        if lhs < rhs { return .orderedAscending }
+        if lhs > rhs { return .orderedDescending }
+        return .orderedSame
+    }
+
+    private static func compareDoubles(_ lhs: Double, _ rhs: Double) -> ComparisonResult {
+        if lhs.isNaN && rhs.isNaN { return .orderedSame }
+        if lhs.isNaN { return .orderedAscending }
+        if rhs.isNaN { return .orderedDescending }
+        if lhs < rhs { return .orderedAscending }
+        if lhs > rhs { return .orderedDescending }
+        return .orderedSame
+    }
+
     static func sort(_ torrents: [TorrentItem], by field: TorrentSortField, descending: Bool) -> [TorrentItem] {
-        let sorted = torrents.sorted { a, b in
-            let cmp: Bool = switch field {
-            case .addedOn: a.addedOn < b.addedOn
-            case .name: a.name.localizedStandardCompare(b.name) == .orderedAscending
-            case .size: a.size < b.size
-            case .dlSpeed: a.dlSpeed < b.dlSpeed
-            case .upSpeed: a.upSpeed < b.upSpeed
-            case .progress: a.progress < b.progress
-            case .ratio: a.ratio < b.ratio
-            case .eta: a.eta < b.eta
-            case .state: a.state.displayName < b.state.displayName
-            case .category: a.category.localizedStandardCompare(b.category) == .orderedAscending
-            case .numSeeds: a.numSeeds < b.numSeeds
-            case .numLeechs: a.numLeechs < b.numLeechs
-            case .uploaded: a.uploaded < b.uploaded
-            case .downloaded: a.downloaded < b.downloaded
-            case .lastActivity: a.lastActivity < b.lastActivity
+        torrents.sorted { a, b in
+            let order: ComparisonResult = switch field {
+            case .addedOn: compareComparable(a.addedOn, b.addedOn)
+            case .name: a.name.localizedStandardCompare(b.name)
+            case .size: compareComparable(a.size, b.size)
+            case .dlSpeed: compareComparable(a.dlSpeed, b.dlSpeed)
+            case .upSpeed: compareComparable(a.upSpeed, b.upSpeed)
+            case .progress: compareDoubles(a.progress, b.progress)
+            case .ratio: compareDoubles(a.ratio, b.ratio)
+            case .eta: compareComparable(a.eta, b.eta)
+            case .state: compareComparable(a.state.displayName, b.state.displayName)
+            case .category: a.category.localizedStandardCompare(b.category)
+            case .numSeeds: compareComparable(a.numSeeds, b.numSeeds)
+            case .numLeechs: compareComparable(a.numLeechs, b.numLeechs)
+            case .uploaded: compareComparable(a.uploaded, b.uploaded)
+            case .downloaded: compareComparable(a.downloaded, b.downloaded)
+            case .lastActivity: compareComparable(a.lastActivity, b.lastActivity)
             }
-            return descending ? !cmp : cmp
+            if order != .orderedSame {
+                return descending ? (order == .orderedDescending) : (order == .orderedAscending)
+            }
+            // Strict weak ordering deterministic tie-breaker
+            return a.id < b.id
         }
-        return sorted
     }
 
     static func facetPool(
@@ -417,8 +435,11 @@ enum TorrentEngine {
             ChartBarBucket(label: key, count: val.count, totalSize: val.size, activeSpeed: val.speed)
         }
         buckets.sort { lhs, rhs in
-            let asc = lhs.metricValue(for: sortField) < rhs.metricValue(for: sortField)
-            return reverseOrder ? asc : !asc
+            let order = compareDoubles(lhs.metricValue(for: sortField), rhs.metricValue(for: sortField))
+            if order != .orderedSame {
+                return reverseOrder ? (order == .orderedAscending) : (order == .orderedDescending)
+            }
+            return lhs.label < rhs.label
         }
         if buckets.count > limit {
             return Array(buckets.prefix(limit))

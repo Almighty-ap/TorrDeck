@@ -191,7 +191,12 @@ final class AppState {
     var selectedStatusTab: StatusTabKey = .all
     var searchText: String = ""
 
-    var torrentsByServer: [UUID: [TorrentItem]] = [:]
+    var torrentsByServer: [UUID: [TorrentItem]] = [:] {
+        didSet {
+            torrentsRevision &+= 1
+            derivedCache.invalidateTorrents()
+        }
+    }
     var transferStateByServer: [UUID: ServerTransferState] = [:]
     var categoriesByServer: [UUID: [TorrentCategory]] = [:]
     var tagsByServer: [UUID: [String]] = [:]
@@ -199,6 +204,50 @@ final class AppState {
     var activeRouteByServer: [UUID: ServerEndpointRoute] = [:]
     var speedHistoryByServer: [UUID: [SpeedSample]] = [:]
     private static let maxSpeedSamples = 60
+
+    var reannounceBeforeDeleteDelay: Duration = .seconds(3)
+    private var torrentsRevision: Int = 0
+
+    private struct FilteredCacheKey: Equatable {
+        let rev: Int
+        let selectedServerID: UUID?
+        let searchText: String
+        let statusTab: StatusTabKey
+        let filter: TorrentFilterState
+        let sortField: TorrentSortField
+        let sortDescending: Bool
+        let diagnosedIssueIDs: Set<String>
+    }
+
+    private final class DerivedCache {
+        var allTorrentsRev: Int = -1
+        var allTorrents: [TorrentItem] = []
+
+        var scopedRev: Int = -1
+        var scopedServerID: UUID? = nil
+        var scopedTorrents: [TorrentItem] = []
+
+        var statusCountsRev: Int = -1
+        var statusCountsServerID: UUID? = nil
+        var statusCounts: [StatusTabKey: Int] = [:]
+
+        var filteredKey: FilteredCacheKey? = nil
+        var filteredTorrents: [TorrentItem] = []
+
+        var savePathsRev: Int = -1
+        var savePathsServerID: UUID? = nil
+        var savePaths: [String] = []
+
+        func invalidateTorrents() {
+            allTorrentsRev = -1
+            scopedRev = -1
+            statusCountsRev = -1
+            filteredKey = nil
+            savePathsRev = -1
+        }
+    }
+
+    @ObservationIgnored private let derivedCache = DerivedCache()
 
     var isMultiSelectMode: Bool = false
     var selectedTorrentIDs: Set<String> = []
@@ -354,25 +403,95 @@ final class AppState {
     }
 
     var allTorrents: [TorrentItem] {
-        torrentsByServer.values.flatMap { $0 }
+        let rev = torrentsRevision
+        if derivedCache.allTorrentsRev == rev {
+            return derivedCache.allTorrents
+        }
+        let built = torrentsByServer.values.flatMap { $0 }
+        derivedCache.allTorrentsRev = rev
+        derivedCache.allTorrents = built
+        return built
     }
 
     var scopedTorrents: [TorrentItem] {
-        if let selectedServerID {
-            return torrentsByServer[selectedServerID] ?? []
+        let rev = torrentsRevision
+        let sid = selectedServerID
+        if derivedCache.scopedRev == rev && derivedCache.scopedServerID == sid {
+            return derivedCache.scopedTorrents
         }
-        return allTorrents
+        let built: [TorrentItem] = if let sid {
+            torrentsByServer[sid] ?? []
+        } else {
+            allTorrents
+        }
+        derivedCache.scopedRev = rev
+        derivedCache.scopedServerID = sid
+        derivedCache.scopedTorrents = built
+        return built
+    }
+
+    /// Single-pass status tab counts across all StatusTabKeys to avoid 7x rescans per body render.
+    var statusTabCounts: [StatusTabKey: Int] {
+        let rev = torrentsRevision
+        let sid = selectedServerID
+        if derivedCache.statusCountsRev == rev && derivedCache.statusCountsServerID == sid {
+            return derivedCache.statusCounts
+        }
+        let items = scopedTorrents
+        var downloading = 0
+        var seeding = 0
+        var paused = 0
+        var active = 0
+        var checking = 0
+        var errored = 0
+        for t in items {
+            if t.state.isDownloadingGroup { downloading += 1 }
+            if t.state.isSeedingGroup { seeding += 1 }
+            if t.state.isPausedGroup { paused += 1 }
+            if t.state.isActiveTransfer || t.dlSpeed > 0 || t.upSpeed > 0 { active += 1 }
+            if t.state.isCheckingGroup { checking += 1 }
+            if t.state.isErroredGroup { errored += 1 }
+        }
+        let counts: [StatusTabKey: Int] = [
+            .all: items.count,
+            .downloading: downloading,
+            .seeding: seeding,
+            .paused: paused,
+            .active: active,
+            .checking: checking,
+            .errored: errored
+        ]
+        derivedCache.statusCountsRev = rev
+        derivedCache.statusCountsServerID = sid
+        derivedCache.statusCounts = counts
+        return counts
     }
 
     var filteredTorrents: [TorrentItem] {
-        let filtered = TorrentEngine.filter(
-            scopedTorrents,
+        let key = FilteredCacheKey(
+            rev: torrentsRevision,
+            selectedServerID: selectedServerID,
             searchText: searchText,
             statusTab: selectedStatusTab,
-            filterState: settings.savedFilter,
+            filter: settings.savedFilter,
+            sortField: settings.sortField,
+            sortDescending: settings.sortDescending,
             diagnosedIssueIDs: diagnosedIssueIDs
         )
-        return TorrentEngine.sort(filtered, by: settings.sortField, descending: settings.sortDescending)
+        if derivedCache.filteredKey == key {
+            return derivedCache.filteredTorrents
+        }
+        let filtered = TorrentEngine.filter(
+            scopedTorrents,
+            searchText: key.searchText,
+            statusTab: key.statusTab,
+            filterState: key.filter,
+            diagnosedIssueIDs: key.diagnosedIssueIDs
+        )
+        let sorted = TorrentEngine.sort(filtered, by: key.sortField, descending: key.sortDescending)
+        derivedCache.filteredKey = key
+        derivedCache.filteredTorrents = sorted
+        return sorted
     }
 
     var allServersTransferState: ServerTransferState {
@@ -420,7 +539,16 @@ final class AppState {
     }
 
     var scopedSavePaths: [String] {
-        Array(Set(scopedTorrents.map(\.savePath).filter { !$0.isEmpty })).sorted()
+        let rev = torrentsRevision
+        let sid = selectedServerID
+        if derivedCache.savePathsRev == rev && derivedCache.savePathsServerID == sid {
+            return derivedCache.savePaths
+        }
+        let built = Array(Set(scopedTorrents.map(\.savePath).filter { !$0.isEmpty })).sorted()
+        derivedCache.savePathsRev = rev
+        derivedCache.savePathsServerID = sid
+        derivedCache.savePaths = built
+        return built
     }
 
     var selectedTorrents: [TorrentItem] {
@@ -551,6 +679,13 @@ final class AppState {
                 AppLogger.shared.debug("Sync[\(server.name)]", "种子列表变更: \(prevCount) -> \(result.torrents.count)")
             }
         } catch {
+            // 退后台或任务切换导致的取消不应标记为断网错误，也不能污染上次正常连接状态
+            if error.isTaskCancellation || Task.isCancelled {
+                if !wasConnected, case .connecting = connectionStates[server.id] {
+                    connectionStates[server.id] = .idle
+                }
+                return
+            }
             let msg = error.localizedDescription
             connectionStates[server.id] = .error(msg)
             syncWidgetSnapshot(forceReload: reset || wasConnected)
@@ -565,24 +700,35 @@ final class AppState {
 
     func saveServer(_ server: ServerConfig) {
         let isUpdate = servers.contains { $0.id == server.id }
-        if let idx = servers.firstIndex(where: { $0.id == server.id }) {
-            servers[idx] = server
+        var nextServers = servers
+        if let idx = nextServers.firstIndex(where: { $0.id == server.id }) {
+            nextServers[idx] = server
         } else {
             var mutable = server
-            mutable.sortOrder = servers.count
-            if servers.isEmpty {
+            mutable.sortOrder = nextServers.count
+            if nextServers.isEmpty {
                 mutable.isDefault = true
-                selectedServerID = mutable.id
             }
-            servers.append(mutable)
+            nextServers.append(mutable)
         }
         if server.isDefault {
-            for i in servers.indices {
-                servers[i].isDefault = (servers[i].id == server.id)
+            for i in nextServers.indices {
+                nextServers[i].isDefault = (nextServers[i].id == server.id)
             }
         }
+        do {
+            try PersistenceService.saveServersOrThrow(nextServers)
+        } catch {
+            AppLogger.shared.error("Security", error.localizedDescription)
+            showToast(error.localizedDescription, isError: true)
+            return
+        }
+        let wasEmpty = servers.isEmpty
+        servers = nextServers
+        if wasEmpty, let first = servers.first {
+            selectedServerID = first.id
+        }
         clients[server.id] = Self.makeClient(for: server)
-        PersistenceService.saveServers(servers)
         syncWidgetSnapshot(forceReload: true)
         AppLogger.shared.info("Server", "\(isUpdate ? "更新" : "添加")服务器: \(server.name) (\(server.type.displayName))")
         showToast("已保存服务器: \(server.name)")
@@ -590,14 +736,26 @@ final class AppState {
     }
 
     func deleteServer(_ server: ServerConfig) {
-        servers.removeAll { $0.id == server.id }
-        for idx in servers.indices {
-            servers[idx].sortOrder = idx
+        var nextServers = servers
+        nextServers.removeAll { $0.id == server.id }
+        for idx in nextServers.indices {
+            nextServers[idx].sortOrder = idx
         }
+        do {
+            try PersistenceService.saveServersOrThrow(nextServers)
+        } catch {
+            AppLogger.shared.error("Security", error.localizedDescription)
+            showToast(error.localizedDescription, isError: true)
+            return
+        }
+        PersistenceService.deleteServerCredentials(for: server.id)
+        servers = nextServers
         clients.removeValue(forKey: server.id)
         torrentsByServer.removeValue(forKey: server.id)
         suspectedRedCountByServer.removeValue(forKey: server.id)
         transferStateByServer.removeValue(forKey: server.id)
+        categoriesByServer.removeValue(forKey: server.id)
+        tagsByServer.removeValue(forKey: server.id)
         connectionStates.removeValue(forKey: server.id)
         activeRouteByServer.removeValue(forKey: server.id)
         speedHistoryByServer.removeValue(forKey: server.id)
@@ -605,8 +763,6 @@ final class AppState {
         if selectedServerID == server.id {
             selectedServerID = servers.first?.id
         }
-        PersistenceService.deleteServerCredentials(for: server.id)
-        PersistenceService.saveServers(servers)
         syncWidgetSnapshot(forceReload: true)
         AppLogger.shared.info("Server", "删除服务器: \(server.name)")
         showToast("已删除服务器: \(server.name)")
@@ -622,7 +778,13 @@ final class AppState {
     }
 
     func commitServerOrder() {
-        PersistenceService.saveServers(servers)
+        do {
+            try PersistenceService.saveServersOrThrow(servers)
+        } catch {
+            AppLogger.shared.error("Security", error.localizedDescription)
+            showToast(error.localizedDescription, isError: true)
+            return
+        }
         syncWidgetSnapshot(forceReload: true)
         AppLogger.shared.debug("Server", "已调整服务器排序")
     }
@@ -639,6 +801,60 @@ final class AppState {
     func saveSettings() {
         PersistenceService.saveGlobalSettings(settings)
         syncWidgetSnapshot(forceReload: true)
+    }
+
+    @discardableResult
+    func importBackupData(_ data: Data, passphrase: String? = nil) throws -> Int {
+        let archive = try PersistenceService.importBackupData(data, passphrase: passphrase)
+        return try importBackup(archive)
+    }
+
+    @discardableResult
+    func importBackup(_ archive: BackupArchive) throws -> Int {
+        let previousIDs = Set(servers.map(\.id))
+            .union(PersistenceService.loadServerMetadataOnly().map(\.id))
+        let importedIDs = Set(archive.savedServers.map(\.id))
+        let removedIDs = previousIDs.subtracting(importedIDs)
+
+        try PersistenceService.saveServersOrThrow(archive.savedServers)
+        for removedID in removedIDs {
+            PersistenceService.deleteServerCredentials(for: removedID)
+        }
+        PersistenceService.saveGlobalSettings(archive.savedGlobalData)
+
+        let reloadedServers = PersistenceService.loadServers()
+        let reloadedSettings = PersistenceService.loadGlobalSettings()
+        servers = reloadedServers
+        settings = reloadedSettings
+
+        clients.removeAll()
+        var nextConn: [UUID: ServerConnectionState] = [:]
+        for srv in reloadedServers {
+            clients[srv.id] = Self.makeClient(for: srv)
+            nextConn[srv.id] = .idle
+        }
+        connectionStates = nextConn
+        torrentsByServer = [:]
+        transferStateByServer = [:]
+        categoriesByServer = [:]
+        tagsByServer = [:]
+        activeRouteByServer = [:]
+        suspectedRedCountByServer = [:]
+        speedHistoryByServer = speedHistoryByServer.filter { importedIDs.contains($0.key) }
+        PersistenceService.saveSpeedHistory(speedHistoryByServer)
+        lastSyncErrorByServer.removeAll()
+        isMultiSelectMode = false
+        selectedTorrentIDs.removeAll()
+        trackerDiagnosticSummary = nil
+        diagnosedIssueByTorrentID = [:]
+        diagnosedIssueIDs = []
+
+        selectedServerID = (reloadedServers.first(where: \.isDefault) ?? reloadedServers.first)?.id
+        syncWidgetSnapshot(forceReload: true)
+        AppLogger.shared.info("Backup", "恢复配置备份成功，已恢复 \(reloadedServers.count) 台服务器")
+        showToast("恢复配置文件成功, 已恢复服务器: \(reloadedServers.count) 台")
+        Task { await refreshAllServers(reset: true, includeAllServers: true) }
+        return reloadedServers.count
     }
 
     func showToast(_ message: String, isError: Bool = false) {
@@ -793,9 +1009,14 @@ final class AppState {
     func performAction(on torrents: [TorrentItem], label: String, operation: @escaping (any TorrentClientProtocol, [TorrentItem]) async throws -> Void) async {
         let grouped = Dictionary(grouping: torrents, by: \.serverID)
         var okCount = 0
+        var failedCount = 0
         var lastError: String?
         for (sid, items) in grouped {
-            guard let cli = client(for: sid) else { continue }
+            guard let cli = client(for: sid) else {
+                failedCount += items.count
+                lastError = "未找到对应服务器客户端"
+                continue
+            }
             do {
                 try await operation(cli, items)
                 okCount += items.count
@@ -803,12 +1024,18 @@ final class AppState {
                     await refreshServer(srv, reset: false)
                 }
             } catch {
+                if error.isTaskCancellation || Task.isCancelled { return }
+                failedCount += items.count
                 lastError = error.localizedDescription
                 AppLogger.shared.error(label, error.localizedDescription)
             }
         }
-        if let lastError, okCount == 0 {
-            showToast("\(label)失败: \(lastError)", isError: true)
+        if failedCount > 0 && okCount == 0 {
+            showToast("\(label)失败: \(lastError ?? "未知错误")", isError: true)
+        } else if failedCount > 0 && okCount > 0 {
+            let detail = lastError.map { " (\($0))" } ?? ""
+            AppLogger.shared.warn(label, "部分失败: 成功 \(okCount), 失败 \(failedCount)\(detail)")
+            showToast("\(label)部分失败 (成功 \(okCount)，失败 \(failedCount))", isError: true)
         } else {
             AppLogger.shared.info(label, "成功处理 \(okCount) 个种子")
             showToast("\(label)成功 (\(okCount))")
@@ -825,19 +1052,36 @@ final class AppState {
                 deleteDataIfNotCrossSeed: deleteFiles
             )
         }.value
+        let allToDelete = split.withFiles + split.torrentOnly
+        if settings.reannounceBeforeDelete && !allToDelete.isEmpty {
+            let grouped = Dictionary(grouping: allToDelete, by: \.serverID)
+            var anyReannounced = false
+            for (sid, items) in grouped {
+                guard let cli = client(for: sid) else { continue }
+                do {
+                    try await cli.reannounceTorrents(items)
+                    anyReannounced = true
+                } catch {
+                    if error.isTaskCancellation || Task.isCancelled { return }
+                    AppLogger.shared.warn("Reannounce", "删除前强制汇报失败，将继续执行删除: \(error.localizedDescription)")
+                }
+            }
+            if anyReannounced && reannounceBeforeDeleteDelay > .zero {
+                showToast("正在向 Tracker 汇报，稍候执行删除...")
+                do {
+                    try await Task.sleep(for: reannounceBeforeDeleteDelay)
+                } catch {
+                    return
+                }
+            }
+        }
         if !split.withFiles.isEmpty {
             await performAction(on: split.withFiles, label: "删除种子及文件") { cli, items in
-                if self.settings.reannounceBeforeDelete {
-                    try? await cli.reannounceTorrents(items)
-                }
                 try await cli.deleteTorrents(items, deleteFiles: true)
             }
         }
         if !split.torrentOnly.isEmpty {
             await performAction(on: split.torrentOnly, label: "删除种子(保留辅种文件)") { cli, items in
-                if self.settings.reannounceBeforeDelete {
-                    try? await cli.reannounceTorrents(items)
-                }
                 try await cli.deleteTorrents(items, deleteFiles: false)
             }
         }
@@ -867,7 +1111,7 @@ final class AppState {
         if success > 0 {
             AppLogger.shared.info("BatchAddTracker", "添加 Tracker 成功: \(success), 失败: \(fail)")
         }
-        showToast("添加 Tracker 完成 (成功: \(success), 失败: \(fail))", isError: success == 0 && fail > 0)
+        showToast("添加 Tracker 完成 (成功: \(success), 失败: \(fail))", isError: fail > 0)
     }
 
     func batchReplaceTracker(origUrl: String, newUrl: String, on torrents: [TorrentItem]) async {
@@ -899,7 +1143,7 @@ final class AppState {
         if success > 0 {
             AppLogger.shared.info("BatchEditTracker", "修改 Tracker 成功: \(success), 跳过: \(skipped), 失败: \(fail)")
         }
-        showToast("修改 Tracker 完成 (成功: \(success), 跳过: \(skipped), 失败: \(fail))")
+        showToast("修改 Tracker 完成 (成功: \(success), 跳过: \(skipped), 失败: \(fail))", isError: fail > 0)
     }
 
     func batchRemoveTracker(url: String, from torrents: [TorrentItem]) async {
@@ -931,7 +1175,7 @@ final class AppState {
         if success > 0 {
             AppLogger.shared.info("BatchRemoveTracker", "删除 Tracker 成功: \(success), 跳过: \(skipped), 失败: \(fail)")
         }
-        showToast("删除 Tracker 完成 (成功: \(success), 跳过: \(skipped), 失败: \(fail))")
+        showToast("删除 Tracker 完成 (成功: \(success), 跳过: \(skipped), 失败: \(fail))", isError: fail > 0)
     }
 
     // MARK: - Tracker Health & Red Torrent Diagnostics

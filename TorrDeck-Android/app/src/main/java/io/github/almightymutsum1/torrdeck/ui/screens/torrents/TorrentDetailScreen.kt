@@ -77,7 +77,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
+import io.github.almightymutsum1.torrdeck.core.engine.CrossSeedMatch
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
+import io.github.almightymutsum1.torrdeck.core.engine.TrackerDiagnosticsEngine
 import io.github.almightymutsum1.torrdeck.core.model.FileTreeBuilder
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.PeerGeoInfo
@@ -100,7 +102,9 @@ import io.github.almightymutsum1.torrdeck.ui.theme.tintColor
 import io.github.almightymutsum1.torrdeck.ui.theme.withTabularDigits
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.min
 
@@ -461,7 +465,10 @@ fun TorrentDetailScreen(
                     val cli = appState.client(torrent.serverID) ?: return@launch
                     try {
                         cli.editTracker(torrent, origUrl = orig.url, newUrl = updatedUrl, trackerId = orig.trId)
-                        AppLogger.shared.info("Tracker", "已修改 Tracker: ${orig.url} -> $updatedUrl")
+                        AppLogger.shared.info(
+                            "Tracker",
+                            "已修改 Tracker: ${TrackerDiagnosticsEngine.redactTrackerURL(orig.url)} -> ${TrackerDiagnosticsEngine.redactTrackerURL(updatedUrl)}"
+                        )
                         trackers = cli.fetchTrackers(torrent)
                         appState.showToast("修改 tracker 成功")
                     } catch (ce: CancellationException) {
@@ -485,10 +492,11 @@ fun TorrentDetailScreen(
 
     if (torrent != null && banCandidate != null) {
         val candidate = banCandidate!!
+        val formattedEndpoint = Formatters.peerEndpoint(candidate.ip, candidate.port)
         AlertDialog(
             onDismissRequest = { banCandidate = null },
             title = { Text("确认禁止该IP地址?") },
-            text = { Text("${candidate.ip}:${candidate.port}") },
+            text = { Text(formattedEndpoint) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -496,7 +504,7 @@ fun TorrentDetailScreen(
                         scope.launch {
                             val cli = appState.client(torrent.serverID) ?: return@launch
                             try {
-                                cli.banPeer("${candidate.ip}:${candidate.port}")
+                                cli.banPeer(formattedEndpoint)
                                 appState.showToast("禁用Peers成功, IP: ${candidate.ip}")
                                 peers = cli.fetchPeers(torrent)
                             } catch (ce: CancellationException) {
@@ -577,8 +585,26 @@ private fun GeneralTab(
     val scope = rememberCoroutineScope()
     val stateTint = torrent.state.tintColor(tokens)
     val pct = torrent.progress.coerceIn(0.0, 1.0)
-    val crossSeeds = remember(torrent.id, appState.allTorrents) {
-        TorrentEngine.findCrossSeeds(listOf(torrent), appState.allTorrents)
+    // Compute cross-seeds off the main thread and only re-run when torrent structural identity changes
+    // (count / id / path / name / size), avoiding full CrossSeedIndex rebuilds on every 3s speed tick.
+    val pool = appState.allTorrents
+    val crossSeedStructureKey = remember(torrent.id, torrent.contentPath, torrent.name, torrent.size, pool) {
+        var h = 17
+        h = 31 * h + pool.size
+        for (item in pool) {
+            h = 31 * h + item.id.hashCode()
+            h = 31 * h + item.contentPath.hashCode()
+            h = 31 * h + item.size.hashCode()
+        }
+        "${torrent.id}|${torrent.contentPath}|${torrent.name}|${torrent.size}|$h"
+    }
+    var crossSeeds by remember(torrent.id) { mutableStateOf<List<CrossSeedMatch>>(emptyList()) }
+    LaunchedEffect(crossSeedStructureKey) {
+        val snapshotPool = pool
+        val target = torrent
+        crossSeeds = withContext(Dispatchers.Default) {
+            TorrentEngine.findCrossSeeds(listOf(target), snapshotPool)
+        }
     }
 
     LazyColumn(
@@ -1423,7 +1449,10 @@ private fun TrackersTab(
                                             urls = listOf(tr.url),
                                             trackerIds = tr.trId?.let { listOf(it) } ?: emptyList()
                                         )
-                                        AppLogger.shared.info("Tracker", "已删除 Tracker: ${tr.url}")
+                                        AppLogger.shared.info(
+                                            "Tracker",
+                                            "已删除 Tracker: ${TrackerDiagnosticsEngine.redactTrackerURL(tr.url)}"
+                                        )
                                         onReload()
                                         appState.showToast("删除 tracker 成功")
                                     } catch (ce: CancellationException) {
@@ -1545,8 +1574,9 @@ private fun PeersTab(
                 key = { index, peer -> "${peer.id}#$index" }
             ) { _, peer ->
                 val geo = peerGeoMap[peer.ip]
-                LaunchedEffect(peer.ip) {
-                    if (peerGeoMap[peer.ip] == null) {
+                val geoEnabled = appState.settings.enablePeerGeoLookup
+                LaunchedEffect(peer.ip, geoEnabled) {
+                    if (geoEnabled && peerGeoMap[peer.ip] == null) {
                         val fetched = appState.geoLookupService?.lookup(peer.ip)
                             ?: IPGeoService.shared.lookup(peer.ip)
                         if (fetched != null) {
@@ -1562,7 +1592,7 @@ private fun PeersTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${peer.ip}:${peer.port}",
+                                text = Formatters.peerEndpoint(peer.ip, peer.port),
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold).withTabularDigits(),
                                 color = tokens.textPrimary,
                                 modifier = Modifier.weight(1f)
@@ -1603,7 +1633,14 @@ private fun PeersTab(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (geo != null) {
+                            if (!geoEnabled) {
+                                Text(
+                                    text = peer.country.ifEmpty { "归属地查询已关闭" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.textSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            } else if (geo != null) {
                                 Text(
                                     text = geo.summaryText.ifEmpty { "地址查询无结果" },
                                     style = MaterialTheme.typography.labelSmall,

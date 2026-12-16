@@ -1,8 +1,6 @@
 package io.github.almightymutsum1.torrdeck.widget
 
 import android.content.Context
-import io.github.almightymutsum1.torrdeck.core.security.AndroidKeystoreCredentialStore
-import io.github.almightymutsum1.torrdeck.core.security.InMemoryCredentialStore
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.security.WidgetDataStore
 
@@ -48,12 +46,7 @@ object WidgetServerPrefs {
             snapshot.servers.map { it.id }
         } else {
             val storage = PersistenceService.defaultStorage(context)
-            val creds = try {
-                AndroidKeystoreCredentialStore(context)
-            } catch (_: Throwable) {
-                InMemoryCredentialStore()
-            }
-            PersistenceService.loadServers(storage, creds).map { it.id }
+            PersistenceService.loadServerMetadataOnly(storage).map { it.id }
         }
         if (serverIds.isEmpty()) return null
         val currentId = getServerId(context, appWidgetId)

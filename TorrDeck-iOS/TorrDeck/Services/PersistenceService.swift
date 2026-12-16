@@ -1,3 +1,5 @@
+import CommonCrypto
+import CryptoKit
 import Foundation
 import Security
 import SwiftUI
@@ -6,130 +8,43 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-protocol ServerCredentialStoring: Sendable {
-    @discardableResult
-    func savePassword(_ password: String, for serverID: UUID) -> Bool
-    func loadPassword(for serverID: UUID) -> String?
-    @discardableResult
-    func deletePassword(for serverID: UUID) -> Bool
+enum BackupCryptoError: LocalizedError, Sendable, Equatable {
+    case emptyPassphrase
+    case passphraseRequired
+    case unsupportedFormat
+    case decryptionFailed
+    case keyDerivationFailed
 
-    @discardableResult
-    func saveHeaderSecrets(_ secrets: [UUID: String], for serverID: UUID) -> Bool
-    func loadHeaderSecrets(for serverID: UUID) -> [UUID: String]
-    @discardableResult
-    func deleteHeaderSecrets(for serverID: UUID) -> Bool
+    var errorDescription: String? {
+        switch self {
+        case .emptyPassphrase:
+            return "加密备份密码不能为空"
+        case .passphraseRequired:
+            return "该备份文件已加密，请输入备份密码"
+        case .unsupportedFormat:
+            return "不支持的加密备份版本或算法参数"
+        case .decryptionFailed:
+            return "备份密码错误或文件已损坏"
+        case .keyDerivationFailed:
+            return "备份密钥派生失败"
+        }
+    }
 }
 
-struct KeychainCredentialStore: ServerCredentialStoring {
-    static let shared = KeychainCredentialStore()
-    var service: String = "io.github.almightymutsum1.torrdeck.server-credentials"
-    var headerSecretsService: String = "io.github.almightymutsum1.torrdeck.server-header-secrets"
+struct EncryptedBackupEnvelope: Codable, Sendable {
+    static let formatID = "torrdeck-encrypted-backup"
+    static let currentVersion = 1
+    static let kdfName = "PBKDF2-HMAC-SHA256"
+    static let defaultIterations = 200_000
 
-    private func saveGenericData(_ data: Data, service: String, account: String) -> Bool {
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-
-        let updateAttrs: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-
-        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return true
-        }
-
-        if updateStatus == errSecItemNotFound {
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            return addStatus == errSecSuccess
-        }
-
-        return false
-    }
-
-    private func loadGenericData(service: String, account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
-        }
-        return data
-    }
-
-    private func deleteGenericData(service: String, account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
-    @discardableResult
-    func savePassword(_ password: String, for serverID: UUID) -> Bool {
-        let account = serverID.uuidString
-        guard !password.isEmpty else {
-            return deletePassword(for: serverID)
-        }
-        guard let passwordData = password.data(using: .utf8) else { return false }
-        return saveGenericData(passwordData, service: service, account: account)
-    }
-
-    func loadPassword(for serverID: UUID) -> String? {
-        guard let data = loadGenericData(service: service, account: serverID.uuidString) else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    func deletePassword(for serverID: UUID) -> Bool {
-        deleteGenericData(service: service, account: serverID.uuidString)
-    }
-
-    @discardableResult
-    func saveHeaderSecrets(_ secrets: [UUID: String], for serverID: UUID) -> Bool {
-        let filtered = secrets.filter { !$0.value.isEmpty }
-        guard !filtered.isEmpty else {
-            return deleteHeaderSecrets(for: serverID)
-        }
-        let rawMap = Dictionary(uniqueKeysWithValues: filtered.map { ($0.key.uuidString, $0.value) })
-        guard let data = try? JSONEncoder().encode(rawMap) else { return false }
-        return saveGenericData(data, service: headerSecretsService, account: serverID.uuidString)
-    }
-
-    func loadHeaderSecrets(for serverID: UUID) -> [UUID: String] {
-        guard let data = loadGenericData(service: headerSecretsService, account: serverID.uuidString),
-              let rawMap = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
-        }
-        var result: [UUID: String] = [:]
-        for (k, v) in rawMap {
-            if let uuid = UUID(uuidString: k), !v.isEmpty {
-                result[uuid] = v
-            }
-        }
-        return result
-    }
-
-    @discardableResult
-    func deleteHeaderSecrets(for serverID: UUID) -> Bool {
-        deleteGenericData(service: headerSecretsService, account: serverID.uuidString)
-    }
+    var format: String
+    var version: Int
+    var kdf: String
+    var iterations: Int
+    var salt: String
+    var nonce: String
+    var ciphertext: String
+    var tag: String
 }
 
 struct PersistenceService: Sendable {
@@ -149,6 +64,14 @@ struct PersistenceService: Sendable {
         documentsDir.appendingPathComponent("custom_drawer_background.jpg")
     }
 
+    static func loadServerMetadataOnly(defaults: UserDefaults = .standard) -> [ServerConfig] {
+        guard let data = defaults.data(forKey: savedServersKey),
+              let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
     static func loadServers(
         defaults: UserDefaults = .standard,
         credentialStore: any ServerCredentialStoring = KeychainCredentialStore.shared
@@ -164,42 +87,60 @@ struct PersistenceService: Sendable {
 
         for idx in decoded.indices {
             let serverID = decoded[idx].id
+            let serverName = decoded[idx].name
             let legacyPlaintextPassword = decoded[idx].password
 
             if !legacyPlaintextPassword.isEmpty {
-                // 老版本升级无缝迁移：UserDefaults 中若仍存有明文密码，写入 Keychain 成功后立即擦除 UserDefaults 明文
+                // 老版本升级无缝迁移：UserDefaults 中若仍存有明文密码，写入 Keychain 成功后才擦除 UserDefaults 明文
                 if credentialStore.savePassword(legacyPlaintextPassword, for: serverID) {
                     sanitizedForDisk[idx].password = ""
                     migratedCount += 1
                     needsDiskScrub = true
+                } else {
+                    Task { @MainActor in
+                        AppLogger.shared.error("Security", "迁移服务器「\(serverName)」密码至 Keychain 失败，暂保留原配置以防丢失")
+                    }
                 }
             } else if let keychainPassword = credentialStore.loadPassword(for: serverID) {
                 decoded[idx].password = keychainPassword
             }
 
-            // 敏感自定义 Header 同样按 serverID 从 Keychain 回填并擦除磁盘明文
+            // 敏感自定义 Header 同样按 serverID 从 Keychain 回填，且仅在 Keychain 确认写入成功后才擦除磁盘明文
             var headerSecrets = credentialStore.loadHeaderSecrets(for: serverID)
             var headerSecretsDirty = false
+            var pendingScrubHeaderIndices: [Int] = []
             for hIdx in decoded[idx].customHeaders.indices {
                 let header = decoded[idx].customHeaders[hIdx]
                 guard header.isSensitive else { continue }
                 if !header.value.isEmpty {
                     headerSecrets[header.id] = header.value
                     headerSecretsDirty = true
-                    sanitizedForDisk[idx].customHeaders[hIdx].value = ""
-                    needsDiskScrub = true
+                    pendingScrubHeaderIndices.append(hIdx)
                 } else if let secret = headerSecrets[header.id] {
                     decoded[idx].customHeaders[hIdx].value = secret
                 }
             }
             if headerSecretsDirty {
-                _ = credentialStore.saveHeaderSecrets(headerSecrets, for: serverID)
+                if credentialStore.saveHeaderSecrets(headerSecrets, for: serverID) {
+                    for hIdx in pendingScrubHeaderIndices {
+                        sanitizedForDisk[idx].customHeaders[hIdx].value = ""
+                    }
+                    needsDiskScrub = true
+                } else {
+                    Task { @MainActor in
+                        AppLogger.shared.error("Security", "迁移服务器「\(serverName)」敏感请求头至 Keychain 失败，暂保留原配置以防丢失")
+                    }
+                }
             }
         }
 
         if needsDiskScrub {
             if let scrubbedData = try? JSONEncoder().encode(sanitizedForDisk) {
                 defaults.set(scrubbedData, forKey: savedServersKey)
+                if defaults == .standard {
+                    let protectedIDs = Set(decoded.filter { !$0.password.isEmpty }.map(\.id))
+                    WidgetDataStore.saveSharedServersMetadata(scrubbedData, passwordProtectedServerIDs: protectedIDs)
+                }
             }
             if migratedCount > 0 {
                 let count = migratedCount
@@ -207,24 +148,42 @@ struct PersistenceService: Sendable {
                     AppLogger.shared.info("Security", "已将 \(count) 台服务器密码从 UserDefaults 无缝迁移至 Keychain")
                 }
             }
+        } else if defaults == .standard {
+            // Ensure widget extension always has sanitized metadata mirrored even for existing installs
+            var safeForWidget = decoded
+            for idx in safeForWidget.indices {
+                safeForWidget[idx].password = ""
+                for hIdx in safeForWidget[idx].customHeaders.indices where safeForWidget[idx].customHeaders[hIdx].isSensitive {
+                    safeForWidget[idx].customHeaders[hIdx].value = ""
+                }
+            }
+            if let mirrored = try? JSONEncoder().encode(safeForWidget) {
+                let protectedIDs = Set(decoded.filter { !$0.password.isEmpty }.map(\.id))
+                WidgetDataStore.saveSharedServersMetadata(mirrored, passwordProtectedServerIDs: protectedIDs)
+            }
         }
 
         return decoded
     }
 
-    static func saveServers(
+    static func saveServersOrThrow(
         _ servers: [ServerConfig],
         defaults: UserDefaults = .standard,
         credentialStore: any ServerCredentialStoring = KeychainCredentialStore.shared
-    ) {
+    ) throws {
         var sanitizedForDisk = servers
         for idx in servers.indices {
             let srv = servers[idx]
+            // Always strip secrets before persisting to UserDefaults; NEVER write plaintext to disk.
+            sanitizedForDisk[idx].password = ""
+            for hIdx in sanitizedForDisk[idx].customHeaders.indices where sanitizedForDisk[idx].customHeaders[hIdx].isSensitive {
+                sanitizedForDisk[idx].customHeaders[hIdx].value = ""
+            }
+
             if srv.password.isEmpty {
                 _ = credentialStore.deletePassword(for: srv.id)
-                sanitizedForDisk[idx].password = ""
-            } else if credentialStore.savePassword(srv.password, for: srv.id) {
-                sanitizedForDisk[idx].password = ""
+            } else if !credentialStore.savePassword(srv.password, for: srv.id) {
+                throw CredentialStorageError.keychainWriteFailed(serverName: srv.name, kind: "密码")
             }
 
             var headerSecrets: [UUID: String] = [:]
@@ -233,14 +192,34 @@ struct PersistenceService: Sendable {
             }
             if headerSecrets.isEmpty {
                 _ = credentialStore.deleteHeaderSecrets(for: srv.id)
-            } else if credentialStore.saveHeaderSecrets(headerSecrets, for: srv.id) {
-                for hIdx in sanitizedForDisk[idx].customHeaders.indices where sanitizedForDisk[idx].customHeaders[hIdx].isSensitive {
-                    sanitizedForDisk[idx].customHeaders[hIdx].value = ""
-                }
+            } else if !credentialStore.saveHeaderSecrets(headerSecrets, for: srv.id) {
+                throw CredentialStorageError.keychainWriteFailed(serverName: srv.name, kind: "敏感请求头")
             }
         }
-        if let data = try? JSONEncoder().encode(sanitizedForDisk) {
-            defaults.set(data, forKey: savedServersKey)
+
+        let data = try JSONEncoder().encode(sanitizedForDisk)
+        defaults.set(data, forKey: savedServersKey)
+        if defaults == .standard {
+            let protectedIDs = Set(servers.filter { !$0.password.isEmpty }.map(\.id))
+            WidgetDataStore.saveSharedServersMetadata(data, passwordProtectedServerIDs: protectedIDs)
+        }
+    }
+
+    @discardableResult
+    static func saveServers(
+        _ servers: [ServerConfig],
+        defaults: UserDefaults = .standard,
+        credentialStore: any ServerCredentialStoring = KeychainCredentialStore.shared
+    ) -> Bool {
+        do {
+            try saveServersOrThrow(servers, defaults: defaults, credentialStore: credentialStore)
+            return true
+        } catch {
+            let msg = error.localizedDescription
+            Task { @MainActor in
+                AppLogger.shared.error("Security", msg)
+            }
+            return false
         }
     }
 
@@ -269,6 +248,7 @@ struct PersistenceService: Sendable {
         if let data = try? JSONEncoder().encode(settings) {
             UserDefaults.standard.set(data, forKey: savedGlobalDataKey)
         }
+        WidgetDataStore.saveSharedAccentHex(settings.themeAccentHex)
     }
 
     // MARK: - Speed History Persistence
@@ -325,10 +305,118 @@ struct PersistenceService: Sendable {
         return try encoder.encode(archive)
     }
 
-    static func importBackupData(_ data: Data) throws -> BackupArchive {
+    static func exportEncryptedBackupData(
+        servers: [ServerConfig],
+        settings: GlobalSettings,
+        passphrase: String,
+        iterations: Int = EncryptedBackupEnvelope.defaultIterations
+    ) throws -> Data {
+        guard !passphrase.isEmpty else {
+            throw BackupCryptoError.emptyPassphrase
+        }
+        let plaintext = try exportBackupData(
+            servers: servers,
+            settings: settings,
+            includeSecrets: true
+        )
+        let salt = try randomBytes(count: 16)
+        let nonceBytes = try randomBytes(count: 12)
+        let key = try deriveBackupKey(passphrase: passphrase, salt: salt, iterations: iterations)
+        let nonce = try AES.GCM.Nonce(data: nonceBytes)
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce)
+
+        let envelope = EncryptedBackupEnvelope(
+            format: EncryptedBackupEnvelope.formatID,
+            version: EncryptedBackupEnvelope.currentVersion,
+            kdf: EncryptedBackupEnvelope.kdfName,
+            iterations: iterations,
+            salt: salt.base64EncodedString(),
+            nonce: nonceBytes.base64EncodedString(),
+            ciphertext: sealed.ciphertext.base64EncodedString(),
+            tag: sealed.tag.base64EncodedString()
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(envelope)
+    }
+
+    static func isEncryptedBackup(_ data: Data) -> Bool {
+        guard let envelope = try? JSONDecoder().decode(EncryptedBackupEnvelope.self, from: data) else {
+            return false
+        }
+        return envelope.format == EncryptedBackupEnvelope.formatID
+    }
+
+    static func importBackupData(_ data: Data, passphrase: String? = nil) throws -> BackupArchive {
+        if isEncryptedBackup(data) {
+            guard let passphrase, !passphrase.isEmpty else {
+                throw BackupCryptoError.passphraseRequired
+            }
+            guard let envelope = try? JSONDecoder().decode(EncryptedBackupEnvelope.self, from: data),
+                  envelope.version == EncryptedBackupEnvelope.currentVersion,
+                  envelope.kdf == EncryptedBackupEnvelope.kdfName,
+                  (10_000...2_000_000).contains(envelope.iterations) else {
+                throw BackupCryptoError.unsupportedFormat
+            }
+            guard let salt = Data(base64Encoded: envelope.salt),
+                  let nonceBytes = Data(base64Encoded: envelope.nonce),
+                  let ciphertext = Data(base64Encoded: envelope.ciphertext),
+                  let tag = Data(base64Encoded: envelope.tag),
+                  nonceBytes.count == 12,
+                  tag.count == 16 else {
+                throw BackupCryptoError.decryptionFailed
+            }
+            let key = try deriveBackupKey(passphrase: passphrase, salt: salt, iterations: envelope.iterations)
+            let plaintext: Data
+            do {
+                let nonce = try AES.GCM.Nonce(data: nonceBytes)
+                let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+                plaintext = try AES.GCM.open(box, using: key)
+            } catch {
+                throw BackupCryptoError.decryptionFailed
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(BackupArchive.self, from: plaintext)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(BackupArchive.self, from: data)
+    }
+
+    private static func randomBytes(count: Int) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        guard status == errSecSuccess else {
+            throw BackupCryptoError.keyDerivationFailed
+        }
+        return Data(bytes)
+    }
+
+    private static func deriveBackupKey(passphrase: String, salt: Data, iterations: Int) throws -> SymmetricKey {
+        let passwordData = Data(passphrase.utf8)
+        var derived = [UInt8](repeating: 0, count: 32)
+        let status: Int32 = passwordData.withUnsafeBytes { passRaw in
+            salt.withUnsafeBytes { saltRaw in
+                let passPtr = passRaw.bindMemory(to: Int8.self).baseAddress
+                let saltPtr = saltRaw.bindMemory(to: UInt8.self).baseAddress
+                return CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    passPtr,
+                    passwordData.count,
+                    saltPtr,
+                    salt.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                    UInt32(iterations),
+                    &derived,
+                    derived.count
+                )
+            }
+        }
+        guard status == CCCryptorStatus(kCCSuccess) else {
+            throw BackupCryptoError.keyDerivationFailed
+        }
+        return SymmetricKey(data: derived)
     }
 
     #if canImport(UIKit)

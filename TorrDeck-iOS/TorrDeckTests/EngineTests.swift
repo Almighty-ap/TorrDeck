@@ -1384,6 +1384,158 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(loadedExternal, expectedTorrent)
         XCTAssertTrue(fm.fileExists(atPath: externalFileURL.path))
     }
+
+    func testStrictWeakOrderingSortAndChartBucketsWithEqualKeysAndNaN() {
+        let sid = UUID()
+        var identicalItems: [TorrentItem] = (0..<60).map { idx in
+            var item = makeTorrent(
+                serverID: sid,
+                hash: String(format: "hash-%03d", idx),
+                name: "SameName.mkv",
+                size: 1_000_000,
+                state: .stalledUP,
+                tracker: "https://tracker.example.org/announce"
+            )
+            item.ratio = (idx % 5 == 0) ? Double.nan : 1.0
+            item.progress = (idx % 7 == 0) ? Double.nan : 1.0
+            item.dlSpeed = 0
+            item.upSpeed = 0
+            item.addedOn = 1_700_000_000
+            item.seedingTime = 3600
+            item.eta = 8640000
+            item.priority = 0
+            return item
+        }
+
+        // Verify all sort fields in both ascending and descending directions satisfy strict weak ordering
+        for field in TorrentSortField.allCases {
+            let asc = TorrentEngine.sort(identicalItems, by: field, descending: false)
+            let desc = TorrentEngine.sort(identicalItems, by: field, descending: true)
+            XCTAssertEqual(asc.count, identicalItems.count)
+            XCTAssertEqual(desc.count, identicalItems.count)
+            // Re-sorting shuffled input produces identical deterministic order
+            let ascAgain = TorrentEngine.sort(identicalItems.reversed(), by: field, descending: false)
+            XCTAssertEqual(asc.map(\.id), ascAgain.map(\.id))
+        }
+
+        // Verify chart bucket sorting handles equal totals & NaN ratios without violating strict weak ordering
+        identicalItems.append(makeTorrent(serverID: sid, hash: "other", name: "Other.mkv", size: 1_000_000, tracker: "https://b.example.org/announce"))
+        for sortField in BarChartSortField.allCases {
+            let buckets = TorrentEngine.computeChartBuckets(
+                from: identicalItems,
+                byTrackers: true,
+                sortField: sortField,
+                reverseOrder: false
+            )
+            XCTAssertFalse(buckets.isEmpty)
+        }
+    }
+
+    func testFailClosedCredentialStoreNeverWritesPlaintextOrWipesLegacyHeaders() throws {
+        let suiteName = "io.github.almightymutsum1.torrdeck.tests.failclosed.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let failingStore = FailingCredentialStore()
+        let hdr = ServerCustomHeader(key: "CF-Access-Client-Secret", value: "top-secret-hdr", isSensitive: true)
+        let server = ServerConfig(
+            name: "ProtectedNAS",
+            url: "https://nas.example.com",
+            username: "admin",
+            password: "plain-password-123",
+            type: .qbittorrent,
+            customHeaders: [hdr]
+        )
+
+        // 1. saveServersOrThrow must fail and NEVER write plaintext password/headers to UserDefaults
+        XCTAssertThrowsError(try PersistenceService.saveServersOrThrow([server], defaults: defaults, credentialStore: failingStore))
+        XCTAssertNil(defaults.data(forKey: "savedServers"))
+        XCTAssertFalse(PersistenceService.saveServers([server], defaults: defaults, credentialStore: failingStore))
+        XCTAssertNil(defaults.data(forKey: "savedServers"))
+
+        // 2. Legacy disk migration must NOT scrub disk sensitive header when Keychain write fails
+        let legacyData = try JSONEncoder().encode([server])
+        defaults.set(legacyData, forKey: "savedServers")
+        let loaded = PersistenceService.loadServers(defaults: defaults, credentialStore: failingStore)
+        XCTAssertEqual(loaded.first?.password, "plain-password-123")
+        XCTAssertEqual(loaded.first?.customHeaders.first?.value, "top-secret-hdr")
+        let diskAfter = try XCTUnwrap(defaults.data(forKey: "savedServers"))
+        let diskText = try XCTUnwrap(String(data: diskAfter, encoding: .utf8))
+        XCTAssertTrue(diskText.contains("top-secret-hdr"))
+    }
+
+    func testEncryptedBackupRoundtripAndWrongPassphrase() throws {
+        let hdr = ServerCustomHeader(key: "X-Auth", value: "hdr-secret-42", isSensitive: true, scope: .remoteOnly)
+        let server = ServerConfig(
+            name: "EncNAS",
+            url: "https://nas.example.com",
+            username: "admin",
+            password: "pw+with&special=chars",
+            type: .qbittorrent,
+            customHeaders: [hdr]
+        )
+        var settings = GlobalSettings()
+        settings.enablePeerGeoLookup = false
+
+        let encrypted = try PersistenceService.exportEncryptedBackupData(
+            servers: [server],
+            settings: settings,
+            passphrase: "strong-backup-password"
+        )
+        XCTAssertTrue(PersistenceService.isEncryptedBackup(encrypted))
+        let encryptedText = try XCTUnwrap(String(data: encrypted, encoding: .utf8))
+        XCTAssertFalse(encryptedText.contains("pw+with&special=chars"))
+        XCTAssertFalse(encryptedText.contains("hdr-secret-42"))
+
+        // Missing passphrase -> passphraseRequired
+        XCTAssertThrowsError(try PersistenceService.importBackupData(encrypted, passphrase: nil)) { error in
+            XCTAssertEqual(error as? BackupCryptoError, .passphraseRequired)
+        }
+
+        // Wrong passphrase -> decryptionFailed
+        XCTAssertThrowsError(try PersistenceService.importBackupData(encrypted, passphrase: "wrong-password")) { error in
+            XCTAssertEqual(error as? BackupCryptoError, .decryptionFailed)
+        }
+
+        // Correct passphrase -> full restore
+        let restored = try PersistenceService.importBackupData(encrypted, passphrase: "strong-backup-password")
+        XCTAssertEqual(restored.savedServers.count, 1)
+        XCTAssertEqual(restored.savedServers[0].password, "pw+with&special=chars")
+        XCTAssertEqual(restored.savedServers[0].customHeaders[0].value, "hdr-secret-42")
+        XCTAssertFalse(restored.savedGlobalData.enablePeerGeoLookup)
+    }
+
+    func testAppLoggerRedactionIPv6PeerEndpointCancellationAndIPGeoPrivateRanges() {
+        let rawLog = "添加 Tracker: https://pt.example.org/announce.php?passkey=0123456789abcdef0123456789abcdef&id=1"
+        let redacted = AppLogger.redactCredentials(rawLog)
+        XCTAssertFalse(redacted.contains("0123456789abcdef0123456789abcdef"))
+        XCTAssertTrue(redacted.contains("passkey=012***ef"))
+
+        XCTAssertEqual(Formatters.peerEndpoint(ip: "2001:db8::1", port: 51413), "[2001:db8::1]:51413")
+        XCTAssertEqual(Formatters.peerEndpoint(ip: "[2001:db8::1]", port: 51413), "[2001:db8::1]:51413")
+        XCTAssertEqual(Formatters.peerEndpoint(ip: "198.51.100.1", port: 6881), "198.51.100.1:6881")
+
+        // Task cancellation must never trigger local->remote fallback cooldown
+        XCTAssertFalse(EndpointRouter.isFallbackEligible(CancellationError()))
+        XCTAssertFalse(EndpointRouter.isFallbackEligible(URLError(.cancelled)))
+
+        // IPGeo private/CGNAT/IPv4-mapped ranges
+        for priv in ["172.16.0.1", "172.31.255.1", "100.64.0.1", "100.127.255.254", "::ffff:192.168.1.1", "::ffff:10.0.0.1", "fc00::1", "fe80::1%en0"] {
+            XCTAssertTrue(IPGeoService.isPrivateOrNonRoutable(priv), "Expected \(priv) to be private")
+        }
+        for pub in ["172.15.0.1", "172.32.0.1", "100.128.0.1", "1.1.1.1", "2001:4860:4860::8888"] {
+            XCTAssertFalse(IPGeoService.isPrivateOrNonRoutable(pub), "Expected \(pub) to be public")
+        }
+    }
+}
+
+private struct FailingCredentialStore: ServerCredentialStoring {
+    func savePassword(_ password: String, for serverID: UUID) -> Bool { false }
+    func loadPassword(for serverID: UUID) -> String? { nil }
+    func deletePassword(for serverID: UUID) -> Bool { false }
+    func saveHeaderSecrets(_ secrets: [UUID: String], for serverID: UUID) -> Bool { false }
+    func loadHeaderSecrets(for serverID: UUID) -> [UUID: String] { [:] }
+    func deleteHeaderSecrets(for serverID: UUID) -> Bool { false }
 }
 
 private final class InMemoryCredentialStore: ServerCredentialStoring, @unchecked Sendable {

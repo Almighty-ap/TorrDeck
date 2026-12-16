@@ -23,12 +23,27 @@ android {
     val keystorePassword = System.getenv("TORRDECK_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
     val keyAliasName = System.getenv("TORRDECK_KEY_ALIAS")?.takeIf { it.isNotBlank() }
     val keyPasswordValue = System.getenv("TORRDECK_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
-    val hasReleaseKeystore =
-        keystorePath != null &&
-            file(keystorePath).isFile &&
-            keystorePassword != null &&
-            keyAliasName != null &&
-            keyPasswordValue != null
+    val requireReleaseSigning =
+        System.getenv("TORRDECK_REQUIRE_RELEASE_SIGNING").equals("true", ignoreCase = true) ||
+            (project.findProperty("torrdeck.requireReleaseSigning")?.toString().equals("true", ignoreCase = true))
+
+    val providedKeystoreVars = listOf(keystorePath, keystorePassword, keyAliasName, keyPasswordValue).count { it != null }
+    if (providedKeystoreVars in 1..3) {
+        throw GradleException(
+            "Incomplete release signing configuration: set all four of " +
+                "TORRDECK_KEYSTORE_PATH, TORRDECK_KEYSTORE_PASSWORD, TORRDECK_KEY_ALIAS, TORRDECK_KEY_PASSWORD."
+        )
+    }
+    if (keystorePath != null && !file(keystorePath).isFile) {
+        throw GradleException("TORRDECK_KEYSTORE_PATH does not point to an existing file: $keystorePath")
+    }
+    val hasReleaseKeystore = providedKeystoreVars == 4
+    if (requireReleaseSigning && !hasReleaseKeystore) {
+        throw GradleException(
+            "Release signing is required (TORRDECK_REQUIRE_RELEASE_SIGNING=true) but no release keystore was configured. " +
+                "Configure TORRDECK_KEYSTORE_PATH, TORRDECK_KEYSTORE_PASSWORD, TORRDECK_KEY_ALIAS, and TORRDECK_KEY_PASSWORD."
+        )
+    }
 
     signingConfigs {
         if (hasReleaseKeystore) {
@@ -45,10 +60,12 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            // Never silently fall back to ephemeral debug signing for release builds;
+            // without a release keystore, Gradle emits an explicitly unsigned APK.
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -107,7 +124,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.glance:glance-appwidget:1.1.1")
     implementation("androidx.glance:glance-material3:1.1.1")
     implementation("androidx.work:work-runtime-ktx:2.10.0")

@@ -170,7 +170,8 @@ object ComposeE2ERule {
         customImagesDir: File? = null,
         clock: () -> Instant = { Instant.now() },
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher()),
-        onWidgetSnapshotUpdated: (WidgetDashboardSnapshot) -> Unit = {}
+        onWidgetSnapshotUpdated: (WidgetDashboardSnapshot) -> Unit = {},
+        reannounceBeforeDeleteDelayMs: Long = 0L
     ): AppState {
         val storage = InMemoryKeyValueStorage()
         val creds = InMemoryCredentialStore()
@@ -188,7 +189,8 @@ object ComposeE2ERule {
             onWidgetSnapshotUpdated = onWidgetSnapshotUpdated,
             scope = scope,
             ioDispatcher = UnconfinedTestDispatcher(),
-            clock = clock
+            clock = clock,
+            reannounceBeforeDeleteDelayMs = reannounceBeforeDeleteDelayMs
         )
     }
 
