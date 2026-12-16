@@ -62,6 +62,7 @@ class QBittorrentClient(
     private val router = EndpointRouter(server = server, clock = clock)
     private val stateLock = Any()
     private val loginMutex = Mutex()
+    private val versionDetectMutex = Mutex()
 
     @Volatile
     private var sidCookie: String? = null
@@ -74,6 +75,9 @@ class QBittorrentClient(
 
     @Volatile
     private var cachedVersion: String = ""
+
+    @Volatile
+    private var versionDetected: Boolean = false
 
     @Volatile
     private var cachedWebApiVersion: String = ""
@@ -158,13 +162,15 @@ class QBittorrentClient(
         val extractedSid = result.setCookies.firstNotNullOfOrNull { extractSID(it) } ?: ""
         sidCookie = extractedSid
         authenticatedRoute = candidate.route
+        versionDetected = false
         router.markSuccess(candidate.route)
         return extractedSid
     }
 
     /**
-     * Acquires a valid SID under [loginMutex], releases the lock, and then runs
-     * version detection lock-free so concurrent route changes can never deadlock.
+     * Acquires a valid SID under [loginMutex], releases it, and coordinates one-time
+     * version detection under a separate [versionDetectMutex] so concurrent requests
+     * observe consistent version/capabilities while never nesting [loginMutex].
      */
     private suspend fun ensureAuthenticated(
         candidate: EndpointCandidate,
@@ -185,13 +191,19 @@ class QBittorrentClient(
                 current ?: ""
             }
         }
-        if (didLogin) {
-            try {
-                detectVersion(candidate, resolvedSid)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                // Version detection failure after successful login is non-fatal
+        if (didLogin || !versionDetected) {
+            versionDetectMutex.withLock {
+                if (!versionDetected) {
+                    try {
+                        detectVersion(candidate, resolvedSid)
+                        versionDetected = true
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Version detection failure after successful login is non-fatal
+                        versionDetected = true
+                    }
+                }
             }
         }
         return resolvedSid
@@ -476,6 +488,7 @@ class QBittorrentClient(
         authenticatedRoute = null
         cachedVersion = ""
         cachedWebApiVersion = ""
+        versionDetected = false
         supportsIncludeTrackers = false
         val candidate = router.currentCandidate(
             isCellularOnly = networkPath.isCellularOnly,

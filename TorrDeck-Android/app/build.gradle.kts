@@ -107,6 +107,31 @@ android {
     }
 }
 
+val robolectricSdkCoords = listOf(
+    "org.robolectric:android-all-instrumented:10-robolectric-5803371-i7",
+    "org.robolectric:android-all-instrumented:14-robolectric-10818077-i7",
+    "org.robolectric:android-all-instrumented:15-robolectric-12650502-i7"
+)
+val robolectricSdkConfigs = robolectricSdkCoords.mapIndexed { idx, coord ->
+    configurations.create("robolectricSdk$idx") {
+        isTransitive = false
+        dependencies.add(project.dependencies.create(coord))
+    }
+}
+
+val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdks")
+
+val prepareRobolectricSdks by tasks.registering(Sync::class) {
+    robolectricSdkConfigs.forEach { from(it) }
+    into(robolectricSdkDir)
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn(prepareRobolectricSdks)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().asFile.absolutePath)
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

@@ -603,6 +603,26 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertEqual(QBittorrentClient.normalizeBanPeerEndpoint("192.0.2.1:6881"), "192.0.2.1:6881")
     }
 
+    private static func readRequestBody(_ req: URLRequest) -> Data {
+        if let body = req.httpBody {
+            return body
+        }
+        guard let stream = req.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 {
+                data.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return data
+    }
+
     func testTransmissionIncrementalRecentlyActiveSyncAndPrunedFields() async throws {
         let server = ServerConfig(name: "TRDelta", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
         var torrentGetArgsHistory: [[String: Any]] = []
@@ -610,7 +630,7 @@ final class ProtocolClientTests: XCTestCase {
 
         MockURLProtocol.handler = { req in
             let url = req.url!
-            let rawBody = req.httpBody ?? Data()
+            let rawBody = Self.readRequestBody(req)
             let json = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
             let method = (json["method"] as? String) ?? ""
             let args = (json["arguments"] as? [String: Any]) ?? [:]
