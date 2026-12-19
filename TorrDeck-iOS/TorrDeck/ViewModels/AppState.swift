@@ -367,8 +367,15 @@ final class AppState {
         } else {
             AppLogger.shared.info("App", "TorrDeck 启动完成，已加载 \(servers.count) 台服务器")
         }
-        if WidgetDataStore.loadSnapshot() == nil {
-            syncWidgetSnapshot(forceReload: false)
+        let widgetChannelStatus = WidgetDataStore.sharedChannelStatus()
+        if widgetChannelStatus.isAvailable {
+            AppLogger.shared.info("Widget", widgetChannelStatus.diagnosticLogText)
+        } else {
+            AppLogger.shared.warn("Widget", widgetChannelStatus.diagnosticLogText)
+        }
+        let existingWidgetSnapshot = WidgetDataStore.loadSnapshot()
+        if existingWidgetSnapshot == nil || existingWidgetSnapshot?.hasServers != !servers.isEmpty {
+            syncWidgetSnapshot(forceReload: true)
         }
         Task { [weak self] in
             await WidgetRefreshCoordinator.shared.register { @Sendable [weak self] in
@@ -595,6 +602,9 @@ final class AppState {
 
     func syncWidgetSnapshot(forceReload: Bool = false) {
         let now = Date()
+        if forceReload {
+            PersistenceService.mirrorWidgetMetadata(servers: servers, accentHex: settings.themeAccentHex)
+        }
         let snapshot = WidgetSnapshotBuilder.buildSnapshot(
             servers: servers,
             torrentsByServer: torrentsByServer,
@@ -603,7 +613,7 @@ final class AppState {
             accentHex: settings.themeAccentHex,
             now: now
         )
-        WidgetDataStore.saveSnapshot(snapshot)
+        WidgetDataStore.saveSnapshot(snapshot, mirrorToKeychainFallback: forceReload)
 
         if forceReload || now.timeIntervalSince(lastWidgetReloadDate) >= 15 {
             lastWidgetReloadDate = now

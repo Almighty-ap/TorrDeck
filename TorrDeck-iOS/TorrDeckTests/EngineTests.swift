@@ -1527,6 +1527,69 @@ final class EngineTests: XCTestCase {
             XCTAssertFalse(IPGeoService.isPrivateOrNonRoutable(pub), "Expected \(pub) to be public")
         }
     }
+
+    func testProvisioningProfileParsingAndWidgetSharedChannelCandidates() throws {
+        // 1. Parse embedded.mobileprovision CMS-wrapped plist with custom signer App Group & wildcard Keychain group
+        let plistXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>TeamIdentifier</key>
+            <array>
+                <string>TEAM987654</string>
+            </array>
+            <key>Entitlements</key>
+            <dict>
+                <key>application-identifier</key>
+                <string>TEAM987654.com.custom.signer</string>
+                <key>com.apple.security.application-groups</key>
+                <array>
+                    <string>group.*</string>
+                    <string>group.com.certprovider.shared</string>
+                    <string>group.com.SideStore.SideStore.TEAM987654</string>
+                </array>
+                <key>keychain-access-groups</key>
+                <array>
+                    <string>TEAM987654.*</string>
+                    <string>TEAM987654.com.custom.signer.widget</string>
+                </array>
+            </dict>
+        </dict>
+        </plist>
+        """
+        var cmsBlob = Data([0x30, 0x82, 0x01, 0x02, 0x00, 0xFF])
+        cmsBlob.append(Data(plistXML.utf8))
+        cmsBlob.append(Data([0x31, 0x82, 0x00, 0x01, 0xAA, 0xBB]))
+
+        let parsed = try XCTUnwrap(ProvisioningProfileInfo.parse(from: cmsBlob))
+        XCTAssertEqual(parsed.teamIdentifier, "TEAM987654")
+        XCTAssertEqual(parsed.applicationIdentifier, "TEAM987654.com.custom.signer")
+        XCTAssertEqual(parsed.appGroups, ["group.*", "group.com.certprovider.shared", "group.com.SideStore.SideStore.TEAM987654"])
+
+        // Both main app and widget extension resolve the exact same prioritized concrete App Groups (excluding wildcard)
+        let appCandidates = WidgetDataStore.candidateAppGroupIDs(
+            for: "com.custom.signer",
+            provisioningInfo: parsed,
+            altAppGroups: ["group.com.rileytestut.AltStore.TEAM987654"]
+        )
+        let widgetCandidates = WidgetDataStore.candidateAppGroupIDs(
+            for: "com.custom.signer.extwidget",
+            provisioningInfo: parsed,
+            altAppGroups: ["group.com.rileytestut.AltStore.TEAM987654"]
+        )
+        XCTAssertFalse(appCandidates.contains("group.*"))
+        XCTAssertEqual(Array(appCandidates.prefix(3)), ["group.com.SideStore.SideStore.TEAM987654", "group.com.certprovider.shared", "group.com.rileytestut.AltStore.TEAM987654"])
+        XCTAssertEqual(Array(appCandidates.prefix(3)), Array(widgetCandidates.prefix(3)))
+        XCTAssertTrue(widgetCandidates.contains("group.com.custom.signer"))
+
+        // 2. Wildcard keychain-access-groups yields shared Keychain fallback group and skips .widget entry
+        let kcCandidates = WidgetDataStore.candidateSharedKeychainAccessGroups(provisioningInfo: parsed)
+        XCTAssertEqual(kcCandidates, ["TEAM987654.io.github.almightymutsum1.torrdeck.shared"])
+
+        // 3. Invalid non-plist bytes return nil safely
+        XCTAssertNil(ProvisioningProfileInfo.parse(from: Data("not a provisioning profile".utf8)))
+    }
 }
 
 private struct FailingCredentialStore: ServerCredentialStoring {

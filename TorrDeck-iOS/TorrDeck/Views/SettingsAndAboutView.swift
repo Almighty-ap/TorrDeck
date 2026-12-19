@@ -93,14 +93,35 @@ struct SettingsView: View {
             }
 
             Section("桌面与锁屏小组件") {
+                let channelStatus = WidgetDataStore.sharedChannelStatus()
+
                 Button {
                     appState.syncWidgetSnapshot(forceReload: true)
-                    appState.showToast("已同步主屏与锁屏小组件数据")
+                    if channelStatus.isAvailable {
+                        AppLogger.shared.info("Widget", "手动触发小组件同步 — \(channelStatus.diagnosticLogText)")
+                        appState.showToast("已同步主屏与锁屏小组件数据")
+                    } else {
+                        AppLogger.shared.warn("Widget", "手动同步但共享通道不可用 — \(channelStatus.diagnosticLogText)")
+                        appState.showToast("当前签名缺少共享容器，小组件无法读取数据（详见应用日志）", isError: true)
+                    }
                 } label: {
                     Label("立即同步小组件数据", systemImage: "rectangle.3.group.fill")
                 }
 
-                Text("可在主屏或锁屏添加「全服速率总览」和「单服务器状态」小组件，长按「单服务器状态」可切换服务器。")
+                Label {
+                    Text(channelStatus.summaryText)
+                        .font(.footnote)
+                        .foregroundStyle(channelStatus.isAvailable ? Color.secondary : Color.orange)
+                } icon: {
+                    Image(systemName: channelStatus.isAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(channelStatus.isAvailable ? Color.green : Color.orange)
+                }
+
+                Text(
+                    channelStatus.isAvailable
+                        ? "可在主屏或锁屏添加「全服速率总览」和「单服务器状态」小组件，长按「单服务器状态」可切换服务器。"
+                        : "请使用支持 App Group 重签的工具（如 AltStore / SideStore），或在个人签名证书的描述文件中开启 App Groups 后重新签名安装。"
+                )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

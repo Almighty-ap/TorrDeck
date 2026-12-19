@@ -225,7 +225,9 @@ enum WidgetMainAppSyncBridge {
                 connectionStates: [:],
                 accentHex: accentHex
             )
-            WidgetDataStore.saveSnapshot(empty)
+            #if TORRDECK_MAIN_APP
+            WidgetDataStore.saveSnapshot(empty, mirrorToKeychainFallback: true)
+            #endif
             return empty
         }
 

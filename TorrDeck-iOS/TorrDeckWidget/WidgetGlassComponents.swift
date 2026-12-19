@@ -207,16 +207,21 @@ struct WidgetEmptyStateView: View {
     var compact: Bool = false
 
     var body: some View {
+        let hasChannel = WidgetDataStore.sharedChannelStatus().isAvailable
         VStack(spacing: compact ? 4 : 8) {
-            Image(systemName: "server.rack")
+            Image(systemName: hasChannel ? "server.rack" : "exclamationmark.shield")
                 .font(compact ? .callout.weight(.semibold) : .title3.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(hasChannel ? Color.secondary : Color.orange)
                 .widgetAccentable()
-            Text("暂未配置服务器")
+            Text(hasChannel ? "暂未配置服务器" : (compact ? "未启用共享组" : "无法读取主应用数据"))
                 .font(compact ? .caption2.weight(.semibold) : .subheadline.weight(.semibold))
                 .lineLimit(1)
             if !compact {
-                Text("轻触打开 TorrDeck 添加下载服务器")
+                Text(
+                    hasChannel
+                        ? "轻触打开 TorrDeck 添加下载服务器"
+                        : "当前签名缺少 App Group，请检查自签配置"
+                )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

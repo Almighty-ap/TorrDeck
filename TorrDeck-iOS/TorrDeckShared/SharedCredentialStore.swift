@@ -32,14 +32,22 @@ struct KeychainCredentialStore: ServerCredentialStoring {
     var headerSecretsService: String = "io.github.almightymutsum1.torrdeck.server-header-secrets"
 
     /// On iOS, any App Group declared in `com.apple.security.application-groups` is automatically
-    /// a valid Keychain access group (`kSecAttrAccessGroup`), allowing the Widget Extension to
-    /// read credentials securely without modifying entitlements or breaking AltStore/SideStore resigning.
-    private var sharedAccessGroup: String? {
-        WidgetDataStore.resolvedSharedContainer()?.groupID
+    /// a valid Keychain access group (`kSecAttrAccessGroup`), and wildcard `keychain-access-groups`
+    /// (`<TEAMID>.*`) from the provisioning profile provides a fallback shared group when a signer
+    /// strips App Groups — allowing the Widget Extension to read credentials securely across signers.
+    private var sharedAccessGroups: [String] {
+        var groups: [String] = []
+        if let appGroup = WidgetDataStore.resolvedSharedContainer()?.groupID {
+            groups.append(appGroup)
+        }
+        if let kcGroup = WidgetDataStore.resolvedSharedKeychainAccessGroup(), !groups.contains(kcGroup) {
+            groups.append(kcGroup)
+        }
+        return groups
     }
 
     private func saveGenericData(_ data: Data, service: String, account: String) -> Bool {
-        if let group = sharedAccessGroup {
+        for group in sharedAccessGroups {
             let status = upsertGenericData(data, service: service, account: account, accessGroup: group)
             if status == errSecSuccess {
                 // Remove only legacy items in OTHER access groups; omitting kSecAttrAccessGroup
@@ -47,7 +55,7 @@ struct KeychainCredentialStore: ServerCredentialStoring {
                 deleteLegacyDuplicates(service: service, account: account, excludingAccessGroup: group)
                 return true
             }
-            // Only fall back to default access group when running unsigned/simulator without entitlements
+            // Only try next candidate / default group when this specific group lacks entitlement
             if status != errSecMissingEntitlement {
                 return false
             }
@@ -86,20 +94,23 @@ struct KeychainCredentialStore: ServerCredentialStoring {
     }
 
     private func loadGenericData(service: String, account: String) -> Data? {
-        if let group = sharedAccessGroup {
+        let groups = sharedAccessGroups
+        for group in groups {
             if let sharedData = fetchGenericData(service: service, account: account, accessGroup: group) {
                 return sharedData
             }
+        }
+        if let legacyData = fetchGenericData(service: service, account: account, accessGroup: nil) {
             // Seamless read-migration for existing users whose items were written without accessGroup
-            if let legacyData = fetchGenericData(service: service, account: account, accessGroup: nil) {
+            for group in groups {
                 if upsertGenericData(legacyData, service: service, account: account, accessGroup: group) == errSecSuccess {
                     deleteLegacyDuplicates(service: service, account: account, excludingAccessGroup: group)
+                    break
                 }
-                return legacyData
             }
-            return nil
+            return legacyData
         }
-        return fetchGenericData(service: service, account: account, accessGroup: nil)
+        return nil
     }
 
     private func fetchGenericData(service: String, account: String, accessGroup: String?) -> Data? {
@@ -158,7 +169,7 @@ struct KeychainCredentialStore: ServerCredentialStoring {
 
     private func deleteAllGenericData(service: String, account: String) -> Bool {
         var ok = true
-        if let group = sharedAccessGroup {
+        for group in sharedAccessGroups {
             ok = deleteGenericData(service: service, account: account, accessGroup: group) && ok
         }
         ok = deleteGenericData(service: service, account: account, accessGroup: nil) && ok

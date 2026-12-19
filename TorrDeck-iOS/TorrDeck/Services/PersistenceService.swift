@@ -166,6 +166,23 @@ struct PersistenceService: Sendable {
         return decoded
     }
 
+    static func mirrorWidgetMetadata(servers: [ServerConfig], accentHex: String? = nil) {
+        var safeForWidget = servers
+        for idx in safeForWidget.indices {
+            safeForWidget[idx].password = ""
+            for hIdx in safeForWidget[idx].customHeaders.indices where safeForWidget[idx].customHeaders[hIdx].isSensitive {
+                safeForWidget[idx].customHeaders[hIdx].value = ""
+            }
+        }
+        if let mirrored = try? JSONEncoder().encode(safeForWidget) {
+            let protectedIDs = Set(servers.filter { !$0.password.isEmpty }.map(\.id))
+            WidgetDataStore.saveSharedServersMetadata(mirrored, passwordProtectedServerIDs: protectedIDs)
+        }
+        if let accentHex, !accentHex.isEmpty {
+            WidgetDataStore.saveSharedAccentHex(accentHex)
+        }
+    }
+
     static func saveServersOrThrow(
         _ servers: [ServerConfig],
         defaults: UserDefaults = .standard,
