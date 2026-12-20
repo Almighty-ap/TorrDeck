@@ -1332,8 +1332,9 @@ final class AppState {
                 WidgetCenter.shared.reloadAllTimelines()
             }
             if effectiveForceReload {
-                await MainActor.run { [weak self] in
-                    guard let self, self.widgetSnapshotGeneration == generation else { return }
+                guard let self else { return }
+                await MainActor.run {
+                    guard self.widgetSnapshotGeneration == generation else { return }
                     self.pendingWidgetForceReload = false
                 }
             }

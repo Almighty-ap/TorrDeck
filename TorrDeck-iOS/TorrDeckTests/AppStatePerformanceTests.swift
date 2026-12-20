@@ -3,312 +3,338 @@ import os
 import XCTest
 @testable import TorrDeck
 
+// MARK: - Isolated Test Doubles (File Scope: Nonisolated & Sendable)
+
+private final class TestCredentialStore: ServerCredentialStoring, Sendable {
+    private struct Storage: Sendable {
+        var passwords: [UUID: String] = [:]
+        var headers: [UUID: [UUID: String]] = [:]
+    }
+
+    private let storage = OSAllocatedUnfairLock(initialState: Storage())
+
+    func savePassword(_ password: String, for serverID: UUID) -> Bool {
+        storage.withLock { state in
+            if password.isEmpty {
+                state.passwords.removeValue(forKey: serverID)
+            } else {
+                state.passwords[serverID] = password
+            }
+        }
+        return true
+    }
+
+    func loadPassword(for serverID: UUID) -> String? {
+        storage.withLock { $0.passwords[serverID] }
+    }
+
+    func deletePassword(for serverID: UUID) -> Bool {
+        storage.withLock { _ = $0.passwords.removeValue(forKey: serverID) }
+        return true
+    }
+
+    func saveHeaderSecrets(_ secrets: [UUID: String], for serverID: UUID) -> Bool {
+        storage.withLock { state in
+            let filtered = secrets.filter { !$0.value.isEmpty }
+            if filtered.isEmpty {
+                state.headers.removeValue(forKey: serverID)
+            } else {
+                state.headers[serverID] = filtered
+            }
+        }
+        return true
+    }
+
+    func loadHeaderSecrets(for serverID: UUID) -> [UUID: String] {
+        storage.withLock { $0.headers[serverID] ?? [:] }
+    }
+
+    func deleteHeaderSecrets(for serverID: UUID) -> Bool {
+        storage.withLock { _ = $0.headers.removeValue(forKey: serverID) }
+        return true
+    }
+}
+
+private final class VirtualClock: Sendable {
+    private let epochMs: OSAllocatedUnfairLock<Int64>
+
+    init(initialEpochMs: Int64 = 1_760_000_000_000) {
+        self.epochMs = OSAllocatedUnfairLock(initialState: initialEpochMs)
+    }
+
+    func nowEpochMs() -> Int64 {
+        epochMs.withLock { $0 }
+    }
+
+    func advance(seconds: Int64) {
+        epochMs.withLock { $0 += seconds * 1_000 }
+    }
+}
+
+private struct WidgetBuildRecord: Sendable {
+    let count: Int
+    let wasMainThread: Bool
+}
+
+private struct WidgetForceRecord: Sendable {
+    let call: Int
+    let forceReload: Bool
+}
+
+private func makeSyncDelta(_ idx: Int, torrents: [TorrentItem], changed: Bool = true) -> SyncDeltaResult {
+    SyncDeltaResult(
+        fullUpdate: false,
+        rid: idx,
+        version: "v5.2.0",
+        torrents: torrents,
+        removedHashes: [],
+        categories: [],
+        categoriesRemoved: [],
+        tags: [],
+        tagsRemoved: [],
+        transferState: ServerTransferState(),
+        torrentsChanged: changed
+    )
+}
+
+private actor AsyncGate {
+    private var isOpen: Bool = false
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    func wait() async throws {
+        if isOpen { return }
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if isOpen {
+                    cont.resume()
+                } else if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    waiters[id] = cont
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        for cont in pending {
+            cont.resume()
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let cont = waiters.removeValue(forKey: id) else { return }
+        cont.resume(throwing: CancellationError())
+    }
+}
+
+private actor PollingSleepController {
+    private var recordedDurations: [Duration] = []
+    private var pendingWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
+    private var countWaiters: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ duration: Duration) async throws {
+        try Task.checkCancellation()
+        recordedDurations.append(duration)
+        notifyCountWaiters()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    pendingWaiters.append((id: id, cont: cont))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    func waitForSleepCount(_ target: Int) async {
+        if recordedDurations.count >= target { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if recordedDurations.count >= target {
+                cont.resume()
+            } else {
+                countWaiters.append((target: target, cont: cont))
+            }
+        }
+    }
+
+    func durations() -> [Duration] {
+        recordedDurations
+    }
+
+    func releaseNext() {
+        guard !pendingWaiters.isEmpty else { return }
+        let next = pendingWaiters.removeFirst()
+        next.cont.resume()
+    }
+
+    func releaseAll() {
+        let all = pendingWaiters
+        pendingWaiters.removeAll()
+        for item in all {
+            item.cont.resume()
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let idx = pendingWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let item = pendingWaiters.remove(at: idx)
+        item.cont.resume(throwing: CancellationError())
+    }
+
+    private func notifyCountWaiters() {
+        let current = recordedDurations.count
+        var remaining: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+        for waiter in countWaiters {
+            if current >= waiter.target {
+                waiter.cont.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        countWaiters = remaining
+    }
+}
+
+private actor ControlledSyncClient: TorrentClientProtocol {
+    typealias SyncProvider = @Sendable (_ reset: Bool, _ callIndex: Int) async throws -> SyncDeltaResult
+
+    private var provider: SyncProvider
+    private var startedCount: Int = 0
+    private var cancelledCount: Int = 0
+    private var recordedResets: [Bool] = []
+    private var syncCountWaiters: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+
+    init(provider: SyncProvider? = nil) {
+        self.provider = provider ?? { reset, idx in
+            SyncDeltaResult(
+                fullUpdate: reset || idx == 1,
+                rid: idx,
+                version: "v5.2.0",
+                torrents: [],
+                removedHashes: [],
+                updatedTorrents: [:],
+                categories: [],
+                categoriesRemoved: [],
+                tags: [],
+                tagsRemoved: [],
+                transferState: ServerTransferState(),
+                activeRoute: .local,
+                torrentsChanged: reset || idx == 1,
+                perfMetrics: SyncPerfMetrics(httpMs: 10, parseMs: 4, mergeMs: 1, fullUpdate: reset || idx == 1, rid: idx)
+            )
+        }
+    }
+
+    func setProvider(_ newProvider: @escaping SyncProvider) {
+        provider = newProvider
+    }
+
+    func startedSyncCalls() -> Int { startedCount }
+    func cancelledSyncCalls() -> Int { cancelledCount }
+    func resetFlags() -> [Bool] { recordedResets }
+
+    func waitForSyncCount(_ target: Int) async {
+        if startedCount >= target { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if startedCount >= target {
+                cont.resume()
+            } else {
+                syncCountWaiters.append((target: target, cont: cont))
+            }
+        }
+    }
+
+    private func notifySyncCountWaiters() {
+        let current = startedCount
+        var remaining: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+        for waiter in syncCountWaiters {
+            if current >= waiter.target {
+                waiter.cont.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        syncCountWaiters = remaining
+    }
+
+    func testConnection() async throws -> String { "v5.2.0" }
+
+    func syncMaindata(reset: Bool) async throws -> SyncDeltaResult {
+        startedCount += 1
+        let idx = startedCount
+        recordedResets.append(reset)
+        notifySyncCountWaiters()
+        let activeProvider = provider
+        do {
+            return try await activeProvider(reset, idx)
+        } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                cancelledCount += 1
+            }
+            throw error
+        }
+    }
+
+    func addTorrents(_ request: AddTorrentRequest) async throws {}
+    func startTorrents(_ torrents: [TorrentItem]) async throws {}
+    func pauseTorrents(_ torrents: [TorrentItem]) async throws {}
+    func recheckTorrents(_ torrents: [TorrentItem]) async throws {}
+    func reannounceTorrents(_ torrents: [TorrentItem]) async throws {}
+    func deleteTorrents(_ torrents: [TorrentItem], deleteFiles: Bool) async throws {}
+    func renameTorrent(_ torrent: TorrentItem, newName: String) async throws {}
+    func setLocation(_ torrents: [TorrentItem], location: String, moveFiles: Bool) async throws {}
+    func setCategory(_ torrents: [TorrentItem], category: String) async throws {}
+    func createCategory(name: String, savePath: String) async throws {}
+    func editCategory(name: String, savePath: String) async throws {}
+    func removeCategories(_ names: [String]) async throws {}
+    func addTags(_ torrents: [TorrentItem], tags: [String]) async throws {}
+    func removeTags(_ torrents: [TorrentItem], tags: [String]) async throws {}
+    func createTags(_ tags: [String]) async throws {}
+    func deleteTags(_ tags: [String]) async throws {}
+    func setDownloadLimit(_ torrents: [TorrentItem], bytesPerSec: Int64) async throws {}
+    func setUploadLimit(_ torrents: [TorrentItem], bytesPerSec: Int64) async throws {}
+    func setShareLimits(_ torrents: [TorrentItem], ratioLimit: Double, seedingTimeMinutes: Int64) async throws {}
+    func setAutoManagement(_ torrents: [TorrentItem], enabled: Bool) async throws {}
+    func setForceStart(_ torrents: [TorrentItem], enabled: Bool) async throws {}
+    func setSuperSeeding(_ torrents: [TorrentItem], enabled: Bool) async throws {}
+    func toggleSequentialDownload(_ torrents: [TorrentItem]) async throws {}
+    func toggleFirstLastPiecePrio(_ torrents: [TorrentItem]) async throws {}
+    func adjustQueue(_ torrents: [TorrentItem], action: QueueAction) async throws {}
+    func fetchTrackers(for torrent: TorrentItem) async throws -> [TorrentTracker] { [] }
+    func fetchTrackersBatch(
+        for torrents: [TorrentItem],
+        maxConcurrency: Int,
+        onProgress: (@Sendable (Int, Int) -> Void)?
+    ) async throws -> [String: [TorrentTracker]] { [:] }
+    func addTrackers(to torrent: TorrentItem, urls: [String]) async throws {}
+    func editTracker(on torrent: TorrentItem, origUrl: String, newUrl: String, trackerId: Int?) async throws {}
+    func removeTrackers(from torrent: TorrentItem, urls: [String], trackerIds: [Int]) async throws {}
+    func fetchPeers(for torrent: TorrentItem) async throws -> [TorrentPeer] { [] }
+    func banPeer(ipPort: String) async throws {}
+    func fetchFiles(for torrent: TorrentItem) async throws -> [TorrentFileEntry] { [] }
+    func setFilesPriority(on torrent: TorrentItem, fileIndices: [Int], priority: Int) async throws {}
+    func exportTorrent(_ torrent: TorrentItem) async throws -> Data { Data() }
+    func toggleAltSpeedLimits() async throws {}
+    func fetchPreferences() async throws -> ServerPreferences { ServerPreferences() }
+    func updatePreferences(_ prefs: ServerPreferences) async throws {}
+    func fetchServerLogs(lastKnownId: Int) async throws -> [QbLogEntry] { [] }
+}
+
 @MainActor
 final class AppStatePerformanceTests: XCTestCase {
-
-    // MARK: - Isolated Test Doubles
-
-    private final class TestCredentialStore: ServerCredentialStoring {
-        private struct Storage: Sendable {
-            var passwords: [UUID: String] = [:]
-            var headers: [UUID: [UUID: String]] = [:]
-        }
-
-        private let storage = OSAllocatedUnfairLock(initialState: Storage())
-
-        func savePassword(_ password: String, for serverID: UUID) -> Bool {
-            storage.withLock { state in
-                if password.isEmpty {
-                    state.passwords.removeValue(forKey: serverID)
-                } else {
-                    state.passwords[serverID] = password
-                }
-            }
-            return true
-        }
-
-        func loadPassword(for serverID: UUID) -> String? {
-            storage.withLock { $0.passwords[serverID] }
-        }
-
-        func deletePassword(for serverID: UUID) -> Bool {
-            storage.withLock { _ = $0.passwords.removeValue(forKey: serverID) }
-            return true
-        }
-
-        func saveHeaderSecrets(_ secrets: [UUID: String], for serverID: UUID) -> Bool {
-            storage.withLock { state in
-                let filtered = secrets.filter { !$0.value.isEmpty }
-                if filtered.isEmpty {
-                    state.headers.removeValue(forKey: serverID)
-                } else {
-                    state.headers[serverID] = filtered
-                }
-            }
-            return true
-        }
-
-        func loadHeaderSecrets(for serverID: UUID) -> [UUID: String] {
-            storage.withLock { $0.headers[serverID] ?? [:] }
-        }
-
-        func deleteHeaderSecrets(for serverID: UUID) -> Bool {
-            storage.withLock { _ = $0.headers.removeValue(forKey: serverID) }
-            return true
-        }
-    }
-
-    private final class VirtualClock: Sendable {
-        private let epochMs: OSAllocatedUnfairLock<Int64>
-
-        init(initialEpochMs: Int64 = 1_760_000_000_000) {
-            self.epochMs = OSAllocatedUnfairLock(initialState: initialEpochMs)
-        }
-
-        func nowEpochMs() -> Int64 {
-            epochMs.withLock { $0 }
-        }
-
-        func advance(seconds: Int64) {
-            epochMs.withLock { $0 += seconds * 1_000 }
-        }
-    }
-
-    private actor AsyncGate {
-        private var isOpen: Bool = false
-        private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
-
-        func wait() async throws {
-            if isOpen { return }
-            try Task.checkCancellation()
-            let id = UUID()
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    if isOpen {
-                        cont.resume()
-                    } else if Task.isCancelled {
-                        cont.resume(throwing: CancellationError())
-                    } else {
-                        waiters[id] = cont
-                    }
-                }
-            } onCancel: {
-                Task { await self.cancelWaiter(id: id) }
-            }
-        }
-
-        func open() {
-            guard !isOpen else { return }
-            isOpen = true
-            let pending = Array(waiters.values)
-            waiters.removeAll()
-            for cont in pending {
-                cont.resume()
-            }
-        }
-
-        private func cancelWaiter(id: UUID) {
-            guard let cont = waiters.removeValue(forKey: id) else { return }
-            cont.resume(throwing: CancellationError())
-        }
-    }
-
-    private actor PollingSleepController {
-        private var recordedDurations: [Duration] = []
-        private var pendingWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
-        private var countWaiters: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
-
-        func sleep(_ duration: Duration) async throws {
-            try Task.checkCancellation()
-            recordedDurations.append(duration)
-            notifyCountWaiters()
-            let id = UUID()
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    if Task.isCancelled {
-                        cont.resume(throwing: CancellationError())
-                    } else {
-                        pendingWaiters.append((id: id, cont: cont))
-                    }
-                }
-            } onCancel: {
-                Task { await self.cancelWaiter(id: id) }
-            }
-        }
-
-        func waitForSleepCount(_ target: Int) async {
-            if recordedDurations.count >= target { return }
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if recordedDurations.count >= target {
-                    cont.resume()
-                } else {
-                    countWaiters.append((target: target, cont: cont))
-                }
-            }
-        }
-
-        func durations() -> [Duration] {
-            recordedDurations
-        }
-
-        func releaseNext() {
-            guard !pendingWaiters.isEmpty else { return }
-            let next = pendingWaiters.removeFirst()
-            next.cont.resume()
-        }
-
-        func releaseAll() {
-            let all = pendingWaiters
-            pendingWaiters.removeAll()
-            for item in all {
-                item.cont.resume()
-            }
-        }
-
-        private func cancelWaiter(id: UUID) {
-            guard let idx = pendingWaiters.firstIndex(where: { $0.id == id }) else { return }
-            let item = pendingWaiters.remove(at: idx)
-            item.cont.resume(throwing: CancellationError())
-        }
-
-        private func notifyCountWaiters() {
-            let current = recordedDurations.count
-            var remaining: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
-            for waiter in countWaiters {
-                if current >= waiter.target {
-                    waiter.cont.resume()
-                } else {
-                    remaining.append(waiter)
-                }
-            }
-            countWaiters = remaining
-        }
-    }
-
-    private actor ControlledSyncClient: TorrentClientProtocol {
-        typealias SyncProvider = @Sendable (_ reset: Bool, _ callIndex: Int) async throws -> SyncDeltaResult
-
-        private var provider: SyncProvider
-        private var startedCount: Int = 0
-        private var cancelledCount: Int = 0
-        private var recordedResets: [Bool] = []
-        private var syncCountWaiters: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
-
-        init(provider: SyncProvider? = nil) {
-            self.provider = provider ?? { reset, idx in
-                SyncDeltaResult(
-                    fullUpdate: reset || idx == 1,
-                    rid: idx,
-                    version: "v5.2.0",
-                    torrents: [],
-                    removedHashes: [],
-                    updatedTorrents: [:],
-                    categories: [],
-                    categoriesRemoved: [],
-                    tags: [],
-                    tagsRemoved: [],
-                    transferState: ServerTransferState(),
-                    activeRoute: .local,
-                    torrentsChanged: reset || idx == 1,
-                    perfMetrics: SyncPerfMetrics(httpMs: 10, parseMs: 4, mergeMs: 1, fullUpdate: reset || idx == 1, rid: idx)
-                )
-            }
-        }
-
-        func setProvider(_ newProvider: @escaping SyncProvider) {
-            provider = newProvider
-        }
-
-        func startedSyncCalls() -> Int { startedCount }
-        func cancelledSyncCalls() -> Int { cancelledCount }
-        func resetFlags() -> [Bool] { recordedResets }
-
-        func waitForSyncCount(_ target: Int) async {
-            if startedCount >= target { return }
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if startedCount >= target {
-                    cont.resume()
-                } else {
-                    syncCountWaiters.append((target: target, cont: cont))
-                }
-            }
-        }
-
-        private func notifySyncCountWaiters() {
-            let current = startedCount
-            var remaining: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
-            for waiter in syncCountWaiters {
-                if current >= waiter.target {
-                    waiter.cont.resume()
-                } else {
-                    remaining.append(waiter)
-                }
-            }
-            syncCountWaiters = remaining
-        }
-
-        func testConnection() async throws -> String { "v5.2.0" }
-
-        func syncMaindata(reset: Bool) async throws -> SyncDeltaResult {
-            startedCount += 1
-            let idx = startedCount
-            recordedResets.append(reset)
-            notifySyncCountWaiters()
-            let activeProvider = provider
-            do {
-                return try await activeProvider(reset, idx)
-            } catch {
-                if error.isTaskCancellation || Task.isCancelled {
-                    cancelledCount += 1
-                }
-                throw error
-            }
-        }
-
-        func addTorrents(_ request: AddTorrentRequest) async throws {}
-        func startTorrents(_ torrents: [TorrentItem]) async throws {}
-        func pauseTorrents(_ torrents: [TorrentItem]) async throws {}
-        func recheckTorrents(_ torrents: [TorrentItem]) async throws {}
-        func reannounceTorrents(_ torrents: [TorrentItem]) async throws {}
-        func deleteTorrents(_ torrents: [TorrentItem], deleteFiles: Bool) async throws {}
-        func renameTorrent(_ torrent: TorrentItem, newName: String) async throws {}
-        func setLocation(_ torrents: [TorrentItem], location: String, moveFiles: Bool) async throws {}
-        func setCategory(_ torrents: [TorrentItem], category: String) async throws {}
-        func createCategory(name: String, savePath: String) async throws {}
-        func editCategory(name: String, savePath: String) async throws {}
-        func removeCategories(_ names: [String]) async throws {}
-        func addTags(_ torrents: [TorrentItem], tags: [String]) async throws {}
-        func removeTags(_ torrents: [TorrentItem], tags: [String]) async throws {}
-        func createTags(_ tags: [String]) async throws {}
-        func deleteTags(_ tags: [String]) async throws {}
-        func setDownloadLimit(_ torrents: [TorrentItem], bytesPerSec: Int64) async throws {}
-        func setUploadLimit(_ torrents: [TorrentItem], bytesPerSec: Int64) async throws {}
-        func setShareLimits(_ torrents: [TorrentItem], ratioLimit: Double, seedingTimeMinutes: Int64) async throws {}
-        func setAutoManagement(_ torrents: [TorrentItem], enabled: Bool) async throws {}
-        func setForceStart(_ torrents: [TorrentItem], enabled: Bool) async throws {}
-        func setSuperSeeding(_ torrents: [TorrentItem], enabled: Bool) async throws {}
-        func toggleSequentialDownload(_ torrents: [TorrentItem]) async throws {}
-        func toggleFirstLastPiecePrio(_ torrents: [TorrentItem]) async throws {}
-        func adjustQueue(_ torrents: [TorrentItem], action: QueueAction) async throws {}
-        func fetchTrackers(for torrent: TorrentItem) async throws -> [TorrentTracker] { [] }
-        func fetchTrackersBatch(
-            for torrents: [TorrentItem],
-            maxConcurrency: Int,
-            onProgress: (@Sendable (Int, Int) -> Void)?
-        ) async throws -> [String: [TorrentTracker]] { [:] }
-        func addTrackers(to torrent: TorrentItem, urls: [String]) async throws {}
-        func editTracker(on torrent: TorrentItem, origUrl: String, newUrl: String, trackerId: Int?) async throws {}
-        func removeTrackers(from torrent: TorrentItem, urls: [String], trackerIds: [Int]) async throws {}
-        func fetchPeers(for torrent: TorrentItem) async throws -> [TorrentPeer] { [] }
-        func banPeer(ipPort: String) async throws {}
-        func fetchFiles(for torrent: TorrentItem) async throws -> [TorrentFileEntry] { [] }
-        func setFilesPriority(on torrent: TorrentItem, fileIndices: [Int], priority: Int) async throws {}
-        func exportTorrent(_ torrent: TorrentItem) async throws -> Data { Data() }
-        func toggleAltSpeedLimits() async throws {}
-        func fetchPreferences() async throws -> ServerPreferences { ServerPreferences() }
-        func updatePreferences(_ prefs: ServerPreferences) async throws {}
-        func fetchServerLogs(lastKnownId: Int) async throws -> [QbLogEntry] { [] }
-    }
 
     // MARK: - Test Environment Helpers
 
@@ -754,22 +780,6 @@ final class AppStatePerformanceTests: XCTestCase {
         await state.refreshServer(srv, reset: false)
         XCTAssertEqual(state.torrentsByServer[srv.id]?.count, 2)
 
-        func makeDelta(_ idx: Int, torrents: [TorrentItem], changed: Bool = true) -> SyncDeltaResult {
-            SyncDeltaResult(
-                fullUpdate: false,
-                rid: idx,
-                version: "v5.2.0",
-                torrents: torrents,
-                removedHashes: [],
-                categories: [],
-                categoriesRemoved: [],
-                tags: [],
-                tagsRemoved: [],
-                transferState: ServerTransferState(),
-                torrentsChanged: changed
-            )
-        }
-
         // 1. Optimistic pause (visible BEFORE follow-up refresh finishes)
         var serverT1 = t1
         serverT1.state = .pausedDL
@@ -780,7 +790,7 @@ final class AppStatePerformanceTests: XCTestCase {
         let serverAfterPause = [serverT1, t2]
         await client.setProvider { _, idx in
             try await pauseGate.wait()
-            return makeDelta(idx, torrents: serverAfterPause)
+            return makeSyncDelta(idx, torrents: serverAfterPause)
         }
         let pauseTask = Task { await state.pauseTorrents([t1]) }
         await client.waitForSyncCount(2)
@@ -802,7 +812,7 @@ final class AppStatePerformanceTests: XCTestCase {
         let serverAfterStart = [resumedT1, resumedT2]
         await client.setProvider { _, idx in
             try await startGate.wait()
-            return makeDelta(idx, torrents: serverAfterStart)
+            return makeSyncDelta(idx, torrents: serverAfterStart)
         }
         let startTask = Task { await state.startTorrents([pausedT1, t2]) }
         await client.waitForSyncCount(3)
@@ -818,7 +828,7 @@ final class AppStatePerformanceTests: XCTestCase {
         let serverAfterCat = [catT1, resumedT2]
         await client.setProvider { _, idx in
             try await catGate.wait()
-            return makeDelta(idx, torrents: serverAfterCat)
+            return makeSyncDelta(idx, torrents: serverAfterCat)
         }
         let catTask = Task { await state.setCategory([resumedT1], category: "Anime") }
         await client.waitForSyncCount(4)
@@ -833,7 +843,7 @@ final class AppStatePerformanceTests: XCTestCase {
         let serverAfterAddTags = [taggedT1, resumedT2]
         await client.setProvider { _, idx in
             try await addTagGate.wait()
-            return makeDelta(idx, torrents: serverAfterAddTags)
+            return makeSyncDelta(idx, torrents: serverAfterAddTags)
         }
         let addTagTask = Task { await state.addTags([catT1], tags: ["HDR", "4K", "tA"]) }
         await client.waitForSyncCount(5)
@@ -848,7 +858,7 @@ final class AppStatePerformanceTests: XCTestCase {
         let serverAfterRemTags = [untaggedT1, resumedT2]
         await client.setProvider { _, idx in
             try await remTagGate.wait()
-            return makeDelta(idx, torrents: serverAfterRemTags)
+            return makeSyncDelta(idx, torrents: serverAfterRemTags)
         }
         let remTagTask = Task { await state.removeTags([taggedT1], tags: ["tA"]) }
         await client.waitForSyncCount(6)
@@ -861,7 +871,7 @@ final class AppStatePerformanceTests: XCTestCase {
         let serverAfterDel = [resumedT2]
         await client.setProvider { _, idx in
             try await delGate.wait()
-            return makeDelta(idx, torrents: serverAfterDel)
+            return makeSyncDelta(idx, torrents: serverAfterDel)
         }
         let latestT1 = try XCTUnwrap(state.findTorrentById(t1.id))
         let delTask = Task { await state.deleteTorrentsSafely([latestT1], deleteFiles: false, deleteCrossSeed: false) }
@@ -1124,7 +1134,7 @@ final class AppStatePerformanceTests: XCTestCase {
         defer { env.cleanup() }
 
         let clock = VirtualClock(initialEpochMs: 1_760_000_000_000)
-        let widgetRecords = OSAllocatedUnfairLock(initialState: [(count: Int, wasMainThread: Bool)]())
+        let widgetRecords = OSAllocatedUnfairLock(initialState: [WidgetBuildRecord]())
 
         let state = AppState(
             defaults: env.defaults,
@@ -1135,7 +1145,7 @@ final class AppStatePerformanceTests: XCTestCase {
             searchDebounceDuration: .milliseconds(100),
             onWidgetSnapshotBuilt: { snap, _ in
                 let onMain = Thread.isMainThread
-                widgetRecords.withLock { $0.append((count: snap.servers.count, wasMainThread: onMain)) }
+                widgetRecords.withLock { $0.append(WidgetBuildRecord(count: snap.servers.count, wasMainThread: onMain)) }
             },
             autoLoadCachedSnapshots: false
         )
@@ -1399,7 +1409,12 @@ final class AppStatePerformanceTests: XCTestCase {
         // 3. Complete TR sync -> new snapshot MUST NOT be throttled by pre-edit timestamp
         await trClient.waitForSyncCount(1)
         await gate.open()
-        try await Task.sleep(for: .milliseconds(30))
+        for _ in 0..<200 {
+            if state.torrentsByServer[srv.id]?.first?.name == "NewTRItem.mkv" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         await state.awaitPendingSnapshotSaves()
         let savedAfterEdit = try XCTUnwrap(env.snapshotCache.loadSnapshot(serverID: srv.id))
         XCTAssertEqual(savedAfterEdit.serverType, .transmission)
@@ -1501,7 +1516,7 @@ final class AppStatePerformanceTests: XCTestCase {
         defer { env.cleanup() }
 
         let clock = VirtualClock(initialEpochMs: 1_760_000_000_000)
-        let recordedCalls = OSAllocatedUnfairLock(initialState: [(call: Int, forceReload: Bool)]())
+        let recordedCalls = OSAllocatedUnfairLock(initialState: [WidgetForceRecord]())
         let firstEnteredGate = AsyncGate()
         let firstRelease = DispatchSemaphore(value: 0)
         let callCounter = OSAllocatedUnfairLock(initialState: 0)
@@ -1518,7 +1533,7 @@ final class AppStatePerformanceTests: XCTestCase {
                     Task { await firstEnteredGate.open() }
                     _ = firstRelease.wait(timeout: .now() + 2)
                 }
-                recordedCalls.withLock { $0.append((call: n, forceReload: forceReload)) }
+                recordedCalls.withLock { $0.append(WidgetForceRecord(call: n, forceReload: forceReload)) }
             },
             autoLoadCachedSnapshots: false
         )

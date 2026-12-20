@@ -695,7 +695,7 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     private func postForm(_ path: String, params: [(String, String)]) async throws {
         _ = try await sendAuthorized(path: path, method: "POST", body: formEncode(params))
-        invalidateInFlightNormalSync()
+        resetInFlightNormalSync()
     }
 
     private func postWithFallback(primaryPath: String, fallbackPath: String, params: [(String, String)]) async throws {
@@ -706,9 +706,13 @@ actor QBittorrentClient: TorrentClientProtocol {
         }
     }
 
-    func invalidateInFlightNormalSync() {
+    private func resetInFlightNormalSync() {
         normalSyncGeneration &+= 1
         inFlightNormalSyncTask = nil
+    }
+
+    func invalidateInFlightNormalSync() async {
+        resetInFlightNormalSync()
     }
 
     func testConnection() async throws -> String {
@@ -716,7 +720,7 @@ actor QBittorrentClient: TorrentClientProtocol {
         defer { releaseSyncGate() }
         try Task.checkCancellation()
         rid = 0
-        invalidateInFlightNormalSync()
+        resetInFlightNormalSync()
         invalidateAuthSession()
         cachedVersion = ""
         cachedWebApiVersion = ""
@@ -781,7 +785,7 @@ actor QBittorrentClient: TorrentClientProtocol {
             await acquireSyncGate()
             defer { releaseSyncGate() }
             try Task.checkCancellation()
-            invalidateInFlightNormalSync()
+            resetInFlightNormalSync()
             return try await executeSyncMaindataLocked(reset: true)
         }
 
@@ -1246,7 +1250,7 @@ actor QBittorrentClient: TorrentClientProtocol {
         if str == "Fails." {
             throw TorrentClientError.serverError(400, "添加种子被服务器拒绝")
         }
-        invalidateInFlightNormalSync()
+        resetInFlightNormalSync()
     }
 
     private func hashesString(_ torrents: [TorrentItem]) -> String {
