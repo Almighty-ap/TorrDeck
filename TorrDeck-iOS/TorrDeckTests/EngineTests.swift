@@ -1716,12 +1716,38 @@ final class EngineTests: XCTestCase {
                 name: "Item \(i)",
                 state: (i % 4 == 0) ? .downloading : ((i % 4 == 1) ? .uploading : .pausedUP)
             )
-            if i == 10 { item.dlSpeed = 5_000_000; item.upSpeed = 1_000_000 }
-            else if i == 25 { item.dlSpeed = 3_000_000; item.upSpeed = 3_000_000 } // tie with 10 -> broken by id
-            else if i == 50 { item.dlSpeed = 9_000_000; item.upSpeed = 0 }
-            else if i == 77 { item.dlSpeed = 0; item.upSpeed = 4_000_000 }
-            else if item.state.isActiveTransfer { item.dlSpeed = Int64(i * 100); item.upSpeed = 0 }
-            else { item.dlSpeed = 0; item.upSpeed = 0 }
+            if i == 10 {
+                item.state = .downloading
+                item.rawState = TorrentUnifiedState.downloading.rawValue
+                item.dlSpeed = 5_000_000
+                item.upSpeed = 1_000_000
+            } else if i == 25 {
+                item.state = .uploading
+                item.rawState = TorrentUnifiedState.uploading.rawValue
+                item.dlSpeed = 3_000_000
+                item.upSpeed = 3_000_000 // tie with 10 -> broken by id
+            } else if i == 30 {
+                item.state = .pausedUP
+                item.rawState = TorrentUnifiedState.pausedUP.rawValue
+                item.dlSpeed = 99_000_000 // paused high-speed item must NOT enter Top-3
+                item.upSpeed = 0
+            } else if i == 50 {
+                item.state = .downloading
+                item.rawState = TorrentUnifiedState.downloading.rawValue
+                item.dlSpeed = 9_000_000
+                item.upSpeed = 0
+            } else if i == 77 {
+                item.state = .uploading
+                item.rawState = TorrentUnifiedState.uploading.rawValue
+                item.dlSpeed = 0
+                item.upSpeed = 4_000_000
+            } else if item.state.isActiveTransfer {
+                item.dlSpeed = Int64(i * 100)
+                item.upSpeed = 0
+            } else {
+                item.dlSpeed = 0
+                item.upSpeed = 0
+            }
             torrents.append(item)
         }
 
