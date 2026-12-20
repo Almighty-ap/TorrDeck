@@ -17,6 +17,10 @@ import io.github.almightymutsum1.torrdeck.core.network.SelfSignedTls
 import io.github.almightymutsum1.torrdeck.core.network.TorrentClientError
 import io.github.almightymutsum1.torrdeck.core.network.TorrentFileUpload
 import io.github.almightymutsum1.torrdeck.core.network.TransmissionClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
@@ -34,6 +38,8 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -1011,6 +1017,502 @@ class ProtocolClientTests {
             assertEquals("Fallback unregistered", fallbackBatch["h1"]?.single()?.msg)
             assertFalse(qbClient.supportsBatchTrackers())
         } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testDefaultHttpClientDispatcherAndConnectionPoolTuning() {
+        val client = DefaultTorrentClientFactory.defaultTorrDeckHttpClient()
+        assertEquals(12, client.dispatcher.maxRequestsPerHost)
+        assertEquals(64, client.dispatcher.maxRequests)
+    }
+
+    @Test
+    fun testQBittorrentSingleflightDeduplicatesConcurrentNonResetSyncsAndResetsRidOnError() = runTest {
+        val maindataCalls = AtomicInteger(0)
+        val receivedRids = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        val failNextIncremental = AtomicBoolean(false)
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
+                return when (url.encodedPath) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=sf-sid; path=/")
+                        .setBody("Ok.")
+
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.7")
+
+                    "/api/v2/sync/maindata" -> {
+                        val ridParam = url.queryParameter("rid")
+                        receivedRids.add(ridParam)
+                        val n = maindataCalls.incrementAndGet()
+                        Thread.sleep(60)
+                        if (ridParam != "0" && failNextIncremental.compareAndSet(true, false)) {
+                            return MockResponse().setResponseCode(500).setBody("Simulated packet loss")
+                        }
+                        if (ridParam == "0") {
+                            MockResponse().setResponseCode(200).setBody(
+                                """
+                                {
+                                  "rid": 1,
+                                  "full_update": true,
+                                  "torrents": {
+                                    "h1": {"name": "Alpha", "size": 1000, "progress": 0.5, "state": "downloading", "dlspeed": 100, "added_on": 1700000000}
+                                  },
+                                  "server_state": {"dl_info_speed": 100, "up_info_speed": 0}
+                                }
+                                """.trimIndent()
+                            )
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """
+                                {
+                                  "rid": ${n + 1},
+                                  "full_update": false,
+                                  "torrents": {
+                                    "h1": {"dlspeed": 200}
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "SFQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+
+            // 5 waves of 8 concurrent syncMaindata(reset=false) calls must coalesce to strictly 1 HTTP call per wave
+            repeat(5) { wave ->
+                val expectedCalls = wave + 1
+                val results = (1..8).map { async(Dispatchers.IO) { client.syncMaindata(reset = false) } }.awaitAll()
+                assertEquals("Wave $wave must coalesce all 8 concurrent callers into 1 HTTP call", expectedCalls, maindataCalls.get())
+                assertTrue(results.all { it.torrents.size == 1 && it.version == "v5.2.0" })
+            }
+
+            // Failing an incremental request (rid>0) must reset rid=0 so the next call recovers via full_update
+            failNextIncremental.set(true)
+            try {
+                client.syncMaindata(reset = false)
+                fail("Expected ServerError 500")
+            } catch (_: TorrentClientError.ServerError) {
+                // expected
+            }
+
+            val recovered = client.syncMaindata(reset = false)
+            assertEquals("0", receivedRids.first())
+            assertEquals("0", receivedRids.last())
+            assertTrue(recovered.fullUpdate)
+            assertEquals(1, recovered.torrents.size)
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testCancelledVersionProbeDoesNotClobberNewSessionVersionDetection() = runTest {
+        val loginNum = AtomicInteger(0)
+        val stopCalled = AtomicBoolean(false)
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath ?: ""
+                val isFirstSession = request.getHeader("Cookie")?.contains("SID=session-1") == true
+                return when (path) {
+                    "/api/v2/auth/login" -> {
+                        val n = loginNum.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Set-Cookie", "SID=session-$n; path=/")
+                            .setBody("Ok.")
+                    }
+
+                    "/api/v2/app/version" -> {
+                        if (isFirstSession) {
+                            // Slow initial probe that will be cancelled by testConnection()
+                            Thread.sleep(250)
+                            MockResponse().setResponseCode(200).setBody("v4.6.5")
+                        } else {
+                            // New session is v5.2.0
+                            MockResponse().setResponseCode(200).setBody("v5.2.0")
+                        }
+                    }
+
+                    "/api/v2/app/webapiVersion" -> {
+                        if (isFirstSession) {
+                            Thread.sleep(250)
+                            MockResponse().setResponseCode(200).setBody("2.9.3")
+                        } else {
+                            MockResponse().setResponseCode(200).setBody("2.11.7")
+                        }
+                    }
+
+                    "/api/v2/sync/maindata" -> MockResponse().setResponseCode(200).setBody(
+                        """{"rid":1,"full_update":true,"torrents":{"h1":{"name":"Item","state":"downloading","added_on":1}},"server_state":{"dl_info_speed":0}}"""
+                    )
+
+                    "/api/v2/torrents/stop" -> {
+                        stopCalled.set(true)
+                        MockResponse().setResponseCode(200)
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "VersionRaceQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+
+            // Start syncMaindata whose background v4 probe takes 250ms (> 150ms grace)
+            val first = client.syncMaindata(reset = true)
+            // Immediately re-establish session via testConnection() which cancels the slow v4 probe
+            val verifiedVersion = client.testConnection()
+            assertEquals("v5.2.0", verifiedVersion)
+            assertTrue("New session must retain v5.2.0 batch tracker support", client.supportsBatchTrackers())
+            client.pauseTorrents(first.torrents)
+            assertTrue("Cancelled v4 probe must not clobber v5 pause/stop endpoint selection", stopCalled.get())
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testQBittorrentColdStartDoesNotSerializeMaindataBehindSlowVersionProbes() = runTest {
+        val loginFinishedNs = AtomicReference(0L)
+        val maindataStartedNs = AtomicReference(0L)
+        val versionFinishedNs = AtomicReference(0L)
+        val stopCalled = AtomicBoolean(false)
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath ?: ""
+                return when (path) {
+                    "/api/v2/auth/login" -> {
+                        loginFinishedNs.set(System.nanoTime())
+                        MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Set-Cookie", "SID=fast-sid; path=/")
+                            .setBody("Ok.")
+                    }
+
+                    "/api/v2/app/version" -> {
+                        Thread.sleep(300)
+                        versionFinishedNs.set(System.nanoTime())
+                        MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    }
+
+                    "/api/v2/app/webapiVersion" -> {
+                        Thread.sleep(300)
+                        MockResponse().setResponseCode(200).setBody("2.11.7")
+                    }
+
+                    "/api/v2/sync/maindata" -> {
+                        maindataStartedNs.set(System.nanoTime())
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"rid":1,"full_update":true,"torrents":{"h1":{"name":"Fast","state":"downloading","added_on":1}},"server_state":{"dl_info_speed":1}}"""
+                        )
+                    }
+
+                    "/api/v2/torrents/stop" -> {
+                        stopCalled.set(true)
+                        MockResponse().setResponseCode(200)
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "ColdStartQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+            val first = client.syncMaindata(reset = true)
+            assertEquals(1, first.torrents.size)
+            assertNotNull(first.perfMetrics)
+
+            // sync/maindata MUST have started BEFORE the 300ms app/version probe finished
+            assertTrue(
+                "sync/maindata must not block behind app/version",
+                versionFinishedNs.get() == 0L || maindataStartedNs.get() < versionFinishedNs.get()
+            )
+
+            // Version-dependent operations must still wait for version detection and pick v5 /stop
+            client.pauseTorrents(first.torrents)
+            assertTrue("pauseTorrents must await v5 version probe and call /torrents/stop", stopCalled.get())
+            assertTrue(client.supportsBatchTrackers())
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testQBittorrentSyncForWidgetUsesLightweightEndpointsAndFallsBackOn404() = runTest {
+        val maindataCalls = AtomicInteger(0)
+        val transferInfoCalls = AtomicInteger(0)
+        val torrentsInfoCalls = AtomicInteger(0)
+        val return404ForWidgetEndpoints = AtomicBoolean(false)
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath ?: ""
+                return when (path) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=widget-sid; path=/")
+                        .setBody("Ok.")
+
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.7")
+
+                    "/api/v2/transfer/info" -> {
+                        transferInfoCalls.incrementAndGet()
+                        if (return404ForWidgetEndpoints.get()) {
+                            MockResponse().setResponseCode(404)
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """{"dl_info_speed":524288,"up_info_speed":262144,"dl_info_data":1000,"up_info_data":2000,"connection_status":"connected"}"""
+                            )
+                        }
+                    }
+
+                    "/api/v2/transfer/speedLimitsMode" -> MockResponse().setResponseCode(200).setBody("1")
+
+                    "/api/v2/torrents/info" -> {
+                        torrentsInfoCalls.incrementAndGet()
+                        if (return404ForWidgetEndpoints.get()) {
+                            MockResponse().setResponseCode(404)
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """
+                                [
+                                  {"hash":"w1","name":"WidgetDL","progress":0.42,"state":"downloading","dlspeed":524288,"upspeed":0,"unused_huge_field":{"nested":[1,2,3]}},
+                                  {"hash":"w2","name":"WidgetUP","progress":1.0,"state":"uploading","dlspeed":0,"upspeed":262144}
+                                ]
+                                """.trimIndent()
+                            )
+                        }
+                    }
+
+                    "/api/v2/sync/maindata" -> {
+                        maindataCalls.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"rid":1,"full_update":true,"torrents":{"fb1":{"name":"Fallback","state":"uploading","progress":1.0}},"server_state":{"dl_info_speed":10,"up_info_speed":20,"free_space_on_disk":2199023255552}}"""
+                        )
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "WidgetQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+            val res = client.syncForWidget()
+            assertEquals(0, maindataCalls.get())
+            assertEquals(1, transferInfoCalls.get())
+            assertEquals(1, torrentsInfoCalls.get())
+            assertEquals(2, res.torrents.size)
+            assertEquals("WidgetDL", res.torrents[0].name)
+            assertEquals(524288L, res.transferState.dlInfoSpeed)
+            assertTrue(res.transferState.useAltSpeedLimits)
+
+            // When endpoints 404 (e.g. minimal mock), gracefully fall back to syncMaindata
+            return404ForWidgetEndpoints.set(true)
+            val fallbackRes = client.syncForWidget()
+            assertEquals(1, maindataCalls.get())
+            assertEquals("Fallback", fallbackRes.torrents.single().name)
+            assertEquals(2_199_023_255_552L, fallbackRes.transferState.freeSpaceOnDisk)
+
+            // Subsequent syncForWidget() using /api/v2/transfer/info (which omits free_space_on_disk)
+            // must preserve cached freeSpaceOnDisk instead of wiping it to 0L.
+            return404ForWidgetEndpoints.set(false)
+            val preservedRes = client.syncForWidget()
+            assertEquals(1, maindataCalls.get())
+            assertEquals(2_199_023_255_552L, preservedRes.transferState.freeSpaceOnDisk)
+            client.close()
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testQBittorrentSingleflightCaller1CancellationDoesNotAbortCaller2() = runTest {
+        val maindataCalls = AtomicInteger(0)
+        val firstEnteredLatch = CountDownLatch(1)
+        val releaseFirstLatch = CountDownLatch(1)
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.requestUrl?.encodedPath) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=cancel-sf-sid; path=/")
+                        .setBody("Ok.")
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.7")
+                    "/api/v2/sync/maindata" -> {
+                        maindataCalls.incrementAndGet()
+                        firstEnteredLatch.countDown()
+                        releaseFirstLatch.await(3, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"rid":1,"full_update":true,"torrents":{"h1":{"name":"Survived","state":"uploading","progress":1.0,"added_on":1}},"server_state":{"dl_info_speed":100}}"""
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "CancelSFQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+            val caller1 = async(Dispatchers.IO) { client.syncMaindata(reset = false) }
+            assertTrue("Caller 1 should enter maindata endpoint", firstEnteredLatch.await(3, TimeUnit.SECONDS))
+            val caller2 = async(Dispatchers.IO) { client.syncMaindata(reset = false) }
+            // Give caller 2 time to coalesce onto the singleflight deferred before cancelling caller 1
+            kotlinx.coroutines.withContext(Dispatchers.IO) { delay(50L) }
+            caller1.cancel()
+            releaseFirstLatch.countDown()
+
+            val res2 = caller2.await()
+            assertEquals("Only 1 coalesced HTTP call should occur", 1, maindataCalls.get())
+            assertEquals("Survived", res2.torrents.single().name)
+            client.close()
+        } finally {
+            releaseFirstLatch.countDown()
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testQBittorrentMutationInvalidatesPreMutationSingleflightAndCloseDisposesScope() = runTest {
+        val maindataCalls = AtomicInteger(0)
+        val preMutationStarted = CountDownLatch(1)
+        val releasePreMutation = CountDownLatch(1)
+        val mutatedOnServer = AtomicBoolean(false)
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.requestUrl?.encodedPath) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=mut-sf-sid; path=/")
+                        .setBody("Ok.")
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.7")
+                    "/api/v2/torrents/stop" -> {
+                        mutatedOnServer.set(true)
+                        MockResponse().setResponseCode(200)
+                    }
+                    "/api/v2/sync/maindata" -> {
+                        val callNum = maindataCalls.incrementAndGet()
+                        when (callNum) {
+                            1 -> MockResponse().setResponseCode(200).setBody(
+                                """{"rid":1,"full_update":true,"torrents":{"h1":{"name":"Item","state":"downloading","dlspeed":500,"added_on":1}},"server_state":{"dl_info_speed":500}}"""
+                            )
+                            2 -> {
+                                preMutationStarted.countDown()
+                                releasePreMutation.await(3, TimeUnit.SECONDS)
+                                // Pre-mutation poll returns pre-mutation state (downloading)
+                                MockResponse().setResponseCode(200).setBody(
+                                    """{"rid":2,"full_update":false,"torrents":{"h1":{"dlspeed":600}}}"""
+                                )
+                            }
+                            else -> {
+                                val st = if (mutatedOnServer.get()) "stoppedDL" else "downloading"
+                                MockResponse().setResponseCode(200).setBody(
+                                    """{"rid":$callNum,"full_update":false,"torrents":{"h1":{"state":"$st","dlspeed":0}}}"""
+                                )
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "MutSFQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+            val initial = client.syncMaindata(reset = true)
+            assertEquals(TorrentUnifiedState.DOWNLOADING, initial.torrents.single().state)
+
+            // Start pre-mutation poll that hangs in flight
+            val prePoll = async(Dispatchers.IO) { client.syncMaindata(reset = false) }
+            assertTrue(preMutationStarted.await(3, TimeUnit.SECONDS))
+
+            // User pauses torrent -> invalidates pre-mutation singleflight
+            client.pauseTorrents(initial.torrents)
+            // Post-mutation sync MUST NOT coalesce onto prePoll!
+            val postSync = async(Dispatchers.IO) { client.syncMaindata(reset = false) }
+            kotlinx.coroutines.withContext(Dispatchers.IO) { delay(30L) }
+            releasePreMutation.countDown()
+
+            val preRes = prePoll.await()
+            val postRes = postSync.await()
+            assertEquals(TorrentUnifiedState.DOWNLOADING, preRes.torrents.single().state)
+            assertEquals(TorrentUnifiedState.PAUSED_DL, postRes.torrents.single().state)
+            assertEquals("Post-mutation sync must trigger a fresh HTTP maindata call", 3, maindataCalls.get())
+
+            // Verify locked testConnection + close cleanly succeed
+            assertEquals("v5.2.0", client.testConnection())
+            client.close()
+        } finally {
+            releasePreMutation.countDown()
             qbMock.shutdown()
         }
     }

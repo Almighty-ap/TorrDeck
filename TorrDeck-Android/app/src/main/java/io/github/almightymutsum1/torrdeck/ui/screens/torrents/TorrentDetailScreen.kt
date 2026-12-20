@@ -125,7 +125,7 @@ fun TorrentDetailScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val torrent = appState.allTorrents.firstOrNull { it.id == torrentId }
+    val torrent = appState.findTorrentById(torrentId)
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
 
     var trackers by remember(torrentId) { mutableStateOf<List<TorrentTracker>>(emptyList()) }
@@ -176,7 +176,7 @@ fun TorrentDetailScreen(
     }
 
     LaunchedEffect(pagerState.currentPage, torrentId) {
-        val t = appState.allTorrents.firstOrNull { it.id == torrentId } ?: return@LaunchedEffect
+        val t = appState.findTorrentById(torrentId) ?: return@LaunchedEffect
         loadDetailsForTab(t, pagerState.currentPage)
     }
 
@@ -585,25 +585,33 @@ private fun GeneralTab(
     val scope = rememberCoroutineScope()
     val stateTint = torrent.state.tintColor(tokens)
     val pct = torrent.progress.coerceIn(0.0, 1.0)
-    // Compute cross-seeds off the main thread and only re-run when torrent structural identity changes
-    // (count / id / path / name / size), avoiding full CrossSeedIndex rebuilds on every 3s speed tick.
-    val pool = appState.allTorrents
-    val crossSeedStructureKey = remember(torrent.id, torrent.contentPath, torrent.name, torrent.size, pool) {
-        var h = 17
-        h = 31 * h + pool.size
-        for (item in pool) {
-            h = 31 * h + item.id.hashCode()
-            h = 31 * h + item.contentPath.hashCode()
-            h = 31 * h + item.size.hashCode()
-        }
-        "${torrent.id}|${torrent.contentPath}|${torrent.name}|${torrent.size}|$h"
-    }
+    // Compute cross-seeds and structural fingerprint completely off the main thread,
+    // scoped only to the torrent's own server (cross-seeds are same-server only).
+    val pool = appState.torrentsByServer[torrent.serverID].orEmpty()
+    var lastFingerprint by remember(torrent.id) { mutableStateOf<String?>(null) }
     var crossSeeds by remember(torrent.id) { mutableStateOf<List<CrossSeedMatch>>(emptyList()) }
-    LaunchedEffect(crossSeedStructureKey) {
+    LaunchedEffect(torrent.id, torrent.contentPath, torrent.name, torrent.size, pool) {
         val snapshotPool = pool
         val target = torrent
-        crossSeeds = withContext(Dispatchers.Default) {
-            TorrentEngine.findCrossSeeds(listOf(target), snapshotPool)
+        val prevFp = lastFingerprint
+        val (fp, computed) = withContext(appState.computeDispatcher) {
+            var h = 17
+            h = 31 * h + snapshotPool.size
+            for (item in snapshotPool) {
+                h = 31 * h + item.id.hashCode()
+                h = 31 * h + item.contentPath.hashCode()
+                h = 31 * h + item.size.hashCode()
+            }
+            val nextFp = "${target.id}|${target.contentPath}|${target.name}|${target.size}|$h"
+            if (nextFp == prevFp) {
+                nextFp to null
+            } else {
+                nextFp to TorrentEngine.findCrossSeeds(listOf(target), snapshotPool)
+            }
+        }
+        if (computed != null) {
+            lastFingerprint = fp
+            crossSeeds = computed
         }
     }
 

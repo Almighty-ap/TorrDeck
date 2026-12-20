@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -75,9 +74,11 @@ import io.github.almightymutsum1.torrdeck.ui.theme.withTabularDigits
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 @Composable
 fun SwipeToDeleteRow(
@@ -124,13 +125,17 @@ fun SwipeToDeleteRow(
         if (isMultiSelectMode) {
             isLongPressArmed = false
             liveOffsetDp = null
-            settledOffsetAnim.snapTo(0f)
+            if (settledOffsetAnim.value != 0f) {
+                settledOffsetAnim.snapTo(0f)
+            }
         } else if (liveOffsetDp == null) {
             val target = if (isOpened) -actionWidthDp else 0f
-            settledOffsetAnim.animateTo(
-                targetValue = target,
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium)
-            )
+            if (settledOffsetAnim.value != target) {
+                settledOffsetAnim.animateTo(
+                    targetValue = target,
+                    animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium)
+                )
+            }
         }
     }
 
@@ -198,53 +203,57 @@ fun SwipeToDeleteRow(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
             .testTag("torrent_swipe_row_$itemId")
     ) {
         if (!isMultiSelectMode && slotWidthDp > 4f) {
             val deleteShape = RoundedCornerShape(18.dp)
+            // Single-pass height matching via matchParentSize() eliminates IntrinsicSize.Min double measurement.
             Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(slotWidthDp.dp)
-                    .fillMaxHeight()
-                    .alpha(progress)
-                    .clip(deleteShape)
-                    .clickable {
-                        liveOffsetDp = null
-                        onOpenedIdChange(null)
-                        onDelete()
-                    }
-                    .testTag("torrent_swipe_delete_button_$itemId")
+                modifier = Modifier.matchParentSize(),
+                contentAlignment = Alignment.CenterEnd
             ) {
-                if (capabilities.reduceTransparency) {
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(tokens.red, tokens.red.copy(alpha = 0.86f))
-                                ),
-                                deleteShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        DeleteRevealLabel()
-                    }
-                } else {
-                    LiquidGlassSurface(
-                        shape = deleteShape,
-                        tint = tokens.red,
-                        isSelected = true,
-                        modifier = Modifier.matchParentSize()
-                    ) {
+                Box(
+                    modifier = Modifier
+                        .width(slotWidthDp.dp)
+                        .fillMaxHeight()
+                        .alpha(progress)
+                        .clip(deleteShape)
+                        .clickable {
+                            liveOffsetDp = null
+                            onOpenedIdChange(null)
+                            onDelete()
+                        }
+                        .testTag("torrent_swipe_delete_button_$itemId")
+                ) {
+                    if (capabilities.reduceTransparency) {
                         Box(
                             modifier = Modifier
                                 .matchParentSize()
-                                .background(tokens.red.copy(alpha = 0.78f), deleteShape),
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(tokens.red, tokens.red.copy(alpha = 0.86f))
+                                    ),
+                                    deleteShape
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             DeleteRevealLabel()
+                        }
+                    } else {
+                        LiquidGlassSurface(
+                            shape = deleteShape,
+                            tint = tokens.red,
+                            isSelected = true,
+                            modifier = Modifier.matchParentSize()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .background(tokens.red.copy(alpha = 0.78f), deleteShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                DeleteRevealLabel()
+                            }
                         }
                     }
                 }
@@ -258,7 +267,7 @@ fun SwipeToDeleteRow(
                     val px = with(density) { effectiveOffsetDp.dp.toPx() }
                     IntOffset(x = px.roundToInt(), y = 0)
                 }
-                .scale(cardScale)
+                .then(if (cardScale != 1f) Modifier.scale(cardScale) else Modifier)
                 .then(
                     if (isLongPressArmed) {
                         Modifier.border(
@@ -590,7 +599,7 @@ fun TorrentRowCard(
                     }
                     if (torrent.dlSpeed == 0L && torrent.upSpeed == 0L) {
                         Text(
-                            text = String.format(Locale.US, "R: %.2f", torrent.ratio),
+                            text = formatRatioLabel(torrent.ratio),
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp).withTabularDigits(),
                             color = tokens.textSecondary
                         )
@@ -658,6 +667,23 @@ fun TorrentRowCard(
             }
         }
     }
+}
+
+internal fun formatRatioLabel(ratio: Double): String {
+    if (!ratio.isFinite()) return String.format(Locale.US, "R: %.2f", ratio)
+    val scaledDouble = ratio * 100.0
+    if (scaledDouble <= Long.MIN_VALUE.toDouble() || scaledDouble >= Long.MAX_VALUE.toDouble()) {
+        return String.format(Locale.US, "R: %.2f", ratio)
+    }
+    val scaled = scaledDouble.roundToLong()
+    if (scaled == Long.MIN_VALUE) {
+        return String.format(Locale.US, "R: %.2f", ratio)
+    }
+    val sign = if (scaled < 0L) "-" else ""
+    val absScaled = abs(scaled)
+    val whole = absScaled / 100L
+    val frac = (absScaled % 100L).toInt()
+    return if (frac < 10) "R: $sign$whole.0$frac" else "R: $sign$whole.$frac"
 }
 
 @Composable

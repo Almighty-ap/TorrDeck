@@ -36,6 +36,23 @@ class EndpointRouter(
     val canFallbackToRemote: Boolean
         get() = localBaseURL.isNotEmpty() && remoteBaseURL.isNotEmpty()
 
+    val isLocalConfirmed: Boolean
+        get() = synchronized(lock) { localConfirmed }
+
+    /**
+     * Resolves the effective timeout for [candidate] accounting for any [markSuccess]
+     * confirmation that occurred since [candidate] was initially created (e.g., right
+     * after `auth/login` confirms LAN reachability so the following `sync/maindata`
+     * immediately upgrades from `localProbeTimeout` to `normalTimeout`).
+     */
+    fun effectiveTimeout(candidate: EndpointCandidate): Double = synchronized(lock) {
+        if (candidate.route == ServerEndpointRoute.LOCAL && localConfirmed) {
+            normalTimeout
+        } else {
+            candidate.timeout
+        }
+    }
+
     fun currentCandidate(
         isCellularOnly: Boolean,
         pathGeneration: Long,

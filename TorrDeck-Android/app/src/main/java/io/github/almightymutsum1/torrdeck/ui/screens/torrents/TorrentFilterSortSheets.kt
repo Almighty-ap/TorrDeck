@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,9 +62,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import io.github.almightymutsum1.torrdeck.core.engine.FacetCountItem
-import io.github.almightymutsum1.torrdeck.core.engine.FacetKind
+import io.github.almightymutsum1.torrdeck.core.engine.FilterSheetFacets
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
-import io.github.almightymutsum1.torrdeck.core.engine.TrackerDiagnosticsEngine
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
@@ -73,6 +73,7 @@ import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
 import io.github.almightymutsum1.torrdeck.ui.theme.withTabularDigits
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private const val DEFAULT_VISIBLE_FACET_COUNT = 5
@@ -121,89 +122,43 @@ fun TorrentFilterSheetContent(
     }
     var expandedSections by remember { mutableStateOf(emptySet<String>()) }
 
-    val issueMatchCount = remember(appState.scopedTorrents, appState.diagnosedIssueIDs) {
-        appState.scopedTorrents.count { t ->
-            t.id in appState.diagnosedIssueIDs || TrackerDiagnosticsEngine.isSuspectedAnomaly(t)
-        }
-    }
+    val scopedTorrents = appState.scopedTorrents
+    val crossCalculation = appState.settings.crossCalculation
+    val diagnosedIssueIDs = appState.diagnosedIssueIDs
 
-    val stateFacets = remember(appState.scopedTorrents, draft, appState.settings.crossCalculation, appState.diagnosedIssueIDs) {
-        val pool = TorrentEngine.facetPool(
-            allTorrents = appState.scopedTorrents,
-            excluding = FacetKind.STATUS,
-            filterState = draft,
-            crossCalculation = appState.settings.crossCalculation,
-            diagnosedIssueIDs = appState.diagnosedIssueIDs
-        )
-        pool.groupBy { it.state }.map { (st, list) ->
-            FacetCountItem(st.rawValue, st.displayName, list.size, list.sumOf { it.size })
-        }.sortedByDescending { it.count }
-    }
-
-    val trackerFacets = remember(appState.scopedTorrents, draft, appState.settings.crossCalculation, appState.diagnosedIssueIDs) {
-        val pool = TorrentEngine.facetPool(
-            allTorrents = appState.scopedTorrents,
-            excluding = FacetKind.TRACKER,
-            filterState = draft,
-            crossCalculation = appState.settings.crossCalculation,
-            diagnosedIssueIDs = appState.diagnosedIssueIDs
-        )
-        pool.groupBy { it.trackerDomain }.map { (domain, list) ->
-            FacetCountItem(domain, domain, list.size, list.sumOf { it.size })
-        }.sortedByDescending { it.count }
-    }
-
-    val categoryFacets = remember(appState.scopedTorrents, draft, appState.settings.crossCalculation, appState.diagnosedIssueIDs) {
-        val pool = TorrentEngine.facetPool(
-            allTorrents = appState.scopedTorrents,
-            excluding = FacetKind.CATEGORY,
-            filterState = draft,
-            crossCalculation = appState.settings.crossCalculation,
-            diagnosedIssueIDs = appState.diagnosedIssueIDs
-        )
-        pool.groupBy { it.category.ifEmpty { "未分类" } }.map { (cat, list) ->
-            FacetCountItem(cat, cat, list.size, list.sumOf { it.size })
-        }.sortedByDescending { it.count }
-    }
-
-    val tagFacets = remember(appState.scopedTorrents, draft, appState.settings.crossCalculation, appState.diagnosedIssueIDs) {
-        val pool = TorrentEngine.facetPool(
-            allTorrents = appState.scopedTorrents,
-            excluding = FacetKind.TAG,
-            filterState = draft,
-            crossCalculation = appState.settings.crossCalculation,
-            diagnosedIssueIDs = appState.diagnosedIssueIDs
-        )
-        val counts = mutableMapOf<String, Pair<Int, Long>>()
-        for (t in pool) {
-            if (t.tags.isEmpty()) {
-                val cur = counts["无标签"] ?: (0 to 0L)
-                counts["无标签"] = (cur.first + 1) to (cur.second + t.size)
+    val facets by produceState(
+        initialValue = remember {
+            if (scopedTorrents.size <= 100) {
+                TorrentEngine.computeFilterFacets(
+                    torrents = scopedTorrents,
+                    filterState = draft,
+                    crossCalculation = crossCalculation,
+                    diagnosedIssueIDs = diagnosedIssueIDs
+                )
             } else {
-                for (tag in t.tags) {
-                    val cur = counts[tag] ?: (0 to 0L)
-                    counts[tag] = (cur.first + 1) to (cur.second + t.size)
-                }
+                FilterSheetFacets()
             }
+        },
+        key1 = scopedTorrents,
+        key2 = draft,
+        key3 = Pair(crossCalculation, diagnosedIssueIDs)
+    ) {
+        value = withContext(appState.computeDispatcher) {
+            TorrentEngine.computeFilterFacets(
+                torrents = scopedTorrents,
+                filterState = draft,
+                crossCalculation = crossCalculation,
+                diagnosedIssueIDs = diagnosedIssueIDs
+            )
         }
-        counts.map { (key, v) -> FacetCountItem(key, key, v.first, v.second) }
-            .sortedByDescending { it.count }
     }
 
-    val savePathFacets = remember(appState.scopedTorrents, draft, appState.settings.crossCalculation, appState.diagnosedIssueIDs) {
-        val pool = TorrentEngine.facetPool(
-            allTorrents = appState.scopedTorrents,
-            excluding = FacetKind.SAVE_PATH,
-            filterState = draft,
-            crossCalculation = appState.settings.crossCalculation,
-            diagnosedIssueIDs = appState.diagnosedIssueIDs
-        )
-        pool.filter { it.savePath.isNotEmpty() }
-            .groupBy { it.savePath }
-            .map { (path, list) ->
-                FacetCountItem(path, path, list.size, list.sumOf { it.size })
-            }.sortedByDescending { it.count }
-    }
+    val issueMatchCount = facets.issueMatchCount
+    val stateFacets = facets.stateFacets
+    val trackerFacets = facets.trackerFacets
+    val categoryFacets = facets.categoryFacets
+    val tagFacets = facets.tagFacets
+    val savePathFacets = facets.savePathFacets
 
     Column(
         modifier = modifier

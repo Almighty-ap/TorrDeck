@@ -34,6 +34,7 @@ import io.github.almightymutsum1.torrdeck.ui.screens.torrents.TorrentDetailScree
 import io.github.almightymutsum1.torrdeck.ui.screens.torrents.TorrentsDashboardScreen
 import io.github.almightymutsum1.torrdeck.ui.theme.TorrDeckTheme
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        appState.attachSnapshotCacheDir(File(applicationContext.cacheDir, "torrdeck_snapshots"))
         handleIntent(intent)
 
         val screenSlots = TorrDeckScreenSlots(
@@ -85,7 +87,8 @@ class MainActivity : ComponentActivity() {
                 AdaptiveRootShell(
                     appState = appState,
                     screenSlots = screenSlots,
-                    onPasteFromClipboard = { handleUserPasteRequest() }
+                    onPasteFromClipboard = { handleUserPasteRequest() },
+                    autoStartPolling = false
                 )
             }
         }

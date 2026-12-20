@@ -30,10 +30,14 @@ import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.core.model.SpeedSample
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
+import io.github.almightymutsum1.torrdeck.core.model.TorrDeckPerfLog
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckWidgetConstants
 import io.github.almightymutsum1.torrdeck.core.model.TorrentCategory
+import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
 import io.github.almightymutsum1.torrdeck.core.model.TorrentItem
+import io.github.almightymutsum1.torrdeck.core.model.TorrentSortField
 import io.github.almightymutsum1.torrdeck.core.model.TorrentTracker
+import io.github.almightymutsum1.torrdeck.core.model.TorrentUnifiedState
 import io.github.almightymutsum1.torrdeck.core.model.TrackerBadgeCalculator
 import io.github.almightymutsum1.torrdeck.core.model.WidgetDashboardSnapshot
 import io.github.almightymutsum1.torrdeck.core.model.WidgetDeepLinkTarget
@@ -47,6 +51,7 @@ import io.github.almightymutsum1.torrdeck.core.security.EncryptedBackupPassphras
 import io.github.almightymutsum1.torrdeck.core.security.KeyValueStorage
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.security.ServerCredentialStoring
+import io.github.almightymutsum1.torrdeck.core.security.TorrentSnapshotCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +63,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -66,6 +73,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URI
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 
@@ -298,6 +308,17 @@ data class RewriteBatchResult(
     val failed: Int
 )
 
+data class ServerTorrentCounts(
+    val total: Int = 0,
+    val downloading: Int = 0,
+    val seeding: Int = 0,
+    val paused: Int = 0,
+    val activeTab: Int = 0,
+    val activeTransfer: Int = 0,
+    val checking: Int = 0,
+    val errored: Int = 0
+)
+
 fun interface GeoLookupService {
     suspend fun lookup(ip: String): PeerGeoInfo?
 }
@@ -314,25 +335,174 @@ class AppState(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Instant = { Instant.now() },
-    private val reannounceBeforeDeleteDelayMs: Long = DEFAULT_REANNOUNCE_GRACE_MS
+    private val reannounceBeforeDeleteDelayMs: Long = DEFAULT_REANNOUNCE_GRACE_MS,
+    val computeDispatcher: CoroutineDispatcher = defaultComputeDispatcher(ioDispatcher),
+    private val searchDebounceMs: Long = defaultSearchDebounceMs(ioDispatcher),
+    snapshotCacheDir: File? = defaultSnapshotCacheDir(customImagesDir)
 ) {
     companion object {
         const val MAX_SPEED_SAMPLES = 60
         const val DEFAULT_REANNOUNCE_GRACE_MS = 3_000L
+        const val DEFAULT_SEARCH_DEBOUNCE_MS = 100L
+        const val SNAPSHOT_SAVE_THROTTLE_MS = 60_000L
+        const val MAX_ADAPTIVE_POLLING_DELAY_MS = 30_000L
         private const val TOAST_DURATION_MS = 2600L
+
+        internal fun defaultComputeDispatcher(ioDispatcher: CoroutineDispatcher): CoroutineDispatcher =
+            if (ioDispatcher === Dispatchers.IO) Dispatchers.Default else ioDispatcher
+
+        internal fun defaultSearchDebounceMs(ioDispatcher: CoroutineDispatcher): Long =
+            if (ioDispatcher === Dispatchers.IO) DEFAULT_SEARCH_DEBOUNCE_MS else 0L
+
+        internal fun defaultSnapshotCacheDir(customImagesDir: File?): File? {
+            val dir = customImagesDir ?: return null
+            val parent = dir.parentFile ?: return null
+            return if (dir.name == "files") File(parent, "cache/torrdeck_snapshots") else null
+        }
+
+        internal fun computeNextPollingDelayMs(
+            configuredIntervalSeconds: Double,
+            lastSyncDurationMs: Long
+        ): Long {
+            val baseMs = (max(1.0, configuredIntervalSeconds) * 1000.0).toLong()
+            if (lastSyncDurationMs <= 0L) return baseMs
+            val adaptiveMs = min(lastSyncDurationMs * 2L, MAX_ADAPTIVE_POLLING_DELAY_MS)
+            return max(baseMs, adaptiveMs)
+        }
     }
+
+    private data class ComputedServerTorrentMeta(
+        val counts: ServerTorrentCounts,
+        val suspectedRedCount: Int,
+        val indexById: Map<String, TorrentItem>
+    )
+
+    private data class FilterSortRequest(
+        val torrentsByServer: Map<String, List<TorrentItem>>,
+        val selectedServerID: String?,
+        val searchText: String,
+        val statusTab: StatusTabKey,
+        val filterState: TorrentFilterState,
+        val sortField: TorrentSortField,
+        val sortDescending: Boolean,
+        val diagnosedIssueIDs: Set<String>,
+        val isSearchChange: Boolean,
+        val generation: Long
+    )
+
+    private val appInitMonoNs: Long = System.nanoTime()
+    private var isInitialized: Boolean = false
+    private val loggedColdStartCacheHit = AtomicBoolean(false)
+    private val loggedColdStartNetworkFirstSync = AtomicBoolean(false)
+
+    private var activeSnapshotCacheDir: File? = snapshotCacheDir
+    private var loadedCacheDirPath: String? = null
+    private val networkSyncedServerIDs = ConcurrentHashMap.newKeySet<String>()
+    private val cachedSnapshotServerIDs = ConcurrentHashMap.newKeySet<String>()
+    private val lastSnapshotSavedEpochMsByServer = ConcurrentHashMap<String, Long>()
+    private val dirtySnapshotServerIDs = ConcurrentHashMap.newKeySet<String>()
+    private val lastSyncDurationMsByServer = ConcurrentHashMap<String, Long>()
+    private val snapshotSaveJobs = ConcurrentHashMap<String, Job>()
+    private val refreshGenerationByServer = ConcurrentHashMap<String, AtomicLong>()
+    private val mutationGenerationByServer = ConcurrentHashMap<String, AtomicLong>()
+    private val serverEpochByServer = ConcurrentHashMap<String, AtomicLong>()
+    private val optimisticDirtyServers = ConcurrentHashMap.newKeySet<String>()
+    private var snapshotCacheLoadJob: Job? = null
+    private var filterSortJob: Job? = null
+    private val filterSortGeneration = AtomicLong(0L)
+    private var widgetSnapshotJob: Job? = null
+    private var activePollingIntervalSeconds: Double? = null
+    private val pollingDestinationActiveFlow = MutableStateFlow(true)
+
+    @Volatile
+    private var activeServerIdSet: Set<String> = emptySet()
+
+    private fun nextRefreshGeneration(serverId: String): Long =
+        refreshGenerationByServer.computeIfAbsent(serverId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun currentRefreshGeneration(serverId: String): Long =
+        refreshGenerationByServer[serverId]?.get() ?: 0L
+
+    private fun nextMutationGeneration(serverId: String): Long =
+        mutationGenerationByServer.computeIfAbsent(serverId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun currentMutationGeneration(serverId: String): Long =
+        mutationGenerationByServer[serverId]?.get() ?: 0L
+
+    private fun nextServerEpoch(serverId: String): Long =
+        serverEpochByServer.computeIfAbsent(serverId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun currentServerEpoch(serverId: String): Long =
+        serverEpochByServer[serverId]?.get() ?: 0L
 
     var credentialStoreError by mutableStateOf<String?>(null)
         private set
 
-    var servers by mutableStateOf<List<ServerConfig>>(emptyList())
-    var settings by mutableStateOf(GlobalSettings())
+    private val _serversState = mutableStateOf<List<ServerConfig>>(emptyList())
+    var servers: List<ServerConfig>
+        get() = _serversState.value
+        set(value) {
+            _serversState.value = value
+            activeServerIdSet = if (value.isEmpty()) {
+                emptySet()
+            } else {
+                value.mapTo(HashSet(value.size)) { it.id }
+            }
+        }
 
-    var selectedServerID by mutableStateOf<String?>(null)
+    private val _settingsState = mutableStateOf(GlobalSettings())
+    var settings: GlobalSettings
+        get() = _settingsState.value
+        set(value) {
+            val prev = _settingsState.value
+            if (prev == value) return
+            _settingsState.value = value
+            if (isInitialized && (
+                    prev.savedFilter != value.savedFilter ||
+                        prev.sortField != value.sortField ||
+                        prev.sortDescending != value.sortDescending
+                    )
+            ) {
+                scheduleFilterSort(isSearchChange = false)
+            }
+        }
+
+    private val _selectedServerIDState = mutableStateOf<String?>(null)
+    var selectedServerID: String?
+        get() = _selectedServerIDState.value
+        set(value) {
+            if (_selectedServerIDState.value == value) return
+            _selectedServerIDState.value = value
+            if (isInitialized) {
+                scheduleFilterSort(isSearchChange = false)
+            }
+        }
+
     var navigation by mutableStateOf(AppNavigationState())
     var navigationResetToken by mutableIntStateOf(0)
-    var selectedStatusTab by mutableStateOf(StatusTabKey.ALL)
-    var searchText by mutableStateOf("")
+
+    private val _selectedStatusTabState = mutableStateOf(StatusTabKey.ALL)
+    var selectedStatusTab: StatusTabKey
+        get() = _selectedStatusTabState.value
+        set(value) {
+            if (_selectedStatusTabState.value == value) return
+            _selectedStatusTabState.value = value
+            if (isInitialized) {
+                scheduleFilterSort(isSearchChange = false)
+            }
+        }
+
+    private val _searchTextState = mutableStateOf("")
+    var searchText: String
+        get() = _searchTextState.value
+        set(value) {
+            if (_searchTextState.value == value) return
+            _searchTextState.value = value
+            if (isInitialized) {
+                scheduleFilterSort(isSearchChange = true)
+            }
+        }
+
     var isTorrentSearchExpanded by mutableStateOf(false)
 
     val activeDestination: RootDestination
@@ -341,7 +511,39 @@ class AppState(
     val activeDetailTorrentID: String?
         get() = navigation.activeDetailTorrentID
 
-    var torrentsByServer by mutableStateOf<Map<String, List<TorrentItem>>>(emptyMap())
+    val shouldPollCurrentDestination: Boolean
+        get() = when (navigation.currentDestination) {
+            RootDestination.OVERVIEW,
+            RootDestination.TORRENTS -> true
+            else -> false
+        }
+
+    private val _torrentsByServerState = mutableStateOf<Map<String, List<TorrentItem>>>(emptyMap())
+    var torrentsByServer: Map<String, List<TorrentItem>>
+        get() = _torrentsByServerState.value
+        set(value) {
+            val prev = _torrentsByServerState.value
+            if (prev === value) return
+            _torrentsByServerState.value = value
+            syncDerivedServerMetadataAfterDirectSet(prev, value)
+            if (isInitialized) {
+                val sid = selectedServerID
+                val scopeAffected = sid == null || prev[sid] !== value[sid]
+                if (scopeAffected) {
+                    scheduleFilterSort(isSearchChange = false)
+                }
+            }
+        }
+
+    var serverCountsByServer by mutableStateOf<Map<String, ServerTorrentCounts>>(emptyMap())
+        private set
+
+    private var torrentIndexByServer by mutableStateOf<Map<String, Map<String, TorrentItem>>>(emptyMap())
+
+    private val _filteredTorrentsState = mutableStateOf<List<TorrentItem>>(emptyList())
+    val filteredTorrents: List<TorrentItem>
+        get() = _filteredTorrentsState.value
+
     var transferStateByServer by mutableStateOf<Map<String, ServerTransferState>>(emptyMap())
     var categoriesByServer by mutableStateOf<Map<String, List<TorrentCategory>>>(emptyMap())
     var tagsByServer by mutableStateOf<Map<String, List<String>>>(emptyMap())
@@ -357,7 +559,17 @@ class AppState(
     // Tracker Diagnostics state
     var trackerDiagnosticSummary by mutableStateOf<TrackerDiagnosticSummary?>(null)
     var diagnosedIssueByTorrentID by mutableStateOf<Map<String, TorrentTrackerDiagnostic>>(emptyMap())
-    var diagnosedIssueIDs by mutableStateOf<Set<String>>(emptySet())
+
+    private val _diagnosedIssueIDsState = mutableStateOf<Set<String>>(emptySet())
+    var diagnosedIssueIDs: Set<String>
+        get() = _diagnosedIssueIDsState.value
+        set(value) {
+            if (_diagnosedIssueIDsState.value == value) return
+            _diagnosedIssueIDsState.value = value
+            if (isInitialized && settings.savedFilter.onlyTrackerIssues) {
+                scheduleFilterSort(isSearchChange = false)
+            }
+        }
     var isScanningTrackers by mutableStateOf(false)
     var trackerScanMode by mutableStateOf(TrackerScanMode.SMART_FAST)
     var trackerScanProgressCompleted by mutableIntStateOf(0)
@@ -390,7 +602,7 @@ class AppState(
     private val clients = mutableMapOf<String, TorrentClientProtocol>()
     private var pollingJob: Job? = null
     private var toastJob: Job? = null
-    private val lastSyncErrorByServer = mutableMapOf<String, String>()
+    private val lastSyncErrorByServer = ConcurrentHashMap<String, String>()
     private var lastWidgetReloadInstant: Instant = Instant.EPOCH
     private var lastSpeedHistorySavedInstant: Instant = Instant.EPOCH
 
@@ -452,6 +664,310 @@ class AppState(
         }
 
         syncWidgetSnapshot(forceReload = false)
+        isInitialized = true
+        activeSnapshotCacheDir?.let { dir ->
+            if (loadedServers.isNotEmpty() && credErr == null) {
+                loadCachedSnapshotsAsync(dir)
+            }
+        }
+    }
+
+    fun attachSnapshotCacheDir(dir: File?) {
+        if (dir == null) return
+        val normalizedPath = dir.absolutePath
+        if (loadedCacheDirPath == normalizedPath) return
+        activeSnapshotCacheDir = dir
+        if (servers.isNotEmpty() && credentialStoreError == null && networkSyncedServerIDs.size < servers.size) {
+            loadCachedSnapshotsAsync(dir)
+        } else {
+            loadedCacheDirPath = normalizedPath
+        }
+    }
+
+    fun isShowingCachedSnapshot(serverId: String): Boolean = serverId in cachedSnapshotServerIDs
+
+    fun findTorrentById(torrentId: String): TorrentItem? {
+        val sep = torrentId.indexOf("::")
+        if (sep > 0) {
+            val sid = torrentId.substring(0, sep)
+            torrentIndexByServer[sid]?.get(torrentId)?.let { return it }
+        }
+        for (map in torrentIndexByServer.values) {
+            map[torrentId]?.let { return it }
+        }
+        return null
+    }
+
+    private fun computeServerTorrentMeta(torrents: List<TorrentItem>): ComputedServerTorrentMeta {
+        if (torrents.isEmpty()) {
+            return ComputedServerTorrentMeta(
+                counts = ServerTorrentCounts(),
+                suspectedRedCount = 0,
+                indexById = emptyMap()
+            )
+        }
+        var downloading = 0
+        var seeding = 0
+        var paused = 0
+        var activeTab = 0
+        var activeTransfer = 0
+        var checking = 0
+        var errored = 0
+        var suspectedRed = 0
+        val index = HashMap<String, TorrentItem>(max(16, (torrents.size * 4) / 3 + 1))
+        for (t in torrents) {
+            index[t.id] = t
+            val st = t.state
+            if (st.isDownloadingGroup) downloading += 1
+            if (st.isSeedingGroup) seeding += 1
+            if (st.isPausedGroup) paused += 1
+            if (st.isActiveTransfer) {
+                activeTransfer += 1
+                activeTab += 1
+            } else if (t.dlSpeed > 0L || t.upSpeed > 0L) {
+                activeTab += 1
+            }
+            if (st.isCheckingGroup) checking += 1
+            if (st.isErroredGroup) errored += 1
+            if (TrackerDiagnosticsEngine.isSuspectedAnomaly(t)) suspectedRed += 1
+        }
+        return ComputedServerTorrentMeta(
+            counts = ServerTorrentCounts(
+                total = torrents.size,
+                downloading = downloading,
+                seeding = seeding,
+                paused = paused,
+                activeTab = activeTab,
+                activeTransfer = activeTransfer,
+                checking = checking,
+                errored = errored
+            ),
+            suspectedRedCount = suspectedRed,
+            indexById = index
+        )
+    }
+
+    private fun syncDerivedServerMetadataAfterDirectSet(
+        prev: Map<String, List<TorrentItem>>,
+        next: Map<String, List<TorrentItem>>
+    ) {
+        if (next.isEmpty()) {
+            if (serverCountsByServer.isNotEmpty()) serverCountsByServer = emptyMap()
+            if (torrentIndexByServer.isNotEmpty()) torrentIndexByServer = emptyMap()
+            if (suspectedRedCountByServer.isNotEmpty()) suspectedRedCountByServer = emptyMap()
+            return
+        }
+        val nextCounts = LinkedHashMap<String, ServerTorrentCounts>(next.size)
+        val nextIndex = LinkedHashMap<String, Map<String, TorrentItem>>(next.size)
+        val nextSuspected = LinkedHashMap<String, Int>(next.size)
+        val existingCounts = serverCountsByServer
+        val existingIndex = torrentIndexByServer
+        val existingSuspected = suspectedRedCountByServer
+        for ((sid, list) in next) {
+            if (prev[sid] === list && sid in existingCounts && sid in existingIndex && sid in existingSuspected) {
+                nextCounts[sid] = existingCounts.getValue(sid)
+                nextIndex[sid] = existingIndex.getValue(sid)
+                nextSuspected[sid] = existingSuspected.getValue(sid)
+            } else {
+                val meta = computeServerTorrentMeta(list)
+                nextCounts[sid] = meta.counts
+                nextIndex[sid] = meta.indexById
+                nextSuspected[sid] = meta.suspectedRedCount
+            }
+        }
+        serverCountsByServer = nextCounts
+        torrentIndexByServer = nextIndex
+        suspectedRedCountByServer = nextSuspected
+    }
+
+    private fun installServerTorrents(
+        serverId: String,
+        torrents: List<TorrentItem>,
+        meta: ComputedServerTorrentMeta,
+        updateSuspectedCount: Boolean = true
+    ) {
+        _torrentsByServerState.value = _torrentsByServerState.value + (serverId to torrents)
+        serverCountsByServer = serverCountsByServer + (serverId to meta.counts)
+        torrentIndexByServer = torrentIndexByServer + (serverId to meta.indexById)
+        if (updateSuspectedCount) {
+            suspectedRedCountByServer = suspectedRedCountByServer + (serverId to meta.suspectedRedCount)
+        }
+        if (isInitialized && (selectedServerID == null || selectedServerID == serverId)) {
+            scheduleFilterSort(isSearchChange = false)
+        }
+    }
+
+    private fun scheduleFilterSort(isSearchChange: Boolean) {
+        val gen = filterSortGeneration.incrementAndGet()
+        val req = FilterSortRequest(
+            torrentsByServer = _torrentsByServerState.value,
+            selectedServerID = _selectedServerIDState.value,
+            searchText = _searchTextState.value,
+            statusTab = _selectedStatusTabState.value,
+            filterState = _settingsState.value.savedFilter,
+            sortField = _settingsState.value.sortField,
+            sortDescending = _settingsState.value.sortDescending,
+            diagnosedIssueIDs = _diagnosedIssueIDsState.value,
+            isSearchChange = isSearchChange,
+            generation = gen
+        )
+        filterSortJob?.cancel()
+        filterSortJob = scope.launch {
+            if (req.isSearchChange && searchDebounceMs > 0L && req.searchText.isNotBlank()) {
+                delay(searchDebounceMs)
+            }
+            val startNs = System.nanoTime()
+            val (inputSize, result) = withContext(computeDispatcher) {
+                val input: List<TorrentItem> = if (req.selectedServerID != null) {
+                    req.torrentsByServer[req.selectedServerID].orEmpty()
+                } else if (req.torrentsByServer.size == 1) {
+                    req.torrentsByServer.values.first()
+                } else {
+                    val totalSize = req.torrentsByServer.values.sumOf { it.size }
+                    ArrayList<TorrentItem>(totalSize).apply {
+                        for (list in req.torrentsByServer.values) {
+                            addAll(list)
+                        }
+                    }
+                }
+                if (input.isEmpty()) {
+                    0 to emptyList()
+                } else {
+                    val filtered = TorrentEngine.filter(
+                        torrents = input,
+                        searchText = req.searchText,
+                        statusTab = req.statusTab,
+                        filterState = req.filterState,
+                        diagnosedIssueIDs = req.diagnosedIssueIDs
+                    )
+                    val sorted = TorrentEngine.sort(
+                        torrents = filtered,
+                        field = req.sortField,
+                        descending = req.sortDescending
+                    )
+                    input.size to sorted
+                }
+            }
+            if (gen != filterSortGeneration.get()) return@launch
+            _filteredTorrentsState.value = result
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            if (inputSize >= 100 || elapsedMs >= 5L) {
+                TorrDeckPerfLog.i(
+                    "filter_sort input=$inputSize output=${result.size} hasQuery=${req.searchText.isNotBlank()} sort=${req.sortField.rawValue} desc=${req.sortDescending} ms=$elapsedMs"
+                )
+            }
+        }
+    }
+
+    private fun loadCachedSnapshotsAsync(dir: File) {
+        loadedCacheDirPath = dir.absolutePath
+        val serverSnapshot = servers
+        val loadStartEpochByServer = serverSnapshot.associate { it.id to currentServerEpoch(it.id) }
+        snapshotCacheLoadJob?.cancel()
+        snapshotCacheLoadJob = scope.launch {
+            val startNs = System.nanoTime()
+            val loaded = withContext(ioDispatcher) {
+                val validIds = serverSnapshot.mapTo(mutableSetOf()) { it.id }
+                TorrentSnapshotCache.pruneSnapshots(dir, validIds)
+                coroutineScope {
+                    serverSnapshot.map { srv ->
+                        async {
+                            val snap = TorrentSnapshotCache.loadSnapshot(dir, srv.id) ?: return@async null
+                            if (snap.serverType != srv.type) {
+                                TorrentSnapshotCache.deleteSnapshot(dir, srv.id)
+                                return@async null
+                            }
+                            snap to computeServerTorrentMeta(snap.torrents)
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+            }
+            if (loaded.isEmpty()) return@launch
+            var appliedServers = 0
+            var appliedTorrents = 0
+            for ((snap, meta) in loaded) {
+                if (snap.serverId in networkSyncedServerIDs) continue
+                val currentSrv = servers.firstOrNull { it.id == snap.serverId } ?: continue
+                if (currentSrv.type != snap.serverType) continue
+                if (currentServerEpoch(snap.serverId) != loadStartEpochByServer[snap.serverId]) continue
+                installServerTorrents(snap.serverId, snap.torrents, meta)
+                if (snap.serverId !in transferStateByServer) {
+                    transferStateByServer = transferStateByServer + (snap.serverId to snap.transferState)
+                }
+                if (snap.serverId !in categoriesByServer && snap.categories.isNotEmpty()) {
+                    categoriesByServer = categoriesByServer + (snap.serverId to snap.categories)
+                }
+                if (snap.serverId !in tagsByServer && snap.tags.isNotEmpty()) {
+                    tagsByServer = tagsByServer + (snap.serverId to snap.tags)
+                }
+                cachedSnapshotServerIDs.add(snap.serverId)
+                appliedServers += 1
+                appliedTorrents += snap.torrents.size
+            }
+            if (appliedServers > 0) {
+                val loadMs = (System.nanoTime() - startNs) / 1_000_000L
+                TorrDeckPerfLog.i("snapshot_cache op=load servers=$appliedServers torrents=$appliedTorrents ms=$loadMs")
+                if (appliedTorrents > 0 && loggedColdStartCacheHit.compareAndSet(false, true)) {
+                    val coldMs = (System.nanoTime() - appInitMonoNs) / 1_000_000L
+                    TorrDeckPerfLog.i("cold_start source=cache_hit ms=$coldMs servers=$appliedServers torrents=$appliedTorrents")
+                }
+            }
+        }
+    }
+
+    private fun scheduleSnapshotSave(
+        server: ServerConfig,
+        version: String,
+        force: Boolean = false
+    ) {
+        val dir = activeSnapshotCacheDir ?: return
+        if (servers.none { it.id == server.id }) return
+        val nowMs = clock().toEpochMilli()
+        val lastSaved = lastSnapshotSavedEpochMsByServer[server.id] ?: Long.MIN_VALUE
+        if (!force && lastSaved != Long.MIN_VALUE && (nowMs - lastSaved) < SNAPSHOT_SAVE_THROTTLE_MS) {
+            dirtySnapshotServerIDs.add(server.id)
+            return
+        }
+        dirtySnapshotServerIDs.remove(server.id)
+        lastSnapshotSavedEpochMsByServer[server.id] = nowMs
+        val saveServerEpoch = currentServerEpoch(server.id)
+        val snap = TorrentSnapshotCache.ServerSnapshot(
+            serverId = server.id,
+            serverType = server.type,
+            savedAtEpochMs = nowMs,
+            version = version,
+            transferState = transferStateByServer[server.id] ?: ServerTransferState(),
+            categories = categoriesByServer[server.id].orEmpty(),
+            tags = tagsByServer[server.id].orEmpty(),
+            torrents = torrentsByServer[server.id].orEmpty()
+        )
+        snapshotSaveJobs[server.id]?.cancel()
+        snapshotSaveJobs[server.id] = scope.launch(ioDispatcher) {
+            val startNs = System.nanoTime()
+            val bytes = TorrentSnapshotCache.saveSnapshot(
+                cacheDir = dir,
+                snapshot = snap,
+                shouldCommit = {
+                    isActive &&
+                        currentServerEpoch(server.id) == saveServerEpoch &&
+                        server.id in activeServerIdSet
+                }
+            )
+            val saveMs = (System.nanoTime() - startNs) / 1_000_000L
+            if (bytes >= 0L) {
+                TorrDeckPerfLog.i("snapshot_cache op=save torrents=${snap.torrents.size} bytes=$bytes ms=$saveMs")
+            }
+        }
+    }
+
+    private fun flushDirtySnapshots() {
+        if (activeSnapshotCacheDir == null || dirtySnapshotServerIDs.isEmpty()) return
+        val toFlush = dirtySnapshotServerIDs.toList()
+        for (sid in toFlush) {
+            val srv = servers.firstOrNull { it.id == sid } ?: continue
+            val ver = (connectionStates[sid] as? ServerConnectionState.Connected)?.version.orEmpty()
+            scheduleSnapshotSave(server = srv, version = ver, force = true)
+        }
     }
 
     // MARK: - Layout Metrics
@@ -476,6 +992,7 @@ class AppState(
         val wasViewingTorrents = navigation.isViewingTorrents
         val next = transform(navigation)
         navigation = next
+        pollingDestinationActiveFlow.value = shouldPollCurrentDestination
         if (wasViewingTorrents && !next.isViewingTorrents) {
             exitMultiSelect()
             isTorrentSearchExpanded = false
@@ -599,17 +1116,36 @@ class AppState(
         }
     }
 
-    fun openServerTorrents(server: ServerConfig?) {
+    fun openServerTorrents(server: ServerConfig?, reset: Boolean = false) {
         exitMultiSelect()
         selectedServerID = server?.id
         updateNavigation { it.openTorrents() }
         navigationResetToken += 1
+        refreshAfterServerSwitch(server = server, reset = reset)
+    }
+
+    fun selectServerAndRefresh(server: ServerConfig?, reset: Boolean = false) {
+        selectServer(server?.id)
+        refreshAfterServerSwitch(server = server, reset = reset)
+    }
+
+    private fun refreshAfterServerSwitch(server: ServerConfig?, reset: Boolean) {
+        val switchStartNs = System.nanoTime()
         scope.launch {
             if (server != null) {
-                refreshServer(server, reset = true)
+                refreshServer(server, reset = reset)
             } else {
-                refreshAllServers(reset = true, includeAllServers = true)
+                refreshAllServers(reset = reset, includeAllServers = true)
             }
+            val switchMs = (System.nanoTime() - switchStartNs) / 1_000_000L
+            val count = if (server != null) {
+                serverCountsByServer[server.id]?.total ?: 0
+            } else {
+                totalTorrentCount
+            }
+            TorrDeckPerfLog.i(
+                "switch_server target=${if (server != null) "single" else "all"} reset=$reset ms=$switchMs torrents=$count"
+            )
         }
     }
 
@@ -624,6 +1160,31 @@ class AppState(
         torrentsByServer.values.flatten()
     }
 
+    val totalTorrentCount: Int by derivedStateOf {
+        var total = 0
+        for (c in serverCountsByServer.values) {
+            total += c.total
+        }
+        total
+    }
+
+    val totalActiveTransferCount: Int by derivedStateOf {
+        var active = 0
+        for (c in serverCountsByServer.values) {
+            active += c.activeTransfer
+        }
+        active
+    }
+
+    val scopedTorrentCount: Int by derivedStateOf {
+        val sid = selectedServerID
+        if (sid != null) {
+            serverCountsByServer[sid]?.total ?: 0
+        } else {
+            totalTorrentCount
+        }
+    }
+
     val scopedTorrents: List<TorrentItem> by derivedStateOf {
         val sid = selectedServerID
         if (sid != null) {
@@ -633,47 +1194,47 @@ class AppState(
         }
     }
 
-    /** Single-pass status tab counts across all StatusTabKeys to avoid 7x rescans in UI. */
+    /** O(1) / O(S) status tab counts backed by precomputed per-server ServerTorrentCounts. */
     val statusTabCounts: Map<StatusTabKey, Int> by derivedStateOf {
-        val items = scopedTorrents
-        var downloading = 0
-        var seeding = 0
-        var paused = 0
-        var active = 0
-        var checking = 0
-        var errored = 0
-        for (t in items) {
-            if (t.state.isDownloadingGroup) downloading += 1
-            if (t.state.isSeedingGroup) seeding += 1
-            if (t.state.isPausedGroup) paused += 1
-            if (t.state.isActiveTransfer || t.dlSpeed > 0L || t.upSpeed > 0L) active += 1
-            if (t.state.isCheckingGroup) checking += 1
-            if (t.state.isErroredGroup) errored += 1
+        val sid = selectedServerID
+        if (sid != null) {
+            val c = serverCountsByServer[sid] ?: ServerTorrentCounts()
+            mapOf(
+                StatusTabKey.ALL to c.total,
+                StatusTabKey.DOWNLOADING to c.downloading,
+                StatusTabKey.SEEDING to c.seeding,
+                StatusTabKey.PAUSED to c.paused,
+                StatusTabKey.ACTIVE to c.activeTab,
+                StatusTabKey.CHECKING to c.checking,
+                StatusTabKey.ERRORED to c.errored
+            )
+        } else {
+            var total = 0
+            var downloading = 0
+            var seeding = 0
+            var paused = 0
+            var active = 0
+            var checking = 0
+            var errored = 0
+            for (c in serverCountsByServer.values) {
+                total += c.total
+                downloading += c.downloading
+                seeding += c.seeding
+                paused += c.paused
+                active += c.activeTab
+                checking += c.checking
+                errored += c.errored
+            }
+            mapOf(
+                StatusTabKey.ALL to total,
+                StatusTabKey.DOWNLOADING to downloading,
+                StatusTabKey.SEEDING to seeding,
+                StatusTabKey.PAUSED to paused,
+                StatusTabKey.ACTIVE to active,
+                StatusTabKey.CHECKING to checking,
+                StatusTabKey.ERRORED to errored
+            )
         }
-        mapOf(
-            StatusTabKey.ALL to items.size,
-            StatusTabKey.DOWNLOADING to downloading,
-            StatusTabKey.SEEDING to seeding,
-            StatusTabKey.PAUSED to paused,
-            StatusTabKey.ACTIVE to active,
-            StatusTabKey.CHECKING to checking,
-            StatusTabKey.ERRORED to errored
-        )
-    }
-
-    val filteredTorrents: List<TorrentItem> by derivedStateOf {
-        val filtered = TorrentEngine.filter(
-            torrents = scopedTorrents,
-            searchText = searchText,
-            statusTab = selectedStatusTab,
-            filterState = settings.savedFilter,
-            diagnosedIssueIDs = diagnosedIssueIDs
-        )
-        TorrentEngine.sort(
-            torrents = filtered,
-            field = settings.sortField,
-            descending = settings.sortDescending
-        )
     }
 
     val allServersTransferState: ServerTransferState by derivedStateOf {
@@ -730,19 +1291,32 @@ class AppState(
 
     // MARK: - Polling & Sync
 
-    fun startPolling() {
+    fun startPolling(forceRestart: Boolean = false) {
+        val desiredInterval = max(1.0, settings.pollingIntervalSeconds)
+        if (!forceRestart && pollingJob?.isActive == true && activePollingIntervalSeconds == desiredInterval) {
+            return
+        }
         val wasRunning = pollingJob?.isActive == true
         pollingJob?.cancel()
+        activePollingIntervalSeconds = desiredInterval
+        pollingDestinationActiveFlow.value = shouldPollCurrentDestination
         if (!wasRunning && servers.isNotEmpty()) {
             AppLogger.shared.debug(
                 "Polling",
-                "启动自动轮询 (间隔 ${max(1.0, settings.pollingIntervalSeconds).toInt()}s)"
+                "启动自动轮询 (间隔 ${desiredInterval.toInt()}s)"
             )
         }
         pollingJob = scope.launch {
             while (isActive) {
-                refreshAllServers(reset = false)
-                val delayMs = (max(1.0, settings.pollingIntervalSeconds) * 1000.0).toLong()
+                if (!shouldPollCurrentDestination) {
+                    pollingDestinationActiveFlow.first { it }
+                }
+                val polledServerIds = refreshAllServersReturningTargets(reset = false)
+                val maxSyncDurationMs = polledServerIds.maxOfOrNull { lastSyncDurationMsByServer[it] ?: 0L } ?: 0L
+                val delayMs = computeNextPollingDelayMs(
+                    configuredIntervalSeconds = settings.pollingIntervalSeconds,
+                    lastSyncDurationMs = maxSyncDurationMs
+                )
                 delay(delayMs)
             }
         }
@@ -754,8 +1328,10 @@ class AppState(
         }
         pollingJob?.cancel()
         pollingJob = null
+        activePollingIntervalSeconds = null
         PersistenceService.saveSpeedHistory(speedHistoryByServer, storage)
         lastSpeedHistorySavedInstant = clock()
+        flushDirtySnapshots()
         syncWidgetSnapshot(forceReload = true)
     }
 
@@ -766,23 +1342,54 @@ class AppState(
 
     fun syncWidgetSnapshot(forceReload: Boolean = false) {
         val now = clock()
-        val snapshot = WidgetSnapshotBuilder.buildSnapshot(
-            servers = servers,
-            torrentsByServer = torrentsByServer,
-            transferStateByServer = transferStateByServer,
-            connectionStates = connectionStates,
-            accentHex = settings.themeAccentHex,
-            now = now
-        )
         val elapsedSec = (now.toEpochMilli() - lastWidgetReloadInstant.toEpochMilli()) / 1000.0
-        if (forceReload || elapsedSec >= 15.0 || lastWidgetReloadInstant == Instant.EPOCH) {
-            lastWidgetReloadInstant = now
+        if (!forceReload && lastWidgetReloadInstant != Instant.EPOCH && elapsedSec < 15.0) {
+            return
+        }
+        lastWidgetReloadInstant = now
+        val serversSnap = servers
+        val torrentsSnap = torrentsByServer
+        val transferSnap = transferStateByServer
+        val connSnap = connectionStates
+        val accentHex = settings.themeAccentHex
+
+        if (computeDispatcher === Dispatchers.Default) {
+            widgetSnapshotJob?.cancel()
+            widgetSnapshotJob = scope.launch {
+                val snapshot = withContext(computeDispatcher) {
+                    WidgetSnapshotBuilder.buildSnapshot(
+                        servers = serversSnap,
+                        torrentsByServer = torrentsSnap,
+                        transferStateByServer = transferSnap,
+                        connectionStates = connSnap,
+                        accentHex = accentHex,
+                        now = now
+                    )
+                }
+                onWidgetSnapshotUpdated(snapshot)
+            }
+        } else {
+            val snapshot = WidgetSnapshotBuilder.buildSnapshot(
+                servers = serversSnap,
+                torrentsByServer = torrentsSnap,
+                transferStateByServer = transferSnap,
+                connectionStates = connSnap,
+                accentHex = accentHex,
+                now = now
+            )
             onWidgetSnapshotUpdated(snapshot)
         }
     }
 
     suspend fun refreshAllServers(reset: Boolean = true, includeAllServers: Boolean = false) {
-        if (servers.isEmpty()) return
+        refreshAllServersReturningTargets(reset = reset, includeAllServers = includeAllServers)
+    }
+
+    private suspend fun refreshAllServersReturningTargets(
+        reset: Boolean = true,
+        includeAllServers: Boolean = false
+    ): List<String> {
+        if (servers.isEmpty()) return emptyList()
         val sid = selectedServerID
         val targetServers: List<ServerConfig> = if (
             !includeAllServers &&
@@ -799,32 +1406,79 @@ class AppState(
                 async { refreshServer(srv, reset = reset) }
             }.awaitAll()
         }
+        return targetServers.map { it.id }
     }
 
     suspend fun refreshServer(server: ServerConfig, reset: Boolean = false) {
+        if (servers.none { it.id == server.id }) return
         val cli = client(server.id) ?: return
         val credErr = credentialStoreError
         if (credErr != null) {
             connectionStates = connectionStates + (server.id to ServerConnectionState.Error("安全凭证库不可用"))
             return
         }
+        val syncStartServerEpoch = currentServerEpoch(server.id)
+        val syncStartMutationGen = currentMutationGeneration(server.id)
         val currentState = connectionStates[server.id]
         val wasConnected = currentState?.isConnected == true
-        val prevCount = torrentsByServer[server.id]?.size
+        val prevCount = serverCountsByServer[server.id]?.total
         if (reset || currentState == null || currentState == ServerConnectionState.Idle) {
             connectionStates = connectionStates + (server.id to ServerConnectionState.Connecting)
         }
 
+        val syncStartNs = System.nanoTime()
         try {
             val result = cli.syncMaindata(reset = reset)
-            val incomingTorrents = result.torrents
-            val suspectedCount = withContext(ioDispatcher) {
-                incomingTorrents.count { TrackerDiagnosticsEngine.isSuspectedAnomaly(it) }
+            if (servers.none { it.id == server.id } ||
+                currentServerEpoch(server.id) != syncStartServerEpoch ||
+                clients[server.id] !== cli
+            ) {
+                return
+            }
+            if (currentMutationGeneration(server.id) != syncStartMutationGen) {
+                return
             }
 
-            torrentsByServer = torrentsByServer + (server.id to incomingTorrents)
-            suspectedRedCountByServer = suspectedRedCountByServer + (server.id to suspectedCount)
-            transferStateByServer = transferStateByServer + (server.id to result.transferState)
+            val wallSyncMs = max(0L, (System.nanoTime() - syncStartNs) / 1_000_000L)
+            val effectiveSyncMs = result.perfMetrics?.totalMs?.takeIf { it > 0L } ?: wallSyncMs
+            lastSyncDurationMsByServer[server.id] = effectiveSyncMs
+
+            val hadNetworkSync = server.id in networkSyncedServerIDs
+            networkSyncedServerIDs.add(server.id)
+            val hadCache = cachedSnapshotServerIDs.remove(server.id)
+            val isOptimisticDirty = server.id in optimisticDirtyServers
+            val shouldApplyTorrents = reset ||
+                result.fullUpdate ||
+                result.torrentsChanged ||
+                isOptimisticDirty ||
+                !hadNetworkSync ||
+                torrentsByServer[server.id] == null
+
+            if (shouldApplyTorrents) {
+                val applyRefreshGen = nextRefreshGeneration(server.id)
+                val incomingTorrents = result.torrents
+                val meta = withContext(computeDispatcher) {
+                    computeServerTorrentMeta(incomingTorrents)
+                }
+                if (servers.none { it.id == server.id } ||
+                    currentServerEpoch(server.id) != syncStartServerEpoch ||
+                    clients[server.id] !== cli
+                ) {
+                    return
+                }
+                if (currentMutationGeneration(server.id) != syncStartMutationGen) {
+                    return
+                }
+                if (currentRefreshGeneration(server.id) != applyRefreshGen) {
+                    return
+                }
+                optimisticDirtyServers.remove(server.id)
+                installServerTorrents(server.id, incomingTorrents, meta)
+            }
+
+            if (transferStateByServer[server.id] != result.transferState) {
+                transferStateByServer = transferStateByServer + (server.id to result.transferState)
+            }
 
             val now = clock()
             val sample = SpeedSample(
@@ -846,22 +1500,58 @@ class AppState(
                 PersistenceService.saveSpeedHistory(speedHistoryByServer, storage)
             }
 
-            categoriesByServer = categoriesByServer + (server.id to result.categories)
-            tagsByServer = tagsByServer + (server.id to result.tags)
-            connectionStates = connectionStates + (server.id to ServerConnectionState.Connected(result.version))
-            activeRouteByServer = activeRouteByServer + (server.id to result.activeRoute)
+            if (categoriesByServer[server.id] != result.categories) {
+                categoriesByServer = categoriesByServer + (server.id to result.categories)
+            }
+            if (tagsByServer[server.id] != result.tags) {
+                tagsByServer = tagsByServer + (server.id to result.tags)
+            }
+            val nextConn = ServerConnectionState.Connected(result.version)
+            if (connectionStates[server.id] != nextConn) {
+                connectionStates = connectionStates + (server.id to nextConn)
+            }
+            if (activeRouteByServer[server.id] != result.activeRoute) {
+                activeRouteByServer = activeRouteByServer + (server.id to result.activeRoute)
+            }
             lastSyncErrorByServer.remove(server.id)
+
+            if (loggedColdStartNetworkFirstSync.compareAndSet(false, true)) {
+                val coldMs = (System.nanoTime() - appInitMonoNs) / 1_000_000L
+                TorrDeckPerfLog.i(
+                    "cold_start source=network_first_sync ms=$coldMs syncMs=$effectiveSyncMs torrents=${result.torrents.size} changed=$shouldApplyTorrents hadCache=$hadCache"
+                )
+            }
+
+            val hasSavedSnapshot = lastSnapshotSavedEpochMsByServer.containsKey(server.id)
+            val shouldScheduleSave = if (!hasSavedSnapshot) {
+                shouldApplyTorrents
+            } else {
+                result.fullUpdate || result.torrentsChanged
+            }
+            if (shouldScheduleSave) {
+                scheduleSnapshotSave(server = server, version = result.version, force = false)
+            }
+
             syncWidgetSnapshot(forceReload = reset || !wasConnected)
 
+            val newCount = serverCountsByServer[server.id]?.total ?: result.torrents.size
             if (reset || !wasConnected) {
                 val verLabel = result.version.ifEmpty { server.type.displayName }
-                AppLogger.shared.info("Sync[${server.name}]", "已连接 $verLabel，同步 ${result.torrents.size} 个种子")
-            } else if (prevCount != null && prevCount != result.torrents.size) {
-                AppLogger.shared.debug("Sync[${server.name}]", "种子列表变更: $prevCount -> ${result.torrents.size}")
+                AppLogger.shared.info("Sync[${server.name}]", "已连接 $verLabel，同步 $newCount 个种子")
+            } else if (prevCount != null && prevCount != newCount) {
+                AppLogger.shared.debug("Sync[${server.name}]", "种子列表变更: $prevCount -> $newCount")
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            if (servers.none { it.id == server.id } ||
+                currentServerEpoch(server.id) != syncStartServerEpoch ||
+                clients[server.id] !== cli
+            ) {
+                return
+            }
+            val wallSyncMs = max(0L, (System.nanoTime() - syncStartNs) / 1_000_000L)
+            lastSyncDurationMsByServer[server.id] = wallSyncMs
             val msg = e.message ?: "同步失败"
             connectionStates = connectionStates + (server.id to ServerConnectionState.Error(msg))
             syncWidgetSnapshot(forceReload = reset || wasConnected)
@@ -875,7 +1565,8 @@ class AppState(
     // MARK: - Server CRUD & Reorder
 
     fun saveServer(server: ServerConfig) {
-        val isUpdate = servers.any { it.id == server.id }
+        val previousServer = servers.firstOrNull { it.id == server.id }
+        val isUpdate = previousServer != null
         val mutable = servers.toMutableList()
         val idx = mutable.indexOfFirst { it.id == server.id }
         val savedServer: ServerConfig
@@ -909,14 +1600,43 @@ class AppState(
         }
         credentialStoreError = null
         servers = finalized
-        clients[savedServer.id] = makeClient(savedServer)
+        nextServerEpoch(savedServer.id)
+        clients.put(savedServer.id, makeClient(savedServer))?.close()
+        if (previousServer != null) {
+            snapshotSaveJobs.remove(savedServer.id)?.cancel()
+            cachedSnapshotServerIDs.remove(savedServer.id)
+            networkSyncedServerIDs.remove(savedServer.id)
+            dirtySnapshotServerIDs.remove(savedServer.id)
+            lastSnapshotSavedEpochMsByServer.remove(savedServer.id)
+            optimisticDirtyServers.remove(savedServer.id)
+            val endpointOrTypeChanged = previousServer.url != savedServer.url ||
+                previousServer.localURL != savedServer.localURL ||
+                previousServer.type != savedServer.type
+            if (endpointOrTypeChanged) {
+                torrentsByServer = torrentsByServer - savedServer.id
+                suspectedRedCountByServer = suspectedRedCountByServer - savedServer.id
+                transferStateByServer = transferStateByServer - savedServer.id
+                categoriesByServer = categoriesByServer - savedServer.id
+                tagsByServer = tagsByServer - savedServer.id
+                activeRouteByServer = activeRouteByServer - savedServer.id
+                connectionStates = connectionStates + (savedServer.id to ServerConnectionState.Idle)
+            }
+        }
         syncWidgetSnapshot(forceReload = true)
         AppLogger.shared.info(
             "Server",
             "${if (isUpdate) "更新" else "添加"}服务器: ${savedServer.name} (${savedServer.type.displayName})"
         )
         showToast("已保存服务器: ${savedServer.name}")
-        scope.launch { refreshServer(savedServer, reset = true) }
+        val cacheDir = activeSnapshotCacheDir
+        scope.launch {
+            if (isUpdate && cacheDir != null) {
+                withContext(ioDispatcher) {
+                    TorrentSnapshotCache.deleteSnapshot(cacheDir, savedServer.id)
+                }
+            }
+            refreshServer(savedServer, reset = true)
+        }
     }
 
     fun deleteServer(server: ServerConfig) {
@@ -934,7 +1654,9 @@ class AppState(
             return
         }
         servers = updated
-        clients.remove(server.id)
+        nextServerEpoch(server.id)
+        clients.remove(server.id)?.close()
+        optimisticDirtyServers.remove(server.id)
         torrentsByServer = torrentsByServer - server.id
         suspectedRedCountByServer = suspectedRedCountByServer - server.id
         transferStateByServer = transferStateByServer - server.id
@@ -944,6 +1666,15 @@ class AppState(
         activeRouteByServer = activeRouteByServer - server.id
         speedHistoryByServer = speedHistoryByServer - server.id
         lastSyncErrorByServer.remove(server.id)
+        networkSyncedServerIDs.remove(server.id)
+        cachedSnapshotServerIDs.remove(server.id)
+        lastSyncDurationMsByServer.remove(server.id)
+        lastSnapshotSavedEpochMsByServer.remove(server.id)
+        dirtySnapshotServerIDs.remove(server.id)
+        snapshotSaveJobs.remove(server.id)?.cancel()
+        activeSnapshotCacheDir?.let { dir ->
+            scope.launch(ioDispatcher) { TorrentSnapshotCache.deleteSnapshot(dir, server.id) }
+        }
 
         if (selectedServerID == server.id) {
             selectedServerID = updated.firstOrNull()?.id
@@ -1042,7 +1773,12 @@ class AppState(
         servers = reloadedServers
         settings = reloadedSettings
 
+        val oldClients = clients.values.toList()
         clients.clear()
+        oldClients.forEach { it.close() }
+        for (id in previousIds + importedIds) {
+            nextServerEpoch(id)
+        }
         val nextConn = mutableMapOf<String, ServerConnectionState>()
         for (srv in reloadedServers) {
             clients[srv.id] = makeClient(srv)
@@ -1055,6 +1791,16 @@ class AppState(
         tagsByServer = emptyMap()
         activeRouteByServer = emptyMap()
         suspectedRedCountByServer = emptyMap()
+        networkSyncedServerIDs.clear()
+        cachedSnapshotServerIDs.clear()
+        lastSyncDurationMsByServer.clear()
+        lastSnapshotSavedEpochMsByServer.clear()
+        dirtySnapshotServerIDs.clear()
+        optimisticDirtyServers.clear()
+        snapshotCacheLoadJob?.cancel()
+        snapshotSaveJobs.values.forEach { it.cancel() }
+        snapshotSaveJobs.clear()
+        val cacheDir = activeSnapshotCacheDir
         speedHistoryByServer = speedHistoryByServer.filterKeys { it in importedIds }
         PersistenceService.saveSpeedHistory(speedHistoryByServer, storage)
         lastSyncErrorByServer.clear()
@@ -1068,7 +1814,17 @@ class AppState(
         syncWidgetSnapshot(forceReload = true)
         AppLogger.shared.info("Backup", "导入配置成功，共 ${reloadedServers.size} 台服务器")
         showToast("已导入配置 (${reloadedServers.size} 台服务器)")
-        scope.launch { refreshAllServers(reset = true, includeAllServers = true) }
+        scope.launch {
+            if (cacheDir != null) {
+                withContext(ioDispatcher) {
+                    for (prevId in previousIds) {
+                        TorrentSnapshotCache.deleteSnapshot(cacheDir, prevId)
+                    }
+                    TorrentSnapshotCache.pruneSnapshots(cacheDir, importedIds)
+                }
+            }
+            refreshAllServers(reset = true, includeAllServers = true)
+        }
         Result.success(reloadedServers.size)
     } catch (e: EncryptedBackupPassphraseRequiredException) {
         Result.failure(e)
@@ -1261,6 +2017,13 @@ class AppState(
         torrents: List<TorrentItem>,
         label: String,
         operation: suspend (TorrentClientProtocol, List<TorrentItem>) -> Unit
+    ) = executeAction(torrents = torrents, label = label, optimisticPatch = null, operation = operation)
+
+    private suspend fun executeAction(
+        torrents: List<TorrentItem>,
+        label: String,
+        optimisticPatch: ((current: List<TorrentItem>, targetIds: Set<String>) -> List<TorrentItem>)?,
+        operation: suspend (TorrentClientProtocol, List<TorrentItem>) -> Unit
     ) {
         val grouped = torrents.groupBy { it.serverID }
         var okCount = 0
@@ -1276,6 +2039,28 @@ class AppState(
             try {
                 operation(cli, items)
                 okCount += items.size
+                val mutGen = nextMutationGeneration(sid)
+                cli.invalidateInFlightSync()
+                if (optimisticPatch != null) {
+                    var attempts = 0
+                    while (attempts < 3) {
+                        val baseTorrents = torrentsByServer[sid] ?: break
+                        val baseRefreshGen = currentRefreshGeneration(sid)
+                        val targetIds = items.mapTo(mutableSetOf()) { it.id }
+                        val (patched, meta) = withContext(computeDispatcher) {
+                            val nextList = optimisticPatch(baseTorrents, targetIds)
+                            nextList to computeServerTorrentMeta(nextList)
+                        }
+                        if (servers.none { it.id == sid }) break
+                        if (currentMutationGeneration(sid) != mutGen) break
+                        if (currentRefreshGeneration(sid) == baseRefreshGen && torrentsByServer[sid] === baseTorrents) {
+                            optimisticDirtyServers.add(sid)
+                            installServerTorrents(sid, patched, meta)
+                            break
+                        }
+                        attempts += 1
+                    }
+                }
                 servers.firstOrNull { it.id == sid }?.let { srv ->
                     refreshServer(srv, reset = false)
                 }
@@ -1305,10 +2090,49 @@ class AppState(
     }
 
     suspend fun startTorrents(torrents: List<TorrentItem>) =
-        performAction(torrents, "继续") { cli, items -> cli.startTorrents(items) }
+        executeAction(
+            torrents = torrents,
+            label = "继续",
+            optimisticPatch = { current, targetIds ->
+                current.map { item ->
+                    if (item.id !in targetIds || !item.state.isPausedGroup) {
+                        item
+                    } else {
+                        val nextState = if (item.progress >= 1.0) {
+                            TorrentUnifiedState.STALLED_UP
+                        } else {
+                            TorrentUnifiedState.DOWNLOADING
+                        }
+                        item.copy(state = nextState, rawState = nextState.rawValue)
+                    }
+                }
+            }
+        ) { cli, items -> cli.startTorrents(items) }
 
     suspend fun pauseTorrents(torrents: List<TorrentItem>) =
-        performAction(torrents, "暂停") { cli, items -> cli.pauseTorrents(items) }
+        executeAction(
+            torrents = torrents,
+            label = "暂停",
+            optimisticPatch = { current, targetIds ->
+                current.map { item ->
+                    if (item.id !in targetIds) {
+                        item
+                    } else {
+                        val nextState = if (item.progress >= 1.0 || item.state.isSeedingGroup) {
+                            TorrentUnifiedState.PAUSED_UP
+                        } else {
+                            TorrentUnifiedState.PAUSED_DL
+                        }
+                        item.copy(
+                            state = nextState,
+                            rawState = nextState.rawValue,
+                            dlSpeed = 0L,
+                            upSpeed = 0L
+                        )
+                    }
+                }
+            }
+        ) { cli, items -> cli.pauseTorrents(items) }
 
     suspend fun recheckTorrents(torrents: List<TorrentItem>) =
         performAction(torrents, "校验") { cli, items -> cli.recheckTorrents(items) }
@@ -1317,13 +2141,48 @@ class AppState(
         performAction(torrents, "强制汇报") { cli, items -> cli.reannounceTorrents(items) }
 
     suspend fun setCategory(torrents: List<TorrentItem>, category: String) =
-        performAction(torrents, "设置分类") { cli, items -> cli.setCategory(items, category) }
+        executeAction(
+            torrents = torrents,
+            label = "设置分类",
+            optimisticPatch = { current, targetIds ->
+                current.map { item ->
+                    if (item.id !in targetIds) item else item.copy(category = category)
+                }
+            }
+        ) { cli, items -> cli.setCategory(items, category) }
 
     suspend fun addTags(torrents: List<TorrentItem>, tags: List<String>) =
-        performAction(torrents, "添加标签") { cli, items -> cli.addTags(items, tags) }
+        executeAction(
+            torrents = torrents,
+            label = "添加标签",
+            optimisticPatch = { current, targetIds ->
+                if (tags.isEmpty()) current else current.map { item ->
+                    if (item.id !in targetIds) {
+                        item
+                    } else {
+                        val merged = LinkedHashSet<String>(item.tags.size + tags.size)
+                        merged.addAll(item.tags)
+                        for (tag in tags) {
+                            val trimmed = tag.trim()
+                            if (trimmed.isNotEmpty()) merged.add(trimmed)
+                        }
+                        item.copy(tags = merged.toList())
+                    }
+                }
+            }
+        ) { cli, items -> cli.addTags(items, tags) }
 
     suspend fun removeTags(torrents: List<TorrentItem>, tags: List<String>) =
-        performAction(torrents, "移除标签") { cli, items -> cli.removeTags(items, tags) }
+        executeAction(
+            torrents = torrents,
+            label = "移除标签",
+            optimisticPatch = { current, targetIds ->
+                val removeSet = tags.mapTo(mutableSetOf()) { it.trim() }
+                if (removeSet.isEmpty()) current else current.map { item ->
+                    if (item.id !in targetIds) item else item.copy(tags = item.tags.filter { it !in removeSet })
+                }
+            }
+        ) { cli, items -> cli.removeTags(items, tags) }
 
     suspend fun setLocation(torrents: List<TorrentItem>, location: String, moveFiles: Boolean) =
         performAction(torrents, "修改保存路径") { cli, items -> cli.setLocation(items, location, moveFiles) }
@@ -1338,6 +2197,8 @@ class AppState(
         val cli = client(server.id) ?: return
         try {
             cli.toggleAltSpeedLimits()
+            nextMutationGeneration(server.id)
+            cli.invalidateInFlightSync()
             refreshServer(server, reset = false)
             val currentAlt = transferStateByServer[server.id]?.useAltSpeedLimits == true
             showToast(if (currentAlt) "${server.name}: 已开启备用限速" else "${server.name}: 已关闭备用限速")
@@ -1383,12 +2244,20 @@ class AppState(
             }
         }
         if (split.withFiles.isNotEmpty()) {
-            performAction(split.withFiles, "删除种子及文件") { cli, items ->
+            executeAction(
+                torrents = split.withFiles,
+                label = "删除种子及文件",
+                optimisticPatch = { current, targetIds -> current.filter { it.id !in targetIds } }
+            ) { cli, items ->
                 cli.deleteTorrents(items, deleteFiles = true)
             }
         }
         if (split.torrentOnly.isNotEmpty()) {
-            performAction(split.torrentOnly, "删除种子(保留辅种文件)") { cli, items ->
+            executeAction(
+                torrents = split.torrentOnly,
+                label = "删除种子(保留辅种文件)",
+                optimisticPatch = { current, targetIds -> current.filter { it.id !in targetIds } }
+            ) { cli, items ->
                 cli.deleteTorrents(items, deleteFiles = false)
             }
         }
@@ -1920,6 +2789,8 @@ class AppState(
         }
 
         for (sid in affectedServerIDs) {
+            nextMutationGeneration(sid)
+            client(sid)?.invalidateInFlightSync()
             servers.firstOrNull { it.id == sid }?.let { srv ->
                 refreshServer(srv, reset = false)
             }
@@ -1961,8 +2832,18 @@ class AppState(
 
     fun dispose() {
         pollingJob?.cancel()
+        pollingJob = null
+        activePollingIntervalSeconds = null
+        filterSortJob?.cancel()
+        widgetSnapshotJob?.cancel()
+        snapshotCacheLoadJob?.cancel()
+        snapshotSaveJobs.values.forEach { it.cancel() }
+        snapshotSaveJobs.clear()
         trackerScanJob?.cancel()
         toastJob?.cancel()
+        val oldClients = clients.values.toList()
+        clients.clear()
+        oldClients.forEach { it.close() }
         scope.cancel()
     }
 }

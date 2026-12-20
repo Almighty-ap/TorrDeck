@@ -8,6 +8,7 @@ import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
 import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckJson
+import io.github.almightymutsum1.torrdeck.core.model.TorrDeckPerfLog
 import io.github.almightymutsum1.torrdeck.core.model.TorrentCategory
 import io.github.almightymutsum1.torrdeck.core.model.TorrentFileEntry
 import io.github.almightymutsum1.torrdeck.core.model.TorrentItem
@@ -16,6 +17,11 @@ import io.github.almightymutsum1.torrdeck.core.model.TorrentTracker
 import io.github.almightymutsum1.torrdeck.core.model.TorrentUnifiedState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -23,10 +29,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.FormBody
@@ -38,6 +45,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSource
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
@@ -60,9 +68,14 @@ class QBittorrentClient(
     }
 
     private val router = EndpointRouter(server = server, clock = clock)
+    private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
+    private val syncControlLock = Any()
+    private val syncExecutionMutex = Mutex()
     private val loginMutex = Mutex()
-    private val versionDetectMutex = Mutex()
+
+    private var inFlightNormalSync: Deferred<SyncDeltaResult>? = null
+    private var versionProbeDeferred: Deferred<Unit>? = null
 
     @Volatile
     private var sidCookie: String? = null
@@ -88,9 +101,13 @@ class QBittorrentClient(
     @Volatile
     private var supportsIncludeTrackers: Boolean = false
 
-    private val cachedTorrents = mutableMapOf<String, TorrentItem>()
-    private val cachedCategories = mutableMapOf<String, TorrentCategory>()
-    private val cachedTags = mutableSetOf<String>()
+    private val cachedTorrents = LinkedHashMap<String, TorrentItem>()
+    private var lastSnapshotTorrents: List<TorrentItem> = emptyList()
+    private var lastSnapshotMap: Map<String, TorrentItem> = emptyMap()
+    private val cachedCategories = LinkedHashMap<String, TorrentCategory>()
+    private var lastSnapshotCategories: List<TorrentCategory> = emptyList()
+    private val cachedTags = LinkedHashSet<String>()
+    private var lastSnapshotTags: List<String> = emptyList()
     private var cachedTransferState = ServerTransferState()
 
     private fun endpoint(path: String, baseURL: String): HttpUrl {
@@ -116,14 +133,66 @@ class QBittorrentClient(
         }
     }
 
-    private suspend fun performStreamingJsonCall(request: Request, timeoutSeconds: Double): StreamingJsonHttpResult {
+    private suspend fun <T> performStreamingCall(
+        request: Request,
+        connectTimeoutSeconds: Double,
+        readTimeoutSeconds: Double,
+        parser: (BufferedSource) -> T
+    ): StreamHttpResult<T> {
         return try {
-            httpClient.withTimeoutSeconds(timeoutSeconds).executeCallStreamingJson(request)
+            httpClient
+                .withStreamingTimeoutSeconds(connectTimeoutSeconds, readTimeoutSeconds)
+                .executeCallStreaming(request, parser)
         } catch (ce: CancellationException) {
             throw ce
+        } catch (me: MalformedMaindataJsonException) {
+            throw TorrentClientError.InvalidResponse("maindata JSON 解析失败: ${me.message}")
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
             throw TorrentClientError.NetworkError(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun resetSessionStateLocked(clearVersionInfo: Boolean = false) {
+        loginMutex.withLock {
+            sidCookie = null
+            authenticatedRoute = null
+            synchronized(syncControlLock) {
+                versionProbeDeferred?.cancel()
+                versionProbeDeferred = null
+                versionDetected = false
+                if (clearVersionInfo) {
+                    cachedVersion = ""
+                    cachedWebApiVersion = ""
+                    supportsIncludeTrackers = false
+                    usesV5PauseResume = false
+                }
+            }
+        }
+    }
+
+    override fun invalidateInFlightSync() {
+        synchronized(syncControlLock) {
+            inFlightNormalSync = null
+        }
+    }
+
+    override fun close() {
+        synchronized(syncControlLock) {
+            inFlightNormalSync?.cancel()
+            inFlightNormalSync = null
+            versionProbeDeferred?.cancel()
+            versionProbeDeferred = null
+            versionDetected = false
+        }
+        clientScope.cancel()
+    }
+
+    private fun invalidateVersionProbe() {
+        synchronized(syncControlLock) {
+            versionProbeDeferred?.cancel()
+            versionProbeDeferred = null
+            versionDetected = false
         }
     }
 
@@ -132,7 +201,10 @@ class QBittorrentClient(
      * Caller MUST hold [loginMutex]; this function must NEVER call back into
      * [sendAuthorizedOnCandidate] or re-acquire [loginMutex] to avoid non-reentrant deadlock.
      */
-    private suspend fun loginLocked(candidate: EndpointCandidate): String {
+    private suspend fun loginLocked(
+        candidate: EndpointCandidate,
+        launchVersionProbe: Boolean
+    ): String {
         val url = endpoint("/api/v2/auth/login", candidate.baseURL)
         val reqBuilder = Request.Builder()
             .url(url)
@@ -160,24 +232,29 @@ class QBittorrentClient(
         }
 
         val extractedSid = result.setCookies.firstNotNullOfOrNull { extractSID(it) } ?: ""
-        sidCookie = extractedSid
         authenticatedRoute = candidate.route
-        versionDetected = false
         router.markSuccess(candidate.route)
+        invalidateVersionProbe()
+        // Register & launch version probe BEFORE publishing sidCookie so concurrent callers
+        // of awaitVersionDetected() can never observe sidCookie != null with probe == null.
+        if (launchVersionProbe) {
+            triggerVersionDetectionAsync(candidate, extractedSid, forceRestart = true)
+        }
+        sidCookie = extractedSid
         return extractedSid
     }
 
     /**
-     * Acquires a valid SID under [loginMutex], releases it, and coordinates one-time
-     * version detection under a separate [versionDetectMutex] so concurrent requests
-     * observe consistent version/capabilities while never nesting [loginMutex].
+     * Acquires a valid SID under [loginMutex] and immediately releases callers (e.g. `sync/maindata`)
+     * without waiting for version endpoints. Launches parallel `app/version` + `app/webapiVersion`
+     * detection asynchronously on [Dispatchers.IO] so cold start takes 2 RTTs instead of 4.
      */
     private suspend fun ensureAuthenticated(
         candidate: EndpointCandidate,
-        forceReloginIfMatchingSid: String? = null
+        forceReloginIfMatchingSid: String? = null,
+        launchVersionProbe: Boolean = true
     ): String {
-        var didLogin = false
-        val resolvedSid = loginMutex.withLock {
+        return loginMutex.withLock {
             val current = sidCookie
             val needsLogin = if (forceReloginIfMatchingSid != null) {
                 current == null || current == forceReloginIfMatchingSid
@@ -185,28 +262,95 @@ class QBittorrentClient(
                 current == null || authenticatedRoute != candidate.route
             }
             if (needsLogin) {
-                didLogin = true
-                loginLocked(candidate)
+                loginLocked(candidate, launchVersionProbe = launchVersionProbe)
             } else {
-                current ?: ""
+                val existingSid = current ?: ""
+                if (launchVersionProbe && !versionDetected) {
+                    triggerVersionDetectionAsync(candidate, existingSid, forceRestart = false)
+                }
+                existingSid
             }
         }
-        if (didLogin || !versionDetected) {
-            versionDetectMutex.withLock {
-                if (!versionDetected) {
-                    try {
-                        detectVersion(candidate, resolvedSid)
-                        versionDetected = true
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        // Version detection failure after successful login is non-fatal
-                        versionDetected = true
+    }
+
+    private fun triggerVersionDetectionAsync(
+        candidate: EndpointCandidate,
+        sid: String,
+        forceRestart: Boolean
+    ): Deferred<Unit> {
+        val promoted = candidate.copy(timeout = router.effectiveTimeout(candidate))
+        val deferred: Deferred<Unit> = synchronized(syncControlLock) {
+            val existing = versionProbeDeferred
+            if (!forceRestart && existing != null &&
+                ((!existing.isCompleted && !existing.isCancelled) || versionDetected)
+            ) {
+                return@synchronized existing
+            }
+            if (forceRestart && existing != null && !existing.isCompleted && !existing.isCancelled) {
+                existing.cancel()
+            }
+            var selfRef: Deferred<Unit>? = null
+            val created: Deferred<Unit> = clientScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    detectVersionParallel(promoted, sid) {
+                        synchronized(syncControlLock) { versionProbeDeferred === selfRef }
                     }
+                    synchronized(syncControlLock) {
+                        if (versionProbeDeferred === selfRef) {
+                            versionDetected = true
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    // Never clobber versionDetected when cancelled by a newer session / testConnection
+                    throw ce
+                } catch (_: Throwable) {
+                    // Version detection failure after successful login is non-fatal,
+                    // but only commit if this probe is still the active one.
+                    synchronized(syncControlLock) {
+                        if (versionProbeDeferred === selfRef) {
+                            versionDetected = true
+                        }
+                    }
+                }
+                Unit
+            }
+            selfRef = created
+            versionProbeDeferred = created
+            created
+        }
+        deferred.start()
+        return deferred
+    }
+
+    private suspend fun awaitVersionDetected() {
+        if (versionDetected) return
+        if (sidCookie == null) {
+            ensureSessionInitialized()
+        }
+        if (versionDetected) return
+        var probe = synchronized(syncControlLock) { versionProbeDeferred }
+        if (probe == null || probe.isCancelled || (probe.isCompleted && !versionDetected)) {
+            val sid = sidCookie
+            if (sid != null) {
+                val candidate = router.currentCandidate(
+                    isCellularOnly = networkPath.isCellularOnly,
+                    pathGeneration = networkPath.pathGeneration,
+                    forceReprobe = false
+                )
+                probe = triggerVersionDetectionAsync(candidate, sid, forceRestart = false)
+            }
+        }
+        if (probe != null) {
+            probe.start()
+            if (!probe.isCompleted) {
+                try {
+                    probe.await()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
                 }
             }
         }
-        return resolvedSid
     }
 
     /** Executes an authorized HTTP call directly with an explicit [sid], never acquiring [loginMutex]. */
@@ -232,51 +376,72 @@ class QBittorrentClient(
             defaultCookie = defaultCookie,
             defaultReferer = candidate.baseURL
         )
-        return performCall(reqBuilder.build(), candidate.timeout)
+        return performCall(reqBuilder.build(), router.effectiveTimeout(candidate))
     }
 
-    private suspend fun detectVersion(candidate: EndpointCandidate, sid: String): String {
-        val verResult = executeAuthorizedRaw(
-            candidate = candidate,
-            sid = sid,
-            path = "/api/v2/app/version",
-            method = "GET",
-            body = null
-        )
-        if (verResult.code !in 200..299) {
-            throw TorrentClientError.ServerError(verResult.code, verResult.bodyBytes.toString(Charsets.UTF_8))
-        }
-        val ver = verResult.bodyBytes.toString(Charsets.UTF_8).trim()
-        cachedVersion = ver
-        val cleaned = ver.lowercase().replace("v", "")
-        val major = cleaned.split('.').firstOrNull()?.toIntOrNull()
-        if (major != null) {
-            usesV5PauseResume = major >= 5
-        }
-        cachedWebApiVersion = try {
-            val apiResult = executeAuthorizedRaw(
-                candidate = candidate,
-                sid = sid,
-                path = "/api/v2/app/webapiVersion",
-                method = "GET",
-                body = null
-            )
-            if (apiResult.code in 200..299) {
-                apiResult.bodyBytes.toString(Charsets.UTF_8).trim()
-            } else {
-                ""
+    private suspend fun detectVersionParallel(
+        candidate: EndpointCandidate,
+        sid: String,
+        shouldCommit: () -> Boolean = { true }
+    ): String =
+        coroutineScope {
+            val verDeferred = async(Dispatchers.IO) {
+                val verResult = executeAuthorizedRaw(
+                    candidate = candidate,
+                    sid = sid,
+                    path = "/api/v2/app/version",
+                    method = "GET",
+                    body = null
+                )
+                if (verResult.code !in 200..299) {
+                    throw TorrentClientError.ServerError(
+                        verResult.code,
+                        verResult.bodyBytes.toString(Charsets.UTF_8)
+                    )
+                }
+                verResult.bodyBytes.toString(Charsets.UTF_8).trim()
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            ""
+            val webApiDeferred = async(Dispatchers.IO) {
+                try {
+                    val apiResult = executeAuthorizedRaw(
+                        candidate = candidate,
+                        sid = sid,
+                        path = "/api/v2/app/webapiVersion",
+                        method = "GET",
+                        body = null
+                    )
+                    if (apiResult.code in 200..299) {
+                        apiResult.bodyBytes.toString(Charsets.UTF_8).trim()
+                    } else {
+                        ""
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    ""
+                }
+            }
+
+            val ver = verDeferred.await()
+            val webApi = webApiDeferred.await()
+            val cleaned = ver.lowercase().replace("v", "")
+            val major = cleaned.split('.').firstOrNull()?.toIntOrNull()
+            val includeTrackers = supportsIncludeTrackers(
+                appVersion = ver,
+                webApiVersion = webApi
+            )
+            synchronized(syncControlLock) {
+                if (shouldCommit()) {
+                    cachedVersion = ver
+                    if (major != null) {
+                        usesV5PauseResume = major >= 5
+                    }
+                    cachedWebApiVersion = webApi
+                    supportsIncludeTrackers = includeTrackers
+                }
+            }
+            ver
         }
-        supportsIncludeTrackers = supportsIncludeTrackers(
-            appVersion = cachedVersion,
-            webApiVersion = cachedWebApiVersion
-        )
-        return ver
-    }
 
     private suspend fun sendAuthorized(
         path: String,
@@ -310,8 +475,7 @@ class QBittorrentClient(
                 EndpointRouter.isFallbackEligible(error) &&
                 router.recordLocalFailure()
             ) {
-                sidCookie = null
-                authenticatedRoute = null
+                resetSessionStateLocked(clearVersionInfo = false)
                 AppLogger.shared.info("Route[${server.name}]", "内网地址不可达，已自动回退至公网/主地址")
                 sendAuthorized(
                     path = path,
@@ -327,14 +491,15 @@ class QBittorrentClient(
         }
     }
 
-    private suspend fun sendAuthorizedStreamingJson(
+    private suspend fun <T> sendAuthorizedStreaming(
         path: String,
         method: String = "GET",
         body: RequestBody? = null,
         retryOnAuthFailure: Boolean = true,
         forceReprobe: Boolean = false,
-        allowFallback: Boolean = true
-    ): JsonElement? {
+        allowFallback: Boolean = true,
+        parser: (BufferedSource) -> T
+    ): StreamHttpResult<T> {
         val candidate = router.currentCandidate(
             isCellularOnly = networkPath.isCellularOnly,
             pathGeneration = networkPath.pathGeneration,
@@ -342,15 +507,16 @@ class QBittorrentClient(
         )
 
         return try {
-            val json = sendAuthorizedStreamingJsonOnCandidate(
+            val result = sendAuthorizedStreamingOnCandidate(
                 candidate = candidate,
                 path = path,
                 method = method,
                 body = body,
-                retryOnAuthFailure = retryOnAuthFailure
+                retryOnAuthFailure = retryOnAuthFailure,
+                parser = parser
             )
             router.markSuccess(candidate.route)
-            json
+            result
         } catch (ce: CancellationException) {
             throw ce
         } catch (error: Throwable) {
@@ -359,16 +525,16 @@ class QBittorrentClient(
                 EndpointRouter.isFallbackEligible(error) &&
                 router.recordLocalFailure()
             ) {
-                sidCookie = null
-                authenticatedRoute = null
+                resetSessionStateLocked(clearVersionInfo = false)
                 AppLogger.shared.info("Route[${server.name}]", "内网地址不可达，已自动回退至公网/主地址")
-                sendAuthorizedStreamingJson(
+                sendAuthorizedStreaming(
                     path = path,
                     method = method,
                     body = body,
                     retryOnAuthFailure = retryOnAuthFailure,
                     forceReprobe = false,
-                    allowFallback = false
+                    allowFallback = false,
+                    parser = parser
                 )
             } else {
                 throw error
@@ -376,14 +542,19 @@ class QBittorrentClient(
         }
     }
 
-    private suspend fun sendAuthorizedStreamingJsonOnCandidate(
+    private suspend fun <T> sendAuthorizedStreamingOnCandidate(
         candidate: EndpointCandidate,
         path: String,
         method: String,
         body: RequestBody?,
-        retryOnAuthFailure: Boolean
-    ): JsonElement? {
+        retryOnAuthFailure: Boolean,
+        parser: (BufferedSource) -> T
+    ): StreamHttpResult<T> {
         val currentSid = ensureAuthenticated(candidate)
+        // Re-evaluate timeout after ensureAuthenticated: a successful LAN login marks
+        // router.localConfirmed = true, promoting sync/maindata to normalTimeout (15s)
+        // immediately instead of inheriting the 2.5s probe timeout.
+        val effectiveTimeout = router.effectiveTimeout(candidate)
         val url = endpoint(path, candidate.baseURL)
         val reqBuilder = Request.Builder().url(url)
         if (method == "POST") {
@@ -400,16 +571,22 @@ class QBittorrentClient(
             defaultReferer = candidate.baseURL
         )
 
-        val result = performStreamingJsonCall(reqBuilder.build(), candidate.timeout)
+        val result = performStreamingCall(
+            request = reqBuilder.build(),
+            connectTimeoutSeconds = effectiveTimeout,
+            readTimeoutSeconds = effectiveTimeout,
+            parser = parser
+        )
         if (result.code == 403) {
             if (retryOnAuthFailure) {
                 ensureAuthenticated(candidate, forceReloginIfMatchingSid = currentSid)
-                return sendAuthorizedStreamingJsonOnCandidate(
+                return sendAuthorizedStreamingOnCandidate(
                     candidate = candidate,
                     path = path,
                     method = method,
                     body = body,
-                    retryOnAuthFailure = false
+                    retryOnAuthFailure = false,
+                    parser = parser
                 )
             }
             if (result.errorBody.lowercase().contains("banned") || result.errorBody.contains("禁止")) {
@@ -420,7 +597,7 @@ class QBittorrentClient(
         if (result.code !in 200..299) {
             throw TorrentClientError.ServerError(result.code, result.errorBody)
         }
-        return result.json
+        return result
     }
 
     private suspend fun sendAuthorizedOnCandidate(
@@ -464,6 +641,7 @@ class QBittorrentClient(
 
     private suspend fun postForm(path: String, params: List<Pair<String, String>>) {
         sendAuthorized(path = path, method = "POST", body = formBody(params))
+        invalidateInFlightSync()
     }
 
     private suspend fun postWithFallback(
@@ -482,25 +660,24 @@ class QBittorrentClient(
         }
     }
 
-    override suspend fun testConnection(): String {
-        rid = 0
-        sidCookie = null
-        authenticatedRoute = null
-        cachedVersion = ""
-        cachedWebApiVersion = ""
-        versionDetected = false
-        supportsIncludeTrackers = false
+    override suspend fun testConnection(): String = withContext(Dispatchers.IO) {
+        synchronized(stateLock) {
+            rid = 0
+        }
+        invalidateInFlightSync()
+        resetSessionStateLocked(clearVersionInfo = true)
         val candidate = router.currentCandidate(
             isCellularOnly = networkPath.isCellularOnly,
             pathGeneration = networkPath.pathGeneration,
             forceReprobe = true
         )
-        return try {
-            val sid = ensureAuthenticated(candidate)
-            if (cachedVersion.isEmpty()) {
-                detectVersion(candidate, sid)
-            } else {
-                cachedVersion
+        try {
+            val sid = ensureAuthenticated(candidate, launchVersionProbe = false)
+            val promoted = candidate.copy(timeout = router.effectiveTimeout(candidate))
+            detectVersionParallel(promoted, sid).also {
+                synchronized(syncControlLock) {
+                    versionDetected = true
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -509,18 +686,18 @@ class QBittorrentClient(
                 EndpointRouter.isFallbackEligible(error) &&
                 router.recordLocalFailure()
             ) {
-                sidCookie = null
-                authenticatedRoute = null
+                resetSessionStateLocked(clearVersionInfo = false)
                 val fallback = router.currentCandidate(
                     isCellularOnly = networkPath.isCellularOnly,
                     pathGeneration = networkPath.pathGeneration,
                     forceReprobe = false
                 )
-                val sid = ensureAuthenticated(fallback)
-                if (cachedVersion.isEmpty()) {
-                    detectVersion(fallback, sid)
-                } else {
-                    cachedVersion
+                val sid = ensureAuthenticated(fallback, launchVersionProbe = false)
+                val promoted = fallback.copy(timeout = router.effectiveTimeout(fallback))
+                detectVersionParallel(promoted, sid).also {
+                    synchronized(syncControlLock) {
+                        versionDetected = true
+                    }
                 }
             } else {
                 throw error
@@ -530,87 +707,347 @@ class QBittorrentClient(
 
     override suspend fun syncMaindata(reset: Boolean): SyncDeltaResult {
         if (reset) {
-            synchronized(stateLock) {
-                rid = 0
-                cachedTorrents.clear()
-                cachedCategories.clear()
-                cachedTags.clear()
-                cachedTransferState = ServerTransferState()
+            return withContext(Dispatchers.IO) {
+                syncExecutionMutex.withLock {
+                    executeSyncMaindataLocked(reset = true)
+                }
             }
         }
-        val currentRid = rid
-        val root = (sendAuthorizedStreamingJson(
-            path = "/api/v2/sync/maindata?rid=$currentRid",
-            method = "GET",
-            forceReprobe = reset
-        ) as? JsonObject) ?: throw TorrentClientError.InvalidResponse("maindata JSON 解析失败")
 
-        return synchronized(stateLock) {
-            val nextRid = root.intOpt("rid") ?: rid
-            rid = nextRid
-            val fullUpdate = root.boolOpt("full_update") ?: (nextRid == 1)
-
-            if (fullUpdate) {
-                cachedTorrents.clear()
-                cachedCategories.clear()
-                cachedTags.clear()
+        // Per-server singleflight deduplication for concurrent non-reset syncMaindata calls.
+        // Executes on clientScope (Dispatchers.IO) so one caller cancelling does not abort
+        // an in-flight request and desynchronize qBittorrent's server-side rid.
+        val deferred: Deferred<SyncDeltaResult> = synchronized(syncControlLock) {
+            val existing = inFlightNormalSync
+            // Check !isCompleted && !isCancelled (NOT isActive) so a LAZY deferred in the
+            // brief New state prior to start() is strictly coalesced with concurrent callers.
+            if (existing != null && !existing.isCompleted && !existing.isCancelled) {
+                existing
+            } else {
+                var selfRef: Deferred<SyncDeltaResult>? = null
+                val created = clientScope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        syncExecutionMutex.withLock {
+                            executeSyncMaindataLocked(reset = false)
+                        }
+                    } finally {
+                        synchronized(syncControlLock) {
+                            if (inFlightNormalSync === selfRef) {
+                                inFlightNormalSync = null
+                            }
+                        }
+                    }
+                }
+                selfRef = created
+                inFlightNormalSync = created
+                created
             }
+        }
+        deferred.start()
+        return deferred.await()
+    }
 
-            root.obj("torrents")?.forEach { (hash, elem) ->
-                val dict = elem as? JsonObject ?: return@forEach
-                val existing = cachedTorrents[hash]
-                cachedTorrents[hash] = if (fullUpdate || existing == null) {
-                    parseTorrentDict(hash = hash, dict = dict, serverID = server.id)
-                } else {
-                    mergeDeltaTorrent(existing = existing, hash = hash, rawDict = dict, serverID = server.id)
+    private suspend fun executeSyncMaindataLocked(reset: Boolean): SyncDeltaResult =
+        withContext(Dispatchers.IO) {
+            val totalStartNs = System.nanoTime()
+            if (reset) {
+                synchronized(stateLock) {
+                    rid = 0
+                    cachedTorrents.clear()
+                    lastSnapshotTorrents = emptyList()
+                    lastSnapshotMap = emptyMap()
+                    cachedCategories.clear()
+                    lastSnapshotCategories = emptyList()
+                    cachedTags.clear()
+                    lastSnapshotTags = emptyList()
+                    cachedTransferState = ServerTransferState()
                 }
             }
 
-            val removedHashes = root.strList("torrents_removed")
-            for (h in removedHashes) {
-                cachedTorrents.remove(h)
+            val currentRid = synchronized(stateLock) { rid }
+            val streamResult = try {
+                sendAuthorizedStreaming(
+                    path = "/api/v2/sync/maindata?rid=$currentRid",
+                    method = "GET",
+                    forceReprobe = reset,
+                    parser = { source ->
+                        QBittorrentMaindataStreamParser.parseMaindata(
+                            source = source,
+                            serverID = server.id,
+                            existingTorrents = cachedTorrents,
+                            existingCategories = cachedCategories,
+                            existingTransferState = cachedTransferState,
+                            expectReset = reset || currentRid == 0
+                        )
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Throwable) {
+                // Packet-loss safety (qB < 5.3.0): reset rid=0 when an incremental request fails
+                // so the next sync recovers cleanly, while keeping cachedTorrents to avoid UI flash.
+                if (currentRid > 0) {
+                    synchronized(stateLock) {
+                        if (rid == currentRid) {
+                            rid = 0
+                        }
+                    }
+                }
+                throw error
             }
 
-            root.obj("categories")?.forEach { (name, elem) ->
-                val cdict = elem as? JsonObject ?: return@forEach
-                cachedCategories[name] = TorrentCategory(
-                    name = name,
-                    savePath = cdict.str("savePath") ?: ""
+            val parsed = streamResult.value
+                ?: throw TorrentClientError.InvalidResponse("maindata JSON 解析失败")
+
+            // Bounded grace join for the parallel cold-start version probe:
+            // on real networks maindata >= app/version RTT (0ms wait); on fast localhost mocks
+            // waits ~1-2ms so initial version is populated cleanly without dangling requests.
+            val probe = synchronized(syncControlLock) { versionProbeDeferred }
+            if (probe != null && !probe.isCompleted) {
+                probe.start()
+                withTimeoutOrNull(VERSION_PROBE_SYNC_GRACE_MS) {
+                    probe.await()
+                }
+            }
+
+            val mergeStartNs = System.nanoTime()
+            val result = synchronized(stateLock) {
+                val nextRid = parsed.rid ?: rid
+                val fullUpdate = parsed.fullUpdate ?: (nextRid == 1)
+
+                if (!fullUpdate && parsed.incompleteNewHashes.isNotEmpty()) {
+                    rid = 0
+                    TorrDeckPerfLog.i(
+                        "sync_rid_self_heal incompleteNew=${parsed.incompleteNewHashes.size}"
+                    )
+                } else {
+                    rid = nextRid
+                }
+
+                val torrentsChanged: Boolean
+                if (fullUpdate) {
+                    cachedTorrents.clear()
+                    cachedTorrents.putAll(parsed.torrents)
+                    for (h in parsed.removedHashes) {
+                        cachedTorrents.remove(h)
+                    }
+                    torrentsChanged = true
+                } else {
+                    var mutated = false
+                    for ((h, item) in parsed.torrents) {
+                        val prev = cachedTorrents[h]
+                        if (prev !== item) {
+                            cachedTorrents[h] = item
+                            mutated = true
+                        }
+                    }
+                    for (h in parsed.removedHashes) {
+                        if (cachedTorrents.remove(h) != null) {
+                            mutated = true
+                        }
+                    }
+                    torrentsChanged = mutated
+                }
+
+                if (torrentsChanged || (lastSnapshotTorrents.isEmpty() && cachedTorrents.isNotEmpty())) {
+                    val list = if (cachedTorrents.isEmpty()) {
+                        emptyList()
+                    } else {
+                        ArrayList<TorrentItem>(cachedTorrents.values)
+                    }
+                    lastSnapshotTorrents = list
+                    lastSnapshotMap = if (list.isEmpty()) emptyMap() else LazyTorrentHashMapView(list)
+                }
+
+                var catsChanged = fullUpdate
+                if (fullUpdate) {
+                    cachedCategories.clear()
+                }
+                for ((name, cat) in parsed.categories) {
+                    if (cachedCategories[name] != cat) {
+                        cachedCategories[name] = cat
+                        catsChanged = true
+                    }
+                }
+                for (c in parsed.categoriesRemoved) {
+                    if (cachedCategories.remove(c) != null) {
+                        catsChanged = true
+                    }
+                }
+                if (catsChanged) {
+                    lastSnapshotCategories = if (cachedCategories.isEmpty()) {
+                        emptyList()
+                    } else {
+                        cachedCategories.values.sortedBy { it.name }
+                    }
+                }
+
+                var tagsChanged = fullUpdate
+                if (fullUpdate) {
+                    cachedTags.clear()
+                }
+                for (t in parsed.tagsAdded) {
+                    if (cachedTags.add(t)) {
+                        tagsChanged = true
+                    }
+                }
+                for (t in parsed.tagsRemoved) {
+                    if (cachedTags.remove(t)) {
+                        tagsChanged = true
+                    }
+                }
+                if (tagsChanged) {
+                    lastSnapshotTags = if (cachedTags.isEmpty()) emptyList() else cachedTags.sorted()
+                }
+
+                parsed.serverState?.let { state ->
+                    cachedTransferState = state
+                }
+
+                val mergeMs = (System.nanoTime() - mergeStartNs) / 1_000_000L
+                val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+                val metrics = SyncPerfMetrics(
+                    httpMs = streamResult.httpMs,
+                    parseMs = streamResult.parseMs,
+                    mergeMs = mergeMs,
+                    totalMs = totalMs,
+                    payloadBytes = streamResult.payloadBytes,
+                    rid = nextRid,
+                    isFullUpdate = fullUpdate,
+                    torrentCount = lastSnapshotTorrents.size
+                )
+
+                SyncDeltaResult(
+                    fullUpdate = fullUpdate,
+                    rid = nextRid,
+                    version = cachedVersion,
+                    torrents = lastSnapshotTorrents,
+                    removedHashes = parsed.removedHashes,
+                    updatedTorrents = lastSnapshotMap,
+                    categories = lastSnapshotCategories,
+                    categoriesRemoved = parsed.categoriesRemoved,
+                    tags = lastSnapshotTags,
+                    tagsRemoved = parsed.tagsRemoved,
+                    transferState = cachedTransferState,
+                    activeRoute = router.activeRoute,
+                    torrentsChanged = torrentsChanged,
+                    perfMetrics = metrics
                 )
             }
-            val categoriesRemoved = root.strList("categories_removed")
-            for (c in categoriesRemoved) {
-                cachedCategories.remove(c)
+
+            result.perfMetrics?.let { m ->
+                TorrDeckPerfLog.i(
+                    "sync_maindata rid=${m.rid} full=${m.isFullUpdate} " +
+                        "torrents=${m.torrentCount} changed=${result.torrentsChanged} " +
+                        "bytes=${m.payloadBytes} httpMs=${m.httpMs} " +
+                        "parseMs=${m.parseMs} mergeMs=${m.mergeMs} totalMs=${m.totalMs}"
+                )
+            }
+            result
+        }
+
+    /**
+     * Lightweight widget sync using `/api/v2/transfer/info` + streaming `/api/v2/torrents/info`
+     * (reading only the 6 fields needed for widget aggregates). Avoids touching `/api/v2/sync/maindata`
+     * and contending with main-session `rid` state. Falls back to [syncMaindata] only on 404.
+     */
+    override suspend fun syncForWidget(): SyncDeltaResult = withContext(Dispatchers.IO) {
+        val totalStartNs = System.nanoTime()
+        try {
+            ensureSessionInitialized(forceReprobe = true)
+            val (transferResult, torrentsResult, useAltSpeedLimits) = coroutineScope {
+                val transferDeferred = async(Dispatchers.IO) {
+                    sendAuthorizedStreaming(
+                        path = "/api/v2/transfer/info",
+                        method = "GET",
+                        forceReprobe = false,
+                        parser = { source -> QBittorrentMaindataStreamParser.parseWidgetTransferInfo(source) }
+                    )
+                }
+                val torrentsDeferred = async(Dispatchers.IO) {
+                    sendAuthorizedStreaming(
+                        path = "/api/v2/torrents/info",
+                        method = "GET",
+                        forceReprobe = false,
+                        parser = { source ->
+                            QBittorrentMaindataStreamParser.parseWidgetTorrentsInfo(source, server.id)
+                        }
+                    )
+                }
+                val altDeferred = async(Dispatchers.IO) {
+                    try {
+                        val data = sendAuthorized(
+                            path = "/api/v2/transfer/speedLimitsMode",
+                            method = "GET",
+                            allowFallback = false
+                        )
+                        data.toString(Charsets.UTF_8).trim() == "1"
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                Triple(transferDeferred.await(), torrentsDeferred.await(), altDeferred.await())
             }
 
-            val newTags = root.strList("tags")
-            cachedTags.addAll(newTags)
-            val tagsRemoved = root.strList("tags_removed")
-            cachedTags.removeAll(tagsRemoved.toSet())
-
-            root.obj("server_state")?.let { stateDict ->
-                cachedTransferState = mergeServerState(cachedTransferState, stateDict)
+            val probe = synchronized(syncControlLock) { versionProbeDeferred }
+            if (probe != null && !probe.isCompleted) {
+                probe.start()
+                withTimeoutOrNull(VERSION_PROBE_SYNC_GRACE_MS) {
+                    probe.await()
+                }
             }
 
-            val snapshotTorrents = cachedTorrents.values.toList()
-            val snapshotMap = cachedTorrents.toMap()
-            val snapshotCategories = cachedCategories.values.sortedBy { it.name }
-            val snapshotTags = cachedTags.sorted()
-
-            SyncDeltaResult(
-                fullUpdate = fullUpdate,
-                rid = nextRid,
-                version = cachedVersion,
-                torrents = snapshotTorrents,
-                removedHashes = removedHashes,
-                updatedTorrents = snapshotMap,
-                categories = snapshotCategories,
-                categoriesRemoved = categoriesRemoved,
-                tags = snapshotTags,
-                tagsRemoved = tagsRemoved,
-                transferState = cachedTransferState,
-                activeRoute = router.activeRoute
+            val baseTransfer = transferResult.value ?: ServerTransferState()
+            val cachedFreeSpace = synchronized(stateLock) { cachedTransferState.freeSpaceOnDisk }
+            val resolvedFreeSpace = if (baseTransfer.freeSpaceOnDisk > 0L) {
+                baseTransfer.freeSpaceOnDisk
+            } else {
+                max(0L, cachedFreeSpace)
+            }
+            val transfer = baseTransfer.copy(
+                freeSpaceOnDisk = resolvedFreeSpace,
+                useAltSpeedLimits = useAltSpeedLimits
             )
+            val items = torrentsResult.value ?: emptyList()
+            val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+            val metrics = SyncPerfMetrics(
+                httpMs = transferResult.httpMs + torrentsResult.httpMs,
+                parseMs = transferResult.parseMs + torrentsResult.parseMs,
+                mergeMs = 0L,
+                totalMs = totalMs,
+                payloadBytes = transferResult.payloadBytes + torrentsResult.payloadBytes,
+                rid = 0,
+                isFullUpdate = true,
+                torrentCount = items.size
+            )
+            TorrDeckPerfLog.i(
+                "sync_widget torrents=${items.size} bytes=${metrics.payloadBytes} " +
+                    "httpMs=${metrics.httpMs} parseMs=${metrics.parseMs} totalMs=${metrics.totalMs}"
+            )
+            SyncDeltaResult(
+                fullUpdate = true,
+                rid = 0,
+                version = cachedVersion,
+                torrents = items,
+                removedHashes = emptyList(),
+                updatedTorrents = emptyMap(),
+                categories = emptyList(),
+                categoriesRemoved = emptyList(),
+                tags = emptyList(),
+                tagsRemoved = emptyList(),
+                transferState = transfer,
+                activeRoute = router.activeRoute,
+                torrentsChanged = true,
+                perfMetrics = metrics
+            )
+        } catch (e: TorrentClientError.ServerError) {
+            if (e.code == 404) {
+                syncMaindata(reset = true)
+            } else {
+                throw e
+            }
         }
     }
 
@@ -633,6 +1070,7 @@ class QBittorrentClient(
             multipart.addFormDataPart("tags", request.tags.joinToString(","))
         }
         if (request.startPaused) {
+            awaitVersionDetected()
             if (usesV5PauseResume) {
                 multipart.addFormDataPart("stopped", "true")
             }
@@ -675,6 +1113,7 @@ class QBittorrentClient(
         if (str == "Fails.") {
             throw TorrentClientError.ServerError(400, "添加种子被服务器拒绝")
         }
+        invalidateInFlightSync()
     }
 
     private fun hashesString(torrents: List<TorrentItem>): String =
@@ -682,6 +1121,7 @@ class QBittorrentClient(
 
     override suspend fun startTorrents(torrents: List<TorrentItem>) {
         if (torrents.isEmpty()) return
+        awaitVersionDetected()
         val params = listOf("hashes" to hashesString(torrents))
         if (usesV5PauseResume) {
             postWithFallback("/api/v2/torrents/start", "/api/v2/torrents/resume", params)
@@ -692,6 +1132,7 @@ class QBittorrentClient(
 
     override suspend fun pauseTorrents(torrents: List<TorrentItem>) {
         if (torrents.isEmpty()) return
+        awaitVersionDetected()
         val params = listOf("hashes" to hashesString(torrents))
         if (usesV5PauseResume) {
             postWithFallback("/api/v2/torrents/stop", "/api/v2/torrents/pause", params)
@@ -861,23 +1302,21 @@ class QBittorrentClient(
     }
 
     override suspend fun supportsBatchTrackers(): Boolean {
-        if (sidCookie == null) {
-            try {
-                ensureSessionInitialized()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            }
+        try {
+            awaitVersionDetected()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
         }
         return supportsIncludeTrackers
     }
 
-    private suspend fun ensureSessionInitialized() {
+    private suspend fun ensureSessionInitialized(forceReprobe: Boolean = false) {
         if (sidCookie != null) return
         val candidate = router.currentCandidate(
             isCellularOnly = networkPath.isCellularOnly,
             pathGeneration = networkPath.pathGeneration,
-            forceReprobe = false
+            forceReprobe = forceReprobe
         )
         try {
             ensureAuthenticated(candidate)
@@ -914,29 +1353,13 @@ class QBittorrentClient(
         return parseTrackersArray(arr)
     }
 
-    private data class TrackersInfoChunkResult(
-        val byHash: Map<String, List<TorrentTracker>>,
-        val sawTrackersField: Boolean,
-        val count: Int
-    )
-
-    private suspend fun fetchTrackersInfoChunk(path: String): TrackersInfoChunkResult {
-        val arr = (sendAuthorizedStreamingJson(path = path, method = "GET") as? JsonArray)
-            ?: throw TorrentClientError.InvalidResponse("torrents/info JSON 解析失败")
-
-        val byHash = HashMap<String, List<TorrentTracker>>(arr.size)
-        var sawTrackersField = false
-        for (elem in arr) {
-            val item = elem as? JsonObject ?: continue
-            val hash = item.str("hash") ?: continue
-            if (hash.isEmpty()) continue
-            val rawTrackers = item["trackers"] as? JsonArray
-            if (rawTrackers != null) {
-                sawTrackersField = true
-                byHash[hash] = parseTrackersArray(rawTrackers)
-            }
-        }
-        return TrackersInfoChunkResult(byHash = byHash, sawTrackersField = sawTrackersField, count = arr.size)
+    private suspend fun fetchTrackersInfoChunk(path: String): ParsedTorrentsInfoTrackers {
+        val result = sendAuthorizedStreaming(
+            path = path,
+            method = "GET",
+            parser = { source -> QBittorrentMaindataStreamParser.parseTorrentsInfoTrackers(source) }
+        )
+        return result.value ?: throw TorrentClientError.InvalidResponse("torrents/info JSON 解析失败")
     }
 
     private suspend fun fetchTrackersViaInfo(
@@ -1037,9 +1460,7 @@ class QBittorrentClient(
         val total = torrents.size
         if (total == 0) return emptyMap()
 
-        if (sidCookie == null) {
-            ensureSessionInitialized()
-        }
+        awaitVersionDetected()
 
         if (supportsIncludeTrackers) {
             try {
@@ -1518,7 +1939,11 @@ class QBittorrentClient(
                 upLimit = rawDict.longOpt("up_limit") ?: existing.upLimit,
                 ratioLimit = rawDict.doubleOpt("ratio_limit") ?: existing.ratioLimit,
                 seedingTimeLimit = rawDict.longOpt("seeding_time_limit") ?: existing.seedingTimeLimit,
-                magnetUri = rawDict.str("magnet_uri") ?: existing.magnetUri
+                magnetUri = rawDict.str("magnet_uri") ?: existing.magnetUri,
+                comment = rawDict.str("comment") ?: existing.comment,
+                hasTrackerWarning = rawDict.boolOpt("has_tracker_warning") ?: existing.hasTrackerWarning,
+                hasTrackerError = rawDict.boolOpt("has_tracker_error") ?: existing.hasTrackerError,
+                hasOtherAnnounceError = rawDict.boolOpt("has_other_announce_error") ?: existing.hasOtherAnnounceError
             )
         }
 
@@ -1529,7 +1954,7 @@ class QBittorrentClient(
         ): TorrentItem {
             val rawState = dict.str("state") ?: "unknown"
             val tagsRaw = dict.str("tags") ?: ""
-            val parsedTags = tagsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val parsedTags = QBittorrentMaindataStreamParser.parseTagsString(tagsRaw)
             val trackerUrl = dict.str("tracker") ?: ""
             val size = dict.longVal("size")
             val totalSize = max(dict.longVal("total_size"), size)
@@ -1582,8 +2007,43 @@ class QBittorrentClient(
                 magnetUri = dict.str("magnet_uri") ?: "",
                 comment = dict.str("comment") ?: "",
                 errorString = "",
-                trackerDomain = TorrentItem.extractTrackerDomain(trackerUrl)
+                trackerDomain = TorrentItem.extractTrackerDomain(trackerUrl),
+                hasTrackerWarning = dict.boolVal("has_tracker_warning"),
+                hasTrackerError = dict.boolVal("has_tracker_error"),
+                hasOtherAnnounceError = dict.boolVal("has_other_announce_error")
             )
         }
+
+        private const val VERSION_PROBE_SYNC_GRACE_MS = 150L
+    }
+
+    /**
+     * Lazy snapshot-isolated map view backed by an immutable [List] of [TorrentItem].
+     * Avoids allocating a full `HashMap` copy on every sync when callers (such as `AppState`)
+     * only read `SyncDeltaResult.torrents`, while remaining 100% compatible with tests or
+     * consumers reading `SyncDeltaResult.updatedTorrents`.
+     */
+    private class LazyTorrentHashMapView(
+        private val items: List<TorrentItem>
+    ) : Map<String, TorrentItem> {
+        private val backing: Map<String, TorrentItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            HashMap<String, TorrentItem>(items.size * 4 / 3 + 1).apply {
+                for (item in items) {
+                    put(item.hash, item)
+                }
+            }
+        }
+
+        override val entries: Set<Map.Entry<String, TorrentItem>> get() = backing.entries
+        override val keys: Set<String> get() = backing.keys
+        override val size: Int get() = items.size
+        override val values: Collection<TorrentItem> get() = backing.values
+        override fun containsKey(key: String): Boolean = backing.containsKey(key)
+        override fun containsValue(value: TorrentItem): Boolean = backing.containsValue(value)
+        override fun get(key: String): TorrentItem? = backing[key]
+        override fun isEmpty(): Boolean = items.isEmpty()
+        override fun equals(other: Any?): Boolean = backing == other
+        override fun hashCode(): Int = backing.hashCode()
+        override fun toString(): String = backing.toString()
     }
 }

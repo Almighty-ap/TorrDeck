@@ -43,6 +43,7 @@ import io.github.almightymutsum1.torrdeck.core.security.InMemoryCredentialStore
 import io.github.almightymutsum1.torrdeck.core.security.InMemoryKeyValueStorage
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.security.WidgetDataStore
+import io.github.almightymutsum1.torrdeck.ui.screens.torrents.formatRatioLabel
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1153,5 +1154,159 @@ class EngineTests {
 
         sm.begin(at = 170.0, isRowOpened = false, hasAnyOpenSwipe = false, isListScrolling = false, isMultiSelectMode = false)
         assertEquals(TorrentRowGestureStateMachine.EndAction.OpenDetail, sm.end(dx = 0.0, dy = 0.0, predictedDx = 0.0, at = 170.08))
+    }
+
+    @Test
+    fun testComputeFilterFacetsMatchesFacetPoolAcrossAllDimensions() {
+        val sid = newUuidString()
+        val pool = listOf(
+            makeTorrent(serverID = sid, hash = "h1", name = "A.mkv", size = 500L * 1024 * 1024, state = TorrentUnifiedState.DOWNLOADING, category = "Movies", tags = listOf("4K", "HDR"), tracker = "https://a.org/ann", savePath = "/dl/movies"),
+            makeTorrent(serverID = sid, hash = "h2", name = "B.mkv", size = 200L * 1024 * 1024, state = TorrentUnifiedState.UPLOADING, category = "", tags = emptyList(), tracker = "https://b.org/ann", savePath = "/dl/other"),
+            makeTorrent(serverID = sid, hash = "h3", name = "C.mkv", size = 900L * 1024 * 1024, state = TorrentUnifiedState.ERROR, category = "Movies", tags = listOf("4K"), tracker = "https://a.org/ann", savePath = "/dl/movies")
+        )
+        val filter = TorrentFilterState(
+            selectedCategories = setOf("Movies"),
+            selectedTags = setOf("4K"),
+            minSizeMB = 100.0
+        )
+
+        val crossFacets = TorrentEngine.computeFilterFacets(pool, filter, crossCalculation = true)
+        assertEquals(1, crossFacets.issueMatchCount)
+        assertEquals(mapOf("downloading" to 1, "error" to 1), crossFacets.stateFacets.associate { it.key to it.count })
+        assertEquals(mapOf("a.org" to 2), crossFacets.trackerFacets.associate { it.key to it.count })
+        assertEquals(mapOf("Movies" to 2), crossFacets.categoryFacets.associate { it.key to it.count })
+        assertEquals(mapOf("4K" to 2, "HDR" to 1), crossFacets.tagFacets.associate { it.key to it.count })
+        assertEquals(mapOf("/dl/movies" to 2), crossFacets.savePathFacets.associate { it.key to it.count })
+
+        val nonCross = TorrentEngine.computeFilterFacets(pool, filter, crossCalculation = false)
+        assertEquals(3, nonCross.stateFacets.sumOf { it.count })
+        assertTrue(nonCross.categoryFacets.any { it.key == "未分类" && it.count == 1 })
+        assertTrue(nonCross.tagFacets.any { it.key == "无标签" && it.count == 1 })
+    }
+
+    @Test
+    fun testTrackerDiagnosticsSuspectedAnomalyHandlesSanitizedSwrAndInlineIssueFlags() {
+        val sid = newUuidString()
+        // Sanitized SWR snapshot: tracker="" (stripped to protect passkey) but trackerDomain preserved!
+        val healthySwr = makeTorrent(
+            serverID = sid,
+            hash = "swr_ok",
+            name = "HealthySwr",
+            state = TorrentUnifiedState.UPLOADING,
+            tracker = ""
+        ).copy(trackerDomain = "tracker1.example.org", trackersCount = 2)
+        assertFalse(
+            "Sanitized SWR torrent with preserved trackerDomain must NOT be flagged as red",
+            TrackerDiagnosticsEngine.isSuspectedAnomaly(healthySwr)
+        )
+
+        // Live/SWR qB red torrent: tracker="" AND trackerDomain="无 Tracker" with trackersCount > 0
+        val redNoDomain = makeTorrent(
+            serverID = sid,
+            hash = "qb_red",
+            name = "RedSeed",
+            state = TorrentUnifiedState.STALLED_UP,
+            tracker = ""
+        ).copy(trackerDomain = "无 Tracker", trackersCount = 2)
+        assertTrue(TrackerDiagnosticsEngine.isSuspectedAnomaly(redNoDomain))
+
+        // qB 5.2+ inline tracker issue flag catches active torrent even when trackerDomain is preserved
+        val inlineErr = healthySwr.copy(hash = "inline_err", id = "$sid::inline_err", hasTrackerError = true)
+        assertTrue(TrackerDiagnosticsEngine.isSuspectedAnomaly(inlineErr))
+
+        // Paused torrent with stale inline warning should not trigger red count
+        val pausedWarn = healthySwr.copy(
+            hash = "paused_warn",
+            id = "$sid::paused_warn",
+            state = TorrentUnifiedState.PAUSED_UP,
+            hasTrackerWarning = true
+        )
+        assertFalse(TrackerDiagnosticsEngine.isSuspectedAnomaly(pausedWarn))
+    }
+
+    @Test
+    fun testComputeFilterFacetsPreservesDeterministicInsertionOrderOnTie() {
+        val sid = newUuidString()
+        val categories = listOf("Zebra", "Alpha", "Middle", "Beta", "Gamma", "Delta")
+        val pool = categories.mapIndexed { idx, cat ->
+            makeTorrent(
+                serverID = sid,
+                hash = "tie_$idx",
+                name = "Item_$idx",
+                state = TorrentUnifiedState.UPLOADING,
+                category = cat,
+                tracker = "https://site$idx.example.org/announce",
+                savePath = "/dl/p$idx"
+            )
+        }
+        val facets = TorrentEngine.computeFilterFacets(pool, TorrentFilterState(), crossCalculation = false)
+        assertEquals(categories, facets.categoryFacets.map { it.key })
+        assertEquals(
+            categories.indices.map { "site$it.example.org" },
+            facets.trackerFacets.map { it.key }
+        )
+        assertEquals(
+            categories.indices.map { "/dl/p$it" },
+            facets.savePathFacets.map { it.key }
+        )
+    }
+
+    @Test
+    fun testWidgetSnapshotBuilderPreservesPreviousFreeSpaceOnZeroReport() {
+        val srv1 = ServerConfig.create(id = "s1", name = "QB1", url = "https://s1.example.com")
+        val srv2 = ServerConfig.create(id = "s2", name = "QB2", url = "https://s2.example.com")
+        val prev = WidgetSnapshotBuilder.buildSnapshot(
+            servers = listOf(srv1, srv2),
+            torrentsByServer = emptyMap(),
+            transferStateByServer = mapOf(
+                srv1.id to ServerTransferState(freeSpaceOnDisk = 500_000_000_000L),
+                srv2.id to ServerTransferState(freeSpaceOnDisk = 300_000_000_000L)
+            ),
+            connectionStates = mapOf(
+                srv1.id to ServerConnectionState.Connected("v5.2.0"),
+                srv2.id to ServerConnectionState.Connected("v5.2.0")
+            ),
+            accentHex = "#0A84FF"
+        )
+
+        // Headless widget refresh reports freeSpaceOnDisk=0L for connected srv1 and offline for srv2
+        val updated = WidgetSnapshotBuilder.buildSnapshot(
+            servers = listOf(srv1, srv2),
+            torrentsByServer = emptyMap(),
+            transferStateByServer = mapOf(
+                srv1.id to ServerTransferState(dlInfoSpeed = 1024L, freeSpaceOnDisk = 0L),
+                srv2.id to ServerTransferState(freeSpaceOnDisk = 0L)
+            ),
+            connectionStates = mapOf(
+                srv1.id to ServerConnectionState.Connected("v5.2.0"),
+                srv2.id to ServerConnectionState.Error("Offline")
+            ),
+            accentHex = "#0A84FF",
+            previousSnapshot = prev
+        )
+
+        assertEquals(500_000_000_000L, updated.servers.first { it.id == srv1.id }.freeSpaceOnDisk)
+        assertEquals(0L, updated.servers.first { it.id == srv2.id }.freeSpaceOnDisk)
+        assertEquals(500_000_000_000L, updated.totalFreeSpaceOnDisk)
+    }
+
+    @Test
+    fun testFormatRatioLabelHandlesLongMinValueAndExtremeBoundaries() {
+        assertEquals("R: 0.00", formatRatioLabel(0.0))
+        assertEquals("R: 1.75", formatRatioLabel(1.75))
+        assertEquals("R: -0.05", formatRatioLabel(-0.05))
+        assertEquals("R: 0.05", formatRatioLabel(0.05))
+
+        val hugeNeg = formatRatioLabel(-9.223372036854776e16)
+        assertFalse("Must not produce double negative sign: $hugeNeg", hugeNeg.contains("--"))
+        assertFalse("Must not produce negative fractional digits: $hugeNeg", hugeNeg.contains(".-"))
+        assertTrue(hugeNeg.startsWith("R: -"))
+
+        val extremeNeg = formatRatioLabel(-1e20)
+        assertFalse("Must not overflow on -1e20: $extremeNeg", extremeNeg.contains("--"))
+        val extremePos = formatRatioLabel(1e20)
+        assertTrue("Must format +1e20 without Long.MAX_VALUE clamp: $extremePos", extremePos.startsWith("R: 100000000000000000000"))
+
+        assertEquals("R: NaN", formatRatioLabel(Double.NaN))
     }
 }

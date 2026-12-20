@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,13 +116,15 @@ fun TorrentsDashboardScreen(
         }
     }
 
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress) {
-            if (openedSwipeTorrentID != null) {
-                openedSwipeTorrentID = null
-            }
-            if (appState.isTorrentSearchExpanded) {
-                keyboardController?.hide()
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling) {
+                if (openedSwipeTorrentID != null) {
+                    openedSwipeTorrentID = null
+                }
+                if (appState.isTorrentSearchExpanded) {
+                    keyboardController?.hide()
+                }
             }
         }
     }
@@ -136,167 +139,23 @@ fun TorrentsDashboardScreen(
         }
     }
 
-    val stats = appState.aggregatedTransferState
-    val filteredItems = appState.filteredTorrents
-    val scopedItems = appState.scopedTorrents
-    val dashboardSubtitle = if (appState.servers.isEmpty()) {
-        null
-    } else {
-        "${filteredItems.size}/${scopedItems.size} 种子 · ↑${Formatters.speed(stats.upInfoSpeed)} ↓${Formatters.speed(stats.dlInfoSpeed)}"
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .testTag("screen_torrents")
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            if (appState.isTorrentSearchExpanded) {
-                GlassTopBar(
-                    title = "",
-                    leadingOverride = {
-                        GlassTopBackButton(
-                            onClick = { appState.isTorrentSearchExpanded = false },
-                            modifier = Modifier.testTag("torrents_search_close")
-                        )
-                    },
-                    titleContent = {
-                        InlineTopBarSearchField(
-                            query = appState.searchText,
-                            onQueryChange = { appState.searchText = it },
-                            focusRequester = searchFocusRequester,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                )
-            } else {
-                GlassTopBar(
-                    title = appState.activeServer?.name ?: "全部服务器",
-                    subtitle = dashboardSubtitle,
-                    actions = {
-                        GlassPillGroup {
-                            if (appState.servers.isNotEmpty()) {
-                                ToolbarPillIcon(
-                                    icon = TorrDeckIcons.Search,
-                                    contentDescription = "搜索种子",
-                                    tint = if (appState.searchText.isNotBlank()) tokens.accent else tokens.textPrimary,
-                                    onClick = { appState.isTorrentSearchExpanded = true },
-                                    testTag = "torrents_search_button"
-                                )
-                            }
-                            ToolbarPillIcon(
-                                icon = TorrDeckIcons.BarChart,
-                                contentDescription = "统计图表",
-                                tint = if (showChartPanel) tokens.accent else tokens.textPrimary,
-                                onClick = { showChartPanel = !showChartPanel },
-                                testTag = "torrents_chart_toggle_button"
-                            )
-                            ToolbarPillIcon(
-                                icon = TorrDeckIcons.FilterList,
-                                contentDescription = "筛选种子",
-                                tint = if (appState.settings.savedFilter.isEmpty) tokens.textPrimary else tokens.accent,
-                                onClick = { showFilterSheet = true },
-                                testTag = "torrents_filter_button"
-                            )
-                            ToolbarPillIcon(
-                                icon = TorrDeckIcons.SwapVert,
-                                contentDescription = "排序与标签布局",
-                                tint = tokens.textPrimary,
-                                onClick = { showSortSheet = true },
-                                testTag = "torrents_sort_button"
-                            )
-                        }
-
-                        GlassPillGroup {
-                            if (appState.isMultiSelectMode) {
-                                Text(
-                                    text = "完成",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = tokens.accent,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .clickable { appState.exitMultiSelect() }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                        .testTag("torrents_multi_select_done_button")
-                                )
-                            } else {
-                                ToolbarPillIcon(
-                                    icon = TorrDeckIcons.Add,
-                                    contentDescription = "添加种子",
-                                    tint = tokens.accent,
-                                    onClick = { appState.showAddTorrentSheet = true },
-                                    testTag = "torrents_add_button"
-                                )
-                            }
-
-                            Box {
-                                ToolbarPillIcon(
-                                    icon = TorrDeckIcons.MoreHoriz,
-                                    contentDescription = "更多操作",
-                                    tint = tokens.textPrimary,
-                                    onClick = { showMoreMenu = true },
-                                    testTag = "torrents_more_button"
-                                )
-
-                                DropdownMenu(
-                                    expanded = showMoreMenu,
-                                    onDismissRequest = { showMoreMenu = false }
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("添加种子") },
-                                        leadingIcon = { Icon(TorrDeckIcons.AddCircle, contentDescription = null) },
-                                        onClick = {
-                                            showMoreMenu = false
-                                            appState.showAddTorrentSheet = true
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(if (appState.isMultiSelectMode) "退出多选" else "批量多选") },
-                                        leadingIcon = { Icon(TorrDeckIcons.Checklist, contentDescription = null) },
-                                        onClick = {
-                                            showMoreMenu = false
-                                            if (appState.isMultiSelectMode) {
-                                                appState.exitMultiSelect()
-                                            } else {
-                                                appState.enterMultiSelect()
-                                            }
-                                        }
-                                    )
-                                    if (appState.isMultiSelectMode) {
-                                        DropdownMenuItem(
-                                            text = { Text("全选当前列表") },
-                                            leadingIcon = { Icon(TorrDeckIcons.CheckCircle, contentDescription = null) },
-                                            onClick = {
-                                                showMoreMenu = false
-                                                appState.selectAllFilteredTorrents()
-                                            }
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text("红种与 Tracker 诊断") },
-                                        leadingIcon = { Icon(StethoscopeIcon, contentDescription = null) },
-                                        onClick = {
-                                            showMoreMenu = false
-                                            appState.openTrackerDiagnostics(
-                                                serverID = appState.selectedServerID,
-                                                autoScan = true
-                                            )
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("全量强制刷新") },
-                                        leadingIcon = { Icon(TorrDeckIcons.Refresh, contentDescription = null) },
-                                        onClick = {
-                                            showMoreMenu = false
-                                            scope.launch { appState.refreshAllServers(reset = true) }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                )
-            }
+            TorrentsTopBar(
+                appState = appState,
+                showChartPanel = showChartPanel,
+                onToggleChartPanel = { showChartPanel = !showChartPanel },
+                onShowFilterSheet = { showFilterSheet = true },
+                onShowSortSheet = { showSortSheet = true },
+                showMoreMenu = showMoreMenu,
+                onShowMoreMenuChange = { showMoreMenu = it },
+                onForceFullRefresh = { scope.launch { appState.refreshAllServers(reset = true) } },
+                searchFocusRequester = searchFocusRequester
+            )
 
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
@@ -305,7 +164,7 @@ fun TorrentsDashboardScreen(
                         scope.launch {
                             isRefreshing = true
                             try {
-                                appState.refreshAllServers(reset = false)
+                                appState.refreshAllServers(reset = true)
                             } finally {
                                 isRefreshing = false
                             }
@@ -314,128 +173,15 @@ fun TorrentsDashboardScreen(
                 },
                 modifier = Modifier.weight(1f)
             ) {
-                val bottomPadding = if (appState.isMultiSelectMode) 156.dp else 20.dp
-
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("torrents_lazy_column"),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = bottomPadding),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (appState.servers.isEmpty()) {
-                        item(key = "no_server_empty") {
-                            NoServerEmptyCard(
-                                onAddServer = { appState.openServersManagement() }
-                            )
-                        }
-                    } else {
-                        item(key = "server_switcher") {
-                            ServerSwitcherStrip(
-                                appState = appState,
-                                onSelectAll = {
-                                    appState.selectServer(null)
-                                    scope.launch { appState.refreshAllServers(reset = true) }
-                                },
-                                onSelectServer = { srv ->
-                                    appState.selectServer(srv.id)
-                                    scope.launch { appState.refreshServer(srv, reset = true) }
-                                }
-                            )
-                        }
-
-                        if (appState.settings.displayTotalSpeed || appState.settings.displayStatistical) {
-                            item(key = "stats_summary") {
-                                TorrentsStatsSummaryCard(
-                                    appState = appState,
-                                    onToggleAltSpeed = { srv ->
-                                        scope.launch { appState.toggleAltSpeedLimits(srv) }
-                                    }
-                                )
-                            }
-                        }
-
-                        appState.selectedServerID?.let { sid ->
-                            item(key = "speed_chart_$sid") {
-                                SpeedLineChartCard(
-                                    samples = appState.speedHistoryByServer[sid].orEmpty()
-                                )
-                            }
-                        }
-
-                        if (showChartPanel) {
-                            item(key = "bar_chart") {
-                                TrackerBarChartCard(appState = appState)
-                            }
-                        }
-
-                        item(key = "status_tabs") {
-                            StatusTabsStrip(appState = appState)
-                        }
-
-                        val activeQuery = appState.searchText.trim()
-                        if (!appState.isTorrentSearchExpanded && activeQuery.isNotEmpty()) {
-                            item(key = "active_search_filter_chip") {
-                                ActiveSearchFilterChip(
-                                    query = activeQuery,
-                                    onEdit = { appState.isTorrentSearchExpanded = true },
-                                    onClear = { appState.searchText = "" }
-                                )
-                            }
-                        }
-
-                        if (appState.selectedStatusTab == StatusTabKey.ERRORED) {
-                            item(key = "diagnostics_banner") {
-                                TrackerDiagnosticsBannerCard(appState = appState)
-                            }
-                        }
-
-                        if (filteredItems.isEmpty()) {
-                            item(key = "empty_torrents") {
-                                NoTorrentsEmptyCard(
-                                    hasFilters = !appState.settings.savedFilter.isEmpty || appState.searchText.isNotEmpty(),
-                                    onClearFilters = {
-                                        appState.searchText = ""
-                                        appState.selectedStatusTab = StatusTabKey.ALL
-                                        appState.updateSettings { it.copy(savedFilter = TorrentFilterState()) }
-                                    }
-                                )
-                            }
-                        } else {
-                            items(
-                                items = filteredItems,
-                                key = { it.id }
-                            ) { torrent ->
-                                val isMultiSelect = appState.isMultiSelectMode
-                                val isSelected = isMultiSelect && torrent.id in appState.selectedTorrentIDs
-                                val diagnostic = appState.diagnosedIssueByTorrentID[torrent.id]
-
-                                SwipeToDeleteRow(
-                                    itemId = torrent.id,
-                                    openedId = openedSwipeTorrentID,
-                                    onOpenedIdChange = { openedSwipeTorrentID = it },
-                                    isMultiSelectMode = isMultiSelect,
-                                    isListScrollingProvider = { listState.isScrollInProgress },
-                                    onTap = { appState.openDetail(torrent.id) },
-                                    onMultiSelectToggle = { appState.toggleTorrentSelection(torrent.id) },
-                                    onLongPressMultiSelect = {
-                                        openedSwipeTorrentID = null
-                                        appState.enterMultiSelect(torrent.id)
-                                    },
-                                    onDelete = { torrentPendingSingleDelete = torrent }
-                                ) {
-                                    TorrentRowCard(
-                                        torrent = torrent,
-                                        isMultiSelectMode = isMultiSelect,
-                                        isSelected = isSelected,
-                                        diagnostic = diagnostic
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                TorrentsListContent(
+                    appState = appState,
+                    listState = listState,
+                    showChartPanel = showChartPanel,
+                    openedSwipeTorrentID = openedSwipeTorrentID,
+                    onOpenedSwipeTorrentIDChange = { openedSwipeTorrentID = it },
+                    onToggleAltSpeed = { srv -> scope.launch { appState.toggleAltSpeedLimits(srv) } },
+                    onRequestSingleDelete = { torrentPendingSingleDelete = it }
+                )
             }
         }
 
@@ -559,6 +305,301 @@ fun TorrentsDashboardScreen(
 }
 
 @Composable
+private fun TorrentsTopBar(
+    appState: AppState,
+    showChartPanel: Boolean,
+    onToggleChartPanel: () -> Unit,
+    onShowFilterSheet: () -> Unit,
+    onShowSortSheet: () -> Unit,
+    showMoreMenu: Boolean,
+    onShowMoreMenuChange: (Boolean) -> Unit,
+    onForceFullRefresh: () -> Unit,
+    searchFocusRequester: FocusRequester
+) {
+    val tokens = LocalTorrDeckTheme.current
+    if (appState.isTorrentSearchExpanded) {
+        GlassTopBar(
+            title = "",
+            leadingOverride = {
+                GlassTopBackButton(
+                    onClick = { appState.isTorrentSearchExpanded = false },
+                    modifier = Modifier.testTag("torrents_search_close")
+                )
+            },
+            titleContent = {
+                InlineTopBarSearchField(
+                    query = appState.searchText,
+                    onQueryChange = { appState.searchText = it },
+                    focusRequester = searchFocusRequester,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        )
+    } else {
+        val stats = appState.aggregatedTransferState
+        val dashboardSubtitle = if (appState.servers.isEmpty()) {
+            null
+        } else {
+            "${appState.filteredTorrents.size}/${appState.scopedTorrentCount} 种子 · ↑${Formatters.speed(stats.upInfoSpeed)} ↓${Formatters.speed(stats.dlInfoSpeed)}"
+        }
+        GlassTopBar(
+            title = appState.activeServer?.name ?: "全部服务器",
+            subtitle = dashboardSubtitle,
+            actions = {
+                GlassPillGroup {
+                    if (appState.servers.isNotEmpty()) {
+                        ToolbarPillIcon(
+                            icon = TorrDeckIcons.Search,
+                            contentDescription = "搜索种子",
+                            tint = if (appState.searchText.isNotBlank()) tokens.accent else tokens.textPrimary,
+                            onClick = { appState.isTorrentSearchExpanded = true },
+                            testTag = "torrents_search_button"
+                        )
+                    }
+                    ToolbarPillIcon(
+                        icon = TorrDeckIcons.BarChart,
+                        contentDescription = "统计图表",
+                        tint = if (showChartPanel) tokens.accent else tokens.textPrimary,
+                        onClick = onToggleChartPanel,
+                        testTag = "torrents_chart_toggle_button"
+                    )
+                    ToolbarPillIcon(
+                        icon = TorrDeckIcons.FilterList,
+                        contentDescription = "筛选种子",
+                        tint = if (appState.settings.savedFilter.isEmpty) tokens.textPrimary else tokens.accent,
+                        onClick = onShowFilterSheet,
+                        testTag = "torrents_filter_button"
+                    )
+                    ToolbarPillIcon(
+                        icon = TorrDeckIcons.SwapVert,
+                        contentDescription = "排序与标签布局",
+                        tint = tokens.textPrimary,
+                        onClick = onShowSortSheet,
+                        testTag = "torrents_sort_button"
+                    )
+                }
+
+                GlassPillGroup {
+                    if (appState.isMultiSelectMode) {
+                        Text(
+                            text = "完成",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = tokens.accent,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { appState.exitMultiSelect() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("torrents_multi_select_done_button")
+                        )
+                    } else {
+                        ToolbarPillIcon(
+                            icon = TorrDeckIcons.Add,
+                            contentDescription = "添加种子",
+                            tint = tokens.accent,
+                            onClick = { appState.showAddTorrentSheet = true },
+                            testTag = "torrents_add_button"
+                        )
+                    }
+
+                    Box {
+                        ToolbarPillIcon(
+                            icon = TorrDeckIcons.MoreHoriz,
+                            contentDescription = "更多操作",
+                            tint = tokens.textPrimary,
+                            onClick = { onShowMoreMenuChange(true) },
+                            testTag = "torrents_more_button"
+                        )
+
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { onShowMoreMenuChange(false) }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("添加种子") },
+                                leadingIcon = { Icon(TorrDeckIcons.AddCircle, contentDescription = null) },
+                                onClick = {
+                                    onShowMoreMenuChange(false)
+                                    appState.showAddTorrentSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (appState.isMultiSelectMode) "退出多选" else "批量多选") },
+                                leadingIcon = { Icon(TorrDeckIcons.Checklist, contentDescription = null) },
+                                onClick = {
+                                    onShowMoreMenuChange(false)
+                                    if (appState.isMultiSelectMode) {
+                                        appState.exitMultiSelect()
+                                    } else {
+                                        appState.enterMultiSelect()
+                                    }
+                                }
+                            )
+                            if (appState.isMultiSelectMode) {
+                                DropdownMenuItem(
+                                    text = { Text("全选当前列表") },
+                                    leadingIcon = { Icon(TorrDeckIcons.CheckCircle, contentDescription = null) },
+                                    onClick = {
+                                        onShowMoreMenuChange(false)
+                                        appState.selectAllFilteredTorrents()
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("红种与 Tracker 诊断") },
+                                leadingIcon = { Icon(StethoscopeIcon, contentDescription = null) },
+                                onClick = {
+                                    onShowMoreMenuChange(false)
+                                    appState.openTrackerDiagnostics(
+                                        serverID = appState.selectedServerID,
+                                        autoScan = true
+                                    )
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("全量强制刷新") },
+                                leadingIcon = { Icon(TorrDeckIcons.Refresh, contentDescription = null) },
+                                onClick = {
+                                    onShowMoreMenuChange(false)
+                                    onForceFullRefresh()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TorrentsListContent(
+    appState: AppState,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    showChartPanel: Boolean,
+    openedSwipeTorrentID: String?,
+    onOpenedSwipeTorrentIDChange: (String?) -> Unit,
+    onToggleAltSpeed: (io.github.almightymutsum1.torrdeck.core.model.ServerConfig) -> Unit,
+    onRequestSingleDelete: (TorrentItem) -> Unit
+) {
+    val filteredItems = appState.filteredTorrents
+    val bottomPadding = if (appState.isMultiSelectMode) 156.dp else 20.dp
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("torrents_lazy_column"),
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (appState.servers.isEmpty()) {
+            item(key = "no_server_empty", contentType = "empty_server") {
+                NoServerEmptyCard(
+                    onAddServer = { appState.openServersManagement() }
+                )
+            }
+        } else {
+            item(key = "server_switcher", contentType = "server_switcher") {
+                ServerSwitcherStrip(
+                    appState = appState,
+                    onSelectAll = { appState.selectServerAndRefresh(null, reset = false) },
+                    onSelectServer = { srv -> appState.selectServerAndRefresh(srv, reset = false) }
+                )
+            }
+
+            if (appState.settings.displayTotalSpeed || appState.settings.displayStatistical) {
+                item(key = "stats_summary", contentType = "stats_summary") {
+                    TorrentsStatsSummaryCard(
+                        appState = appState,
+                        onToggleAltSpeed = onToggleAltSpeed
+                    )
+                }
+            }
+
+            appState.selectedServerID?.let { sid ->
+                item(key = "speed_chart_$sid", contentType = "speed_chart") {
+                    SpeedLineChartCard(
+                        samples = appState.speedHistoryByServer[sid].orEmpty()
+                    )
+                }
+            }
+
+            if (showChartPanel) {
+                item(key = "bar_chart", contentType = "bar_chart") {
+                    TrackerBarChartCard(appState = appState)
+                }
+            }
+
+            item(key = "status_tabs", contentType = "status_tabs") {
+                StatusTabsStrip(appState = appState)
+            }
+
+            val activeQuery = appState.searchText.trim()
+            if (!appState.isTorrentSearchExpanded && activeQuery.isNotEmpty()) {
+                item(key = "active_search_filter_chip", contentType = "active_search_chip") {
+                    ActiveSearchFilterChip(
+                        query = activeQuery,
+                        onEdit = { appState.isTorrentSearchExpanded = true },
+                        onClear = { appState.searchText = "" }
+                    )
+                }
+            }
+
+            if (appState.selectedStatusTab == StatusTabKey.ERRORED) {
+                item(key = "diagnostics_banner", contentType = "diagnostics_banner") {
+                    TrackerDiagnosticsBannerCard(appState = appState)
+                }
+            }
+
+            if (filteredItems.isEmpty()) {
+                item(key = "empty_torrents", contentType = "empty_torrents") {
+                    NoTorrentsEmptyCard(
+                        hasFilters = !appState.settings.savedFilter.isEmpty || appState.searchText.isNotEmpty(),
+                        onClearFilters = {
+                            appState.searchText = ""
+                            appState.selectedStatusTab = StatusTabKey.ALL
+                            appState.updateSettings { it.copy(savedFilter = TorrentFilterState()) }
+                        }
+                    )
+                }
+            } else {
+                items(
+                    items = filteredItems,
+                    key = { it.id },
+                    contentType = { "torrent_row" }
+                ) { torrent ->
+                    val isMultiSelect = appState.isMultiSelectMode
+                    val isSelected = isMultiSelect && torrent.id in appState.selectedTorrentIDs
+                    val diagnostic = appState.diagnosedIssueByTorrentID[torrent.id]
+
+                    SwipeToDeleteRow(
+                        itemId = torrent.id,
+                        openedId = openedSwipeTorrentID,
+                        onOpenedIdChange = onOpenedSwipeTorrentIDChange,
+                        isMultiSelectMode = isMultiSelect,
+                        isListScrollingProvider = { listState.isScrollInProgress },
+                        onTap = { appState.openDetail(torrent.id) },
+                        onMultiSelectToggle = { appState.toggleTorrentSelection(torrent.id) },
+                        onLongPressMultiSelect = {
+                            onOpenedSwipeTorrentIDChange(null)
+                            appState.enterMultiSelect(torrent.id)
+                        },
+                        onDelete = { onRequestSingleDelete(torrent) }
+                    ) {
+                        TorrentRowCard(
+                            torrent = torrent,
+                            isMultiSelectMode = isMultiSelect,
+                            isSelected = isSelected,
+                            diagnostic = diagnostic
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ToolbarPillIcon(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
@@ -597,7 +638,7 @@ private fun ServerSwitcherStrip(
         if (appState.servers.size > 1) {
             item(key = "srv_all") {
                 GlassChip(
-                    title = "全部 (${appState.allTorrents.size})",
+                    title = "全部 (${appState.totalTorrentCount})",
                     isSelected = appState.selectedServerID == null,
                     onClick = onSelectAll,
                     modifier = Modifier.testTag("server_chip_all")
@@ -609,7 +650,7 @@ private fun ServerSwitcherStrip(
             key = { it.id }
         ) { srv ->
             val selected = appState.selectedServerID == srv.id
-            val count = appState.torrentsByServer[srv.id]?.size ?: 0
+            val count = appState.serverCountsByServer[srv.id]?.total ?: 0
             val conn = appState.connectionStates[srv.id]
             val route = appState.activeRouteByServer[srv.id]
             val routeTag = if (srv.hasLocalURL && conn?.isConnected == true && route != null) {
@@ -726,7 +767,7 @@ private fun TorrentsStatsSummaryCard(
                 ) {
                     StatMiniItem(
                         title = "种子总数",
-                        value = "${appState.filteredTorrents.size}/${appState.scopedTorrents.size}",
+                        value = "${appState.filteredTorrents.size}/${appState.scopedTorrentCount}",
                         modifier = Modifier.weight(1f)
                     )
                     StatMiniItem(

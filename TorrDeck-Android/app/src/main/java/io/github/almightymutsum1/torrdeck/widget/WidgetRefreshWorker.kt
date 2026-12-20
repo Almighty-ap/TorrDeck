@@ -49,7 +49,8 @@ object WidgetRefreshRunner {
         networkPathProvider: NetworkPathProviding,
         snapshotDirectory: File? = null,
         snapshotStorage: KeyValueStorage? = null,
-        now: Instant = Instant.now()
+        now: Instant = Instant.now(),
+        previousSnapshot: WidgetDashboardSnapshot? = null
     ): WidgetDashboardSnapshot {
         val servers = PersistenceService.loadServers(storage, credentialStore)
         val settings = PersistenceService.loadGlobalSettings(storage)
@@ -70,12 +71,17 @@ object WidgetRefreshRunner {
             return empty
         }
 
+        val existingSnapshot = previousSnapshot ?: WidgetDataStore.loadSnapshot(
+            overrideDirectory = snapshotDirectory,
+            overrideStorage = snapshotStorage
+        )
+
         val results = coroutineScope {
             servers.map { srv ->
                 async {
                     val client = clientFactory.create(srv, networkPathProvider)
                     try {
-                        val res = client.syncMaindata(reset = true)
+                        val res = client.syncForWidget()
                         Triple(
                             srv.id,
                             res.torrents to res.transferState,
@@ -89,6 +95,8 @@ object WidgetRefreshRunner {
                             emptyList<TorrentItem>() to ServerTransferState(),
                             ServerConnectionState.Error(e.message ?: "同步失败") as ServerConnectionState
                         )
+                    } finally {
+                        client.close()
                     }
                 }
             }.awaitAll()
@@ -109,7 +117,8 @@ object WidgetRefreshRunner {
             transferStateByServer = transferByServer,
             connectionStates = connByServer,
             accentHex = settings.themeAccentHex,
-            now = now
+            now = now,
+            previousSnapshot = existingSnapshot
         )
         WidgetDataStore.saveSnapshot(
             snapshot = snapshot,
@@ -142,11 +151,13 @@ class WidgetRefreshWorker(
         }
         val networkMonitor = AndroidNetworkPathMonitor(appContext)
         return try {
+            val previousSnapshot = WidgetDataStore.loadSnapshot(appContext)
             val snapshot = WidgetRefreshRunner.refreshHeadless(
                 storage = storage,
                 credentialStore = creds,
                 clientFactory = DefaultTorrentClientFactory(),
-                networkPathProvider = networkMonitor
+                networkPathProvider = networkMonitor,
+                previousSnapshot = previousSnapshot
             )
             WidgetDataStore.saveSnapshot(appContext, snapshot)
             TorrDeckOverviewWidget().updateAll(appContext)

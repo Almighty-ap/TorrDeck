@@ -57,6 +57,15 @@ data class FacetCountItem(
     val id: String get() = key
 }
 
+data class FilterSheetFacets(
+    val issueMatchCount: Int = 0,
+    val stateFacets: List<FacetCountItem> = emptyList(),
+    val trackerFacets: List<FacetCountItem> = emptyList(),
+    val categoryFacets: List<FacetCountItem> = emptyList(),
+    val tagFacets: List<FacetCountItem> = emptyList(),
+    val savePathFacets: List<FacetCountItem> = emptyList()
+)
+
 data class ChartBarBucket(
     val label: String,
     val count: Int,
@@ -343,59 +352,96 @@ object TorrentEngine {
         filterState: TorrentFilterState,
         diagnosedIssueIDs: Set<String> = emptySet()
     ): List<TorrentItem> {
+        if (torrents.isEmpty()) return emptyList()
         val query = searchText.trim().lowercase()
-        return torrents.filter { torrent ->
-            if (!statusTab.matches(torrent)) return@filter false
+        val hasQuery = query.isNotEmpty()
+        val onlyIssues = filterState.onlyTrackerIssues
+        val selectedStates = filterState.selectedStates
+        val hasStates = selectedStates.isNotEmpty()
+        val selectedTrackers = filterState.selectedTrackers
+        val hasTrackers = selectedTrackers.isNotEmpty()
+        val selectedCategories = filterState.selectedCategories
+        val hasCategories = selectedCategories.isNotEmpty()
+        val selectedTags = filterState.selectedTags
+        val hasTags = selectedTags.isNotEmpty()
+        val hasUntaggedFilter = hasTags && "无标签" in selectedTags
+        val selectedSavePaths = filterState.selectedSavePaths
+        val hasSavePaths = selectedSavePaths.isNotEmpty()
+        val hasMinSize = filterState.minSizeMB > 0.0
+        val minSizeBytes = if (hasMinSize) filterState.minSizeMB * (1024.0 * 1024.0) else 0.0
+        val hasMaxSize = filterState.maxSizeMB > 0.0
+        val maxSizeBytes = if (hasMaxSize) filterState.maxSizeMB * (1024.0 * 1024.0) else 0.0
 
-            if (filterState.onlyTrackerIssues) {
-                if (torrent.id !in diagnosedIssueIDs && !TrackerDiagnosticsEngine.isSuspectedAnomaly(torrent)) {
-                    return@filter false
-                }
-            }
-
-            if (query.isNotEmpty()) {
-                val matched = torrent.name.lowercase().contains(query) ||
-                    torrent.hash.lowercase().contains(query) ||
-                    torrent.trackerDomain.lowercase().contains(query) ||
-                    torrent.category.lowercase().contains(query) ||
-                    torrent.savePath.lowercase().contains(query) ||
-                    torrent.tags.any { it.lowercase().contains(query) }
-                if (!matched) return@filter false
-            }
-
-            if (filterState.selectedStates.isNotEmpty() && torrent.state !in filterState.selectedStates) {
-                return@filter false
-            }
-            if (filterState.selectedTrackers.isNotEmpty() && torrent.trackerDomain !in filterState.selectedTrackers) {
-                return@filter false
-            }
-            if (filterState.selectedCategories.isNotEmpty()) {
-                val catKey = torrent.category.ifEmpty { "未分类" }
-                if (catKey !in filterState.selectedCategories) return@filter false
-            }
-            if (filterState.selectedTags.isNotEmpty()) {
-                if ("无标签" in filterState.selectedTags && torrent.tags.isEmpty()) {
-                    // matched untagged
-                } else if (torrent.tags.none { it in filterState.selectedTags }) {
-                    return@filter false
-                }
-            }
-            if (filterState.selectedSavePaths.isNotEmpty() && torrent.savePath !in filterState.selectedSavePaths) {
-                return@filter false
-            }
-
-            val sizeMB = torrent.size.toDouble() / (1024.0 * 1024.0)
-            if (filterState.minSizeMB > 0.0 && sizeMB < filterState.minSizeMB) {
-                return@filter false
-            }
-            if (filterState.maxSizeMB > 0.0 && sizeMB > filterState.maxSizeMB) {
-                return@filter false
-            }
-            true
+        // Fast path: no filters active at all
+        if (statusTab == StatusTabKey.ALL &&
+            !onlyIssues &&
+            !hasQuery &&
+            !hasStates &&
+            !hasTrackers &&
+            !hasCategories &&
+            !hasTags &&
+            !hasSavePaths &&
+            !hasMinSize &&
+            !hasMaxSize
+        ) {
+            return torrents
         }
+
+        val out = ArrayList<TorrentItem>(min(torrents.size, 64))
+        for (torrent in torrents) {
+            if (!statusTab.matches(torrent)) continue
+
+            if (onlyIssues) {
+                if (torrent.id !in diagnosedIssueIDs && !TrackerDiagnosticsEngine.isSuspectedAnomaly(torrent)) {
+                    continue
+                }
+            }
+
+            if (hasQuery && !torrent.searchKeyLower.contains(query)) {
+                continue
+            }
+
+            if (hasStates && torrent.state !in selectedStates) {
+                continue
+            }
+            if (hasTrackers && torrent.trackerDomain !in selectedTrackers) {
+                continue
+            }
+            if (hasCategories) {
+                val catKey = torrent.category.ifEmpty { "未分类" }
+                if (catKey !in selectedCategories) continue
+            }
+            if (hasTags) {
+                if (hasUntaggedFilter && torrent.tags.isEmpty()) {
+                    // matched untagged
+                } else {
+                    var matchedTag = false
+                    for (tag in torrent.tags) {
+                        if (tag in selectedTags) {
+                            matchedTag = true
+                            break
+                        }
+                    }
+                    if (!matchedTag) continue
+                }
+            }
+            if (hasSavePaths && torrent.savePath !in selectedSavePaths) {
+                continue
+            }
+
+            if (hasMinSize && torrent.size.toDouble() < minSizeBytes) {
+                continue
+            }
+            if (hasMaxSize && torrent.size.toDouble() > maxSizeBytes) {
+                continue
+            }
+            out.add(torrent)
+        }
+        return out
     }
 
     fun sort(torrents: List<TorrentItem>, field: TorrentSortField, descending: Boolean): List<TorrentItem> {
+        if (torrents.size <= 1) return torrents
         val comparator = Comparator<TorrentItem> { a, b ->
             val cmp = when (field) {
                 TorrentSortField.ADDED_ON -> a.addedOn.compareTo(b.addedOn)
@@ -417,6 +463,136 @@ object TorrentEngine {
             if (descending) -cmp else cmp
         }
         return torrents.sortedWith(comparator)
+    }
+
+    private class FacetAccumulator(val key: String, val label: String) {
+        var count: Int = 0
+        var totalSize: Long = 0L
+
+        fun add(size: Long) {
+            count += 1
+            totalSize += size
+        }
+
+        fun toItem(): FacetCountItem = FacetCountItem(key, label, count, totalSize)
+    }
+
+    /**
+     * Single-pass computation of all 5 filter-sheet facets plus tracker-issue match count.
+     * Avoids 5x `facetPool()` rescans and 5x `groupBy` intermediate list allocations.
+     */
+    fun computeFilterFacets(
+        torrents: List<TorrentItem>,
+        filterState: TorrentFilterState,
+        crossCalculation: Boolean,
+        diagnosedIssueIDs: Set<String> = emptySet()
+    ): FilterSheetFacets {
+        if (torrents.isEmpty()) return FilterSheetFacets()
+
+        val stateMap = LinkedHashMap<String, FacetAccumulator>(16)
+        val trackerMap = LinkedHashMap<String, FacetAccumulator>(32)
+        val categoryMap = LinkedHashMap<String, FacetAccumulator>(16)
+        val tagMap = LinkedHashMap<String, FacetAccumulator>(32)
+        val savePathMap = LinkedHashMap<String, FacetAccumulator>(16)
+
+        val onlyIssues = filterState.onlyTrackerIssues
+        val selectedStates = filterState.selectedStates
+        val hasStates = selectedStates.isNotEmpty()
+        val selectedTrackers = filterState.selectedTrackers
+        val hasTrackers = selectedTrackers.isNotEmpty()
+        val selectedCategories = filterState.selectedCategories
+        val hasCategories = selectedCategories.isNotEmpty()
+        val selectedTags = filterState.selectedTags
+        val hasTags = selectedTags.isNotEmpty()
+        val hasUntaggedFilter = hasTags && "无标签" in selectedTags
+        val selectedSavePaths = filterState.selectedSavePaths
+        val hasSavePaths = selectedSavePaths.isNotEmpty()
+        val hasMinSize = filterState.minSizeMB > 0.0
+        val minSizeBytes = if (hasMinSize) filterState.minSizeMB * (1024.0 * 1024.0) else 0.0
+        val hasMaxSize = filterState.maxSizeMB > 0.0
+        val maxSizeBytes = if (hasMaxSize) filterState.maxSizeMB * (1024.0 * 1024.0) else 0.0
+
+        var issueMatchCount = 0
+
+        for (t in torrents) {
+            val isIssue = t.id in diagnosedIssueIDs || TrackerDiagnosticsEngine.isSuspectedAnomaly(t)
+            if (isIssue) issueMatchCount += 1
+
+            val includeStatus: Boolean
+            val includeTracker: Boolean
+            val includeCategory: Boolean
+            val includeTag: Boolean
+            val includeSavePath: Boolean
+
+            if (!crossCalculation) {
+                includeStatus = true
+                includeTracker = true
+                includeCategory = true
+                includeTag = true
+                includeSavePath = true
+            } else {
+                if (onlyIssues && !isIssue) continue
+                if (hasMinSize && t.size.toDouble() < minSizeBytes) continue
+                if (hasMaxSize && t.size.toDouble() > maxSizeBytes) continue
+
+                val okState = !hasStates || t.state in selectedStates
+                val okTracker = !hasTrackers || t.trackerDomain in selectedTrackers
+                val okCategory = !hasCategories || t.category.ifEmpty { "未分类" } in selectedCategories
+                val okTag = !hasTags || (hasUntaggedFilter && t.tags.isEmpty()) || t.tags.any { it in selectedTags }
+                val okSavePath = !hasSavePaths || t.savePath in selectedSavePaths
+
+                includeStatus = okTracker && okCategory && okTag && okSavePath
+                includeTracker = okState && okCategory && okTag && okSavePath
+                includeCategory = okState && okTracker && okTag && okSavePath
+                includeTag = okState && okTracker && okCategory && okSavePath
+                includeSavePath = okState && okTracker && okCategory && okTag
+            }
+
+            if (includeStatus) {
+                val st = t.state
+                stateMap.getOrPut(st.rawValue) { FacetAccumulator(st.rawValue, st.displayName) }.add(t.size)
+            }
+            if (includeTracker) {
+                val domain = t.trackerDomain
+                trackerMap.getOrPut(domain) { FacetAccumulator(domain, domain) }.add(t.size)
+            }
+            if (includeCategory) {
+                val cat = t.category.ifEmpty { "未分类" }
+                categoryMap.getOrPut(cat) { FacetAccumulator(cat, cat) }.add(t.size)
+            }
+            if (includeTag) {
+                if (t.tags.isEmpty()) {
+                    tagMap.getOrPut("无标签") { FacetAccumulator("无标签", "无标签") }.add(t.size)
+                } else {
+                    for (tag in t.tags) {
+                        tagMap.getOrPut(tag) { FacetAccumulator(tag, tag) }.add(t.size)
+                    }
+                }
+            }
+            if (includeSavePath && t.savePath.isNotEmpty()) {
+                val path = t.savePath
+                savePathMap.getOrPut(path) { FacetAccumulator(path, path) }.add(t.size)
+            }
+        }
+
+        fun finalizeFacets(map: Map<String, FacetAccumulator>): List<FacetCountItem> {
+            if (map.isEmpty()) return emptyList()
+            val list = ArrayList<FacetCountItem>(map.size)
+            for (acc in map.values) {
+                list.add(acc.toItem())
+            }
+            list.sortByDescending { it.count }
+            return list
+        }
+
+        return FilterSheetFacets(
+            issueMatchCount = issueMatchCount,
+            stateFacets = finalizeFacets(stateMap),
+            trackerFacets = finalizeFacets(trackerMap),
+            categoryFacets = finalizeFacets(categoryMap),
+            tagFacets = finalizeFacets(tagMap),
+            savePathFacets = finalizeFacets(savePathMap)
+        )
     }
 
     fun facetPool(

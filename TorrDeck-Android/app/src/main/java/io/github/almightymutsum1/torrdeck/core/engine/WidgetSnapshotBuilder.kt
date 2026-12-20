@@ -19,13 +19,26 @@ object WidgetSnapshotBuilder {
         transferStateByServer: Map<String, ServerTransferState>,
         connectionStates: Map<String, ServerConnectionState>,
         accentHex: String,
-        now: Instant = Instant.now()
+        now: Instant = Instant.now(),
+        previousSnapshot: WidgetDashboardSnapshot? = null
     ): WidgetDashboardSnapshot {
         if (servers.isEmpty()) {
             return WidgetDashboardSnapshot.EMPTY.copy(
                 updatedAt = now,
                 accentHex = accentHex
             )
+        }
+
+        val prevFreeSpaceByServer: Map<String, Long> = if (previousSnapshot != null) {
+            HashMap<String, Long>(previousSnapshot.servers.size).apply {
+                for (prev in previousSnapshot.servers) {
+                    if (prev.freeSpaceOnDisk > 0L) {
+                        put(prev.id, prev.freeSpaceOnDisk)
+                    }
+                }
+            }
+        } else {
+            emptyMap()
         }
 
         val serverSnapshots = mutableListOf<WidgetServerSnapshot>()
@@ -41,7 +54,13 @@ object WidgetSnapshotBuilder {
         var totalPaused = 0
         var totalErrored = 0
         var onlineServers = 0
-        val activeCandidates = mutableListOf<TorrentItem>()
+        // Track top-3 fastest active torrents in O(N) time and O(1) space (avoiding O(N log N) full sort).
+        var top1: TorrentItem? = null
+        var top1Speed = -1L
+        var top2: TorrentItem? = null
+        var top2Speed = -1L
+        var top3: TorrentItem? = null
+        var top3Speed = -1L
 
         for ((idx, srv) in servers.withIndex()) {
             val conn = connectionStates[srv.id] ?: ServerConnectionState.Idle
@@ -51,6 +70,14 @@ object WidgetSnapshotBuilder {
             val isConnected = conn.isConnected
             val isConnecting = conn is ServerConnectionState.Connecting
             val version = (conn as? ServerConnectionState.Connected)?.version.orEmpty()
+
+            var resolvedFreeSpace = max(0L, transfer.freeSpaceOnDisk)
+            if (isConnected && resolvedFreeSpace == 0L) {
+                val prevFree = prevFreeSpaceByServer[srv.id]
+                if (prevFree != null && prevFree > 0L) {
+                    resolvedFreeSpace = prevFree
+                }
+            }
 
             var srvActive = 0
             var srvDownloading = 0
@@ -62,7 +89,17 @@ object WidgetSnapshotBuilder {
                 if (t.state.isActiveTransfer) {
                     srvActive += 1
                     if (t.dlSpeed > 0L || t.upSpeed > 0L) {
-                        activeCandidates.add(t)
+                        val speed = t.dlSpeed + t.upSpeed
+                        if (speed > top1Speed) {
+                            top3 = top2; top3Speed = top2Speed
+                            top2 = top1; top2Speed = top1Speed
+                            top1 = t; top1Speed = speed
+                        } else if (speed > top2Speed) {
+                            top3 = top2; top3Speed = top2Speed
+                            top2 = t; top2Speed = speed
+                        } else if (speed > top3Speed) {
+                            top3 = t; top3Speed = speed
+                        }
                     }
                 }
                 if (t.state.isDownloadingGroup) srvDownloading += 1
@@ -77,7 +114,7 @@ object WidgetSnapshotBuilder {
                 totalUL += max(0L, transfer.upInfoSpeed)
                 totalSessionDL += max(0L, transfer.dlInfoData)
                 totalSessionUL += max(0L, transfer.upInfoData)
-                totalFreeDisk += max(0L, transfer.freeSpaceOnDisk)
+                totalFreeDisk += resolvedFreeSpace
             }
 
             totalTorrents += torrents.size
@@ -107,7 +144,7 @@ object WidgetSnapshotBuilder {
                     upSpeed = if (isConnected) max(0L, transfer.upInfoSpeed) else 0L,
                     dlSessionBytes = max(0L, transfer.dlInfoData),
                     upSessionBytes = max(0L, transfer.upInfoData),
-                    freeSpaceOnDisk = max(0L, transfer.freeSpaceOnDisk),
+                    freeSpaceOnDisk = resolvedFreeSpace,
                     useAltSpeedLimits = transfer.useAltSpeedLimits,
                     totalTorrentCount = torrents.size,
                     activeTorrentCount = srvActive,
@@ -119,16 +156,23 @@ object WidgetSnapshotBuilder {
             )
         }
 
-        activeCandidates.sortByDescending { it.dlSpeed + it.upSpeed }
-        val topActive = activeCandidates.take(3).map { item ->
-            WidgetActiveTorrentSnapshot(
-                id = item.id,
-                name = item.name,
-                progress = item.progress,
-                dlSpeed = max(0L, item.dlSpeed),
-                upSpeed = max(0L, item.upSpeed),
-                isDownloading = item.state.isDownloadingGroup
-            )
+        val topActive = ArrayList<WidgetActiveTorrentSnapshot>(3).apply {
+            fun addIfPresent(item: TorrentItem?) {
+                if (item == null) return
+                add(
+                    WidgetActiveTorrentSnapshot(
+                        id = item.id,
+                        name = item.name,
+                        progress = item.progress,
+                        dlSpeed = max(0L, item.dlSpeed),
+                        upSpeed = max(0L, item.upSpeed),
+                        isDownloading = item.state.isDownloadingGroup
+                    )
+                )
+            }
+            addIfPresent(top1)
+            addIfPresent(top2)
+            addIfPresent(top3)
         }
 
         return WidgetDashboardSnapshot(

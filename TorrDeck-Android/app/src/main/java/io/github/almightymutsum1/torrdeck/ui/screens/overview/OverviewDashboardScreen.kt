@@ -88,6 +88,7 @@ import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
 import io.github.almightymutsum1.torrdeck.ui.theme.withTabularDigits
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.RootDestination
+import io.github.almightymutsum1.torrdeck.ui.viewmodel.ServerTorrentCounts
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -189,60 +190,24 @@ fun OverviewDashboardScreen(
     var serverToDelete by remember { mutableStateOf<ServerConfig?>(null) }
     var editingServer by remember { mutableStateOf<ServerConfig?>(null) }
 
-    val total = appState.allServersTransferState
-    val overviewSubtitle = if (appState.servers.isEmpty()) {
-        null
-    } else {
-        "${appState.connectedServerCount}/${appState.servers.size} 台在线 · ↑${Formatters.speed(total.upInfoSpeed)} ↓${Formatters.speed(total.dlInfoSpeed)}"
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
             .testTag("screen_overview")
     ) {
-        GlassTopBar(
-            title = "数据总览",
-            subtitle = overviewSubtitle,
-            actions = {
-                if (appState.servers.isNotEmpty()) {
-                    GlassIconButton(
-                        onClick = { appState.showAddTorrentSheet = true },
-                        contentDescription = "添加种子",
-                        modifier = Modifier.testTag("overview_add_torrent_button")
-                    ) {
-                        Icon(
-                            imageVector = TorrDeckIcons.Add,
-                            contentDescription = "添加种子",
-                            tint = tokens.accent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                GlassIconButton(
-                    onClick = {
-                        if (appState.servers.isNotEmpty() && !isRefreshing) {
-                            scope.launch {
-                                isRefreshing = true
-                                try {
-                                    appState.refreshAllServers(reset = true, includeAllServers = true)
-                                } finally {
-                                    isRefreshing = false
-                                }
-                            }
+        OverviewTopBar(
+            appState = appState,
+            isRefreshing = isRefreshing,
+            onRefreshAll = {
+                if (appState.servers.isNotEmpty() && !isRefreshing) {
+                    scope.launch {
+                        isRefreshing = true
+                        try {
+                            appState.refreshAllServers(reset = true, includeAllServers = true)
+                        } finally {
+                            isRefreshing = false
                         }
-                    },
-                    contentDescription = "刷新全部服务器",
-                    modifier = Modifier
-                        .alpha(if (appState.servers.isEmpty()) 0.45f else 1f)
-                        .testTag("overview_refresh_button")
-                ) {
-                    Icon(
-                        imageVector = TorrDeckIcons.Refresh,
-                        contentDescription = "刷新全部服务器",
-                        tint = tokens.accent,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    }
                 }
             }
         )
@@ -254,7 +219,7 @@ fun OverviewDashboardScreen(
                     scope.launch {
                         isRefreshing = true
                         try {
-                            appState.refreshAllServers(reset = false, includeAllServers = true)
+                            appState.refreshAllServers(reset = true, includeAllServers = true)
                         } finally {
                             isRefreshing = false
                         }
@@ -272,17 +237,17 @@ fun OverviewDashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 if (appState.servers.isEmpty()) {
-                    item(key = "empty_servers") {
+                    item(key = "empty_servers", contentType = "empty_servers") {
                         EmptyServersOverviewCard(
                             onAddServer = { appState.openServersManagement() }
                         )
                     }
                 } else {
-                    item(key = "overall_summary") {
-                        OverallSummaryCard(appState = appState, total = total)
+                    item(key = "overall_summary", contentType = "overall_summary") {
+                        OverallSummaryCard(appState = appState)
                     }
 
-                    item(key = "server_section_header") {
+                    item(key = "server_section_header", contentType = "server_section_header") {
                         ServerSectionHeader(
                             serverCount = appState.servers.size,
                             onManageClick = { appState.openServersManagement() }
@@ -291,7 +256,8 @@ fun OverviewDashboardScreen(
 
                     itemsIndexed(
                         items = appState.servers,
-                        key = { _, srv -> srv.id }
+                        key = { _, srv -> srv.id },
+                        contentType = { _, _ -> "server_card" }
                     ) { index, srv ->
                         ServerOverviewCard(
                             appState = appState,
@@ -353,15 +319,64 @@ fun OverviewDashboardScreen(
 }
 
 @Composable
-private fun OverallSummaryCard(
+private fun OverviewTopBar(
     appState: AppState,
-    total: ServerTransferState
+    isRefreshing: Boolean,
+    onRefreshAll: () -> Unit
 ) {
     val tokens = LocalTorrDeckTheme.current
+    val total = appState.allServersTransferState
+    val overviewSubtitle = if (appState.servers.isEmpty()) {
+        null
+    } else {
+        "${appState.connectedServerCount}/${appState.servers.size} 台在线 · ↑${Formatters.speed(total.upInfoSpeed)} ↓${Formatters.speed(total.dlInfoSpeed)}"
+    }
+
+    GlassTopBar(
+        title = "数据总览",
+        subtitle = overviewSubtitle,
+        actions = {
+            if (appState.servers.isNotEmpty()) {
+                GlassIconButton(
+                    onClick = { appState.showAddTorrentSheet = true },
+                    contentDescription = "添加种子",
+                    modifier = Modifier.testTag("overview_add_torrent_button")
+                ) {
+                    Icon(
+                        imageVector = TorrDeckIcons.Add,
+                        contentDescription = "添加种子",
+                        tint = tokens.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            GlassIconButton(
+                onClick = onRefreshAll,
+                contentDescription = "刷新全部服务器",
+                modifier = Modifier
+                    .alpha(if (appState.servers.isEmpty() || isRefreshing) 0.45f else 1f)
+                    .testTag("overview_refresh_button")
+            ) {
+                Icon(
+                    imageVector = TorrDeckIcons.Refresh,
+                    contentDescription = "刷新全部服务器",
+                    tint = tokens.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun OverallSummaryCard(
+    appState: AppState
+) {
+    val tokens = LocalTorrDeckTheme.current
+    val total = appState.allServersTransferState
     val onlineCount = appState.connectedServerCount
-    val allTorrents = appState.allTorrents
-    val totalTorrents = allTorrents.size
-    val activeCount = allTorrents.count { it.state.isActiveTransfer }
+    val totalTorrents = appState.totalTorrentCount
+    val activeCount = appState.totalActiveTransferCount
     val badgeCount = appState.trackerDiagnosticBadgeCount
 
     GlassContentCard(
@@ -651,9 +666,10 @@ private fun ServerOverviewCard(
     val tokens = LocalTorrDeckTheme.current
     val stats = appState.transferStateByServer[server.id] ?: ServerTransferState()
     val conn = appState.connectionStates[server.id] ?: ServerConnectionState.Idle
-    val torrents = appState.torrentsByServer[server.id].orEmpty()
-    val activeCount = torrents.count { it.state.isActiveTransfer }
-    val errCount = torrents.count { it.state.isErroredGroup }
+    val counts = appState.serverCountsByServer[server.id] ?: ServerTorrentCounts()
+    val torrentCount = counts.total
+    val activeCount = counts.activeTransfer
+    val errCount = counts.errored
     val activeRoute = appState.activeRouteByServer[server.id]
     var showMenu by remember { mutableStateOf(false) }
 
@@ -934,7 +950,7 @@ private fun ServerOverviewCard(
                         )
                         OverviewMetricCell(
                             title = "种子 / 活跃",
-                            value = "${torrents.size} / $activeCount",
+                            value = "$torrentCount / $activeCount",
                             modifier = Modifier.weight(1f)
                         )
                     }

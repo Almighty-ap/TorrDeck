@@ -9,6 +9,7 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import java.net.URI
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable(with = TorrentUnifiedStateSerializer::class)
 enum class TorrentUnifiedState(val rawValue: String) {
@@ -194,24 +195,105 @@ data class TorrentItem(
     val inlineTrackers: List<TorrentTracker> = emptyList(),
     val inlinePeers: List<TorrentPeer> = emptyList(),
     val inlineFiles: List<TorrentFileEntry> = emptyList(),
-    val trackerDomain: String = extractTrackerDomain(tracker)
+    val trackerDomain: String = extractTrackerDomain(tracker),
+    val hasTrackerWarning: Boolean = false,
+    val hasTrackerError: Boolean = false,
+    val hasOtherAnnounceError: Boolean = false
 ) {
+    /**
+     * Pre-lowercased concatenated search key computed lazily once per immutable instance.
+     * Structural sharing keeps unchanged [TorrentItem] instances across incremental polls,
+     * eliminating repeated per-field `.lowercase()` allocations during filtering.
+     */
+    val searchKeyLower: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildString(
+            name.length + hash.length + trackerDomain.length +
+                category.length + savePath.length + 16
+        ) {
+            append(name.lowercase())
+            append('\u0000')
+            append(hash.lowercase())
+            append('\u0000')
+            append(trackerDomain.lowercase())
+            append('\u0000')
+            append(category.lowercase())
+            append('\u0000')
+            append(savePath.lowercase())
+            if (tags.isNotEmpty()) {
+                for (tag in tags) {
+                    append('\u0000')
+                    append(tag.lowercase())
+                }
+            }
+        }
+    }
+
+    /** Convenience signal for qBittorrent 5.2+ (WebAPI >= 2.11.7) inline tracker announce flags. */
+    val hasInlineTrackerIssue: Boolean
+        get() = hasTrackerError || hasTrackerWarning || hasOtherAnnounceError
+
     companion object {
+        private const val NO_TRACKER_LABEL = "无 Tracker"
+        private const val MAX_TRACKER_DOMAIN_CACHE_SIZE = 4096
+        private val trackerDomainCache = ConcurrentHashMap<String, String>()
         private val fallbackDomainRegex = Regex("""^[a-zA-Z0-9+.\-]+://([^/:?#]+)""")
 
-        fun extractTrackerDomain(tracker: String): String {
-            if (tracker.isEmpty()) return "无 Tracker"
-            val host = try {
-                URI(tracker).host
-            } catch (_: Exception) {
-                null
+        private fun extractHostFast(tracker: String): String? {
+            val schemeEnd = tracker.indexOf("://")
+            if (schemeEnd <= 0) return null
+            for (idx in 0 until schemeEnd) {
+                val c = tracker[idx]
+                val valid = (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
+                    c == '+' || c == '.' || c == '-'
+                if (!valid) return null
             }
-            if (!host.isNullOrEmpty()) return host
+            val hostStart = schemeEnd + 3
+            val len = tracker.length
+            if (hostStart >= len) return null
+            var hostEnd = len
+            var seenColon = false
+            for (idx in hostStart until len) {
+                val c = tracker[idx]
+                if (c == '/' || c == '?' || c == '#') {
+                    if (!seenColon) hostEnd = idx
+                    break
+                }
+                // Userinfo, IPv6 brackets, whitespace, or non-ASCII: defer to URI/regex fallback
+                if (c == '@' || c == '[' || c == ']' || c <= ' ' || c.code > 127) {
+                    return null
+                }
+                if (c == ':' && !seenColon) {
+                    hostEnd = idx
+                    seenColon = true
+                }
+            }
+            if (hostEnd <= hostStart) return null
+            return tracker.substring(hostStart, hostEnd)
+        }
 
-            val match = fallbackDomainRegex.find(tracker)
-            val captured = match?.groupValues?.getOrNull(1)
-            if (!captured.isNullOrEmpty()) return captured
-            return "无 Tracker"
+        fun extractTrackerDomain(tracker: String): String {
+            if (tracker.isEmpty()) return NO_TRACKER_LABEL
+            trackerDomainCache[tracker]?.let { return it }
+
+            val resolved = extractHostFast(tracker) ?: run {
+                val host = try {
+                    URI(tracker).host
+                } catch (_: Exception) {
+                    null
+                }
+                if (!host.isNullOrEmpty()) {
+                    host
+                } else {
+                    val match = fallbackDomainRegex.find(tracker)
+                    val captured = match?.groupValues?.getOrNull(1)
+                    if (!captured.isNullOrEmpty()) captured else NO_TRACKER_LABEL
+                }
+            }
+
+            if (trackerDomainCache.size < MAX_TRACKER_DOMAIN_CACHE_SIZE) {
+                trackerDomainCache.putIfAbsent(tracker, resolved)
+            }
+            return resolved
         }
     }
 }
@@ -459,13 +541,23 @@ internal fun compareStandardNatural(a: String, b: String): Int {
             var endB = j
             while (endB < lenB && b[endB].isDigit()) endB++
 
-            val numA = a.substring(i, endA).trimStart('0')
-            val numB = b.substring(j, endB).trimStart('0')
-            if (numA.length != numB.length) {
-                return numA.length.compareTo(numB.length)
+            var nzA = i
+            while (nzA < endA && a[nzA] == '0') nzA++
+            var nzB = j
+            while (nzB < endB && b[nzB] == '0') nzB++
+
+            val sigLenA = endA - nzA
+            val sigLenB = endB - nzB
+            if (sigLenA != sigLenB) {
+                return sigLenA.compareTo(sigLenB)
             }
-            val cmp = numA.compareTo(numB)
-            if (cmp != 0) return cmp
+            var k = 0
+            while (k < sigLenA) {
+                val da = a[nzA + k]
+                val db = b[nzB + k]
+                if (da != db) return da.compareTo(db)
+                k++
+            }
             val lenDiff = (endA - i).compareTo(endB - j)
             if (lenDiff != 0) return lenDiff
             i = endA
@@ -479,6 +571,23 @@ internal fun compareStandardNatural(a: String, b: String): Int {
         }
     }
     return lenA.compareTo(lenB)
+}
+
+/**
+ * Safe sanitized performance logger for Android logcat (`TorrDeckPerf` tag).
+ * No-ops cleanly in pure JVM unit tests where `android.util.Log` is unmocked.
+ * Callers MUST NOT include IPs, URLs, credentials, or torrent names.
+ */
+object TorrDeckPerfLog {
+    const val TAG = "TorrDeckPerf"
+
+    fun i(message: String) {
+        try {
+            android.util.Log.i(TAG, message)
+        } catch (_: Throwable) {
+            // Pure JVM unit tests without Robolectric stub android.util.Log to throw RuntimeException
+        }
+    }
 }
 
 @Serializable

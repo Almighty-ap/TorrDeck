@@ -34,7 +34,10 @@ import io.github.almightymutsum1.torrdeck.widget.TorrDeckServerWidgetReceiver
 import io.github.almightymutsum1.torrdeck.widget.WidgetRefreshRunner
 import io.github.almightymutsum1.torrdeck.widget.WidgetServerPrefs
 import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -304,5 +307,101 @@ class AppWidgetsE2ETest {
             now = Instant.ofEpochSecond(1_760_000_000L)
         )
         assertEquals("#30D158", snapshot.accentHex)
+    }
+
+    @Test
+    fun f20_t2_06_headlessWidgetRefreshWithTransferInfoPreservesPreviousFreeSpaceAndClosesClient() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.requestUrl?.encodedPath) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=widget-free-sid; path=/")
+                        .setBody("Ok.")
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.7")
+                    // Real qBittorrent /api/v2/transfer/info NEVER returns free_space_on_disk
+                    "/api/v2/transfer/info" -> MockResponse().setResponseCode(200).setBody(
+                        """{"dl_info_speed":1048576,"up_info_speed":524288,"dl_info_data":100,"up_info_data":200,"connection_status":"connected"}"""
+                    )
+                    "/api/v2/transfer/speedLimitsMode" -> MockResponse().setResponseCode(200).setBody("0")
+                    "/api/v2/torrents/info" -> MockResponse().setResponseCode(200).setBody(
+                        """[{"hash":"w1","name":"LiveWidget.mkv","progress":0.5,"state":"downloading","dlspeed":1048576,"upspeed":0}]"""
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start(InetAddress.getByName("127.0.0.1"), 0)
+        val snapDir = File(context.cacheDir, "widget_freespace_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val qb = ServerConfig.create(
+                id = "qb-widget-free-1",
+                name = "Mock-QB",
+                url = "http://127.0.0.1:${qbMock.port}",
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT,
+                isDefault = true
+            )
+            val storage = InMemoryKeyValueStorage()
+            val creds = InMemoryCredentialStore()
+            PersistenceService.saveServers(listOf(qb), storage, creds)
+            val snapStorage = InMemoryKeyValueStorage()
+
+            // Seed previous snapshot with known freeSpaceOnDisk from main app syncMaindata
+            val previous = WidgetSnapshotBuilder.buildSnapshot(
+                servers = listOf(qb),
+                torrentsByServer = emptyMap(),
+                transferStateByServer = mapOf(
+                    qb.id to ServerTransferState(freeSpaceOnDisk = 500_000_000_000L)
+                ),
+                connectionStates = mapOf(qb.id to ServerConnectionState.Connected("v5.2.0")),
+                accentHex = "#0A84FF"
+            )
+            WidgetDataStore.saveSnapshot(previous, overrideDirectory = snapDir, overrideStorage = snapStorage)
+
+            val closedCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val defaultFactory = io.github.almightymutsum1.torrdeck.core.network.DefaultTorrentClientFactory()
+            val trackingFactory = object : io.github.almightymutsum1.torrdeck.core.network.TorrentClientFactory {
+                override fun create(
+                    server: ServerConfig,
+                    networkPathProvider: io.github.almightymutsum1.torrdeck.core.network.NetworkPathProviding
+                ): io.github.almightymutsum1.torrdeck.core.network.TorrentClientProtocol {
+                    val delegate = defaultFactory.create(server, networkPathProvider)
+                    return object : io.github.almightymutsum1.torrdeck.core.network.TorrentClientProtocol by delegate {
+                        override suspend fun syncForWidget() = delegate.syncForWidget()
+                        override fun close() {
+                            closedCount.incrementAndGet()
+                            delegate.close()
+                        }
+                    }
+                }
+            }
+
+            val refreshed = WidgetRefreshRunner.refreshHeadless(
+                storage = storage,
+                credentialStore = creds,
+                clientFactory = trackingFactory,
+                networkPathProvider = FakeNetworkPathProvider(),
+                snapshotDirectory = snapDir,
+                snapshotStorage = snapStorage
+            )
+
+            assertEquals(1, refreshed.onlineServerCount)
+            assertEquals(1_048_576L, refreshed.totalDownloadSpeed)
+            assertEquals(
+                "Headless widget sync via /transfer/info must preserve previous non-zero freeSpaceOnDisk",
+                500_000_000_000L,
+                refreshed.totalFreeSpaceOnDisk
+            )
+            assertEquals(500_000_000_000L, refreshed.servers.single().freeSpaceOnDisk)
+            assertEquals("Headless widget refresh must close temporary client in finally", 1, closedCount.get())
+        } finally {
+            snapDir.deleteRecursively()
+            runCatching { qbMock.shutdown() }
+        }
     }
 }

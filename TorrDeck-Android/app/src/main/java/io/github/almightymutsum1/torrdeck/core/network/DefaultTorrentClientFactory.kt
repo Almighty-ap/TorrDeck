@@ -18,9 +18,16 @@ import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.Source
+import okio.buffer
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -46,14 +53,24 @@ class DefaultTorrentClientFactory(
     }
 
     companion object {
-        fun defaultTorrDeckHttpClient(): OkHttpClient =
-            OkHttpClient.Builder()
+        fun defaultTorrDeckHttpClient(): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 12
+            }
+            // Keep idle connections strictly shorter than qBittorrent's hardcoded 7s HTTP keep-alive
+            // to avoid reusing server-closed half-open sockets and paying EOF/retry latency.
+            val connectionPool = ConnectionPool(10, 5, TimeUnit.SECONDS)
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(connectionPool)
                 .cookieJar(CookieJar.NO_COOKIES)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .callTimeout(15, TimeUnit.SECONDS)
                 .build()
+        }
     }
 }
 
@@ -72,6 +89,30 @@ internal data class StreamingJsonHttpResult(
     val errorBody: String
 )
 
+internal data class StreamHttpResult<T>(
+    val code: Int,
+    val setCookies: List<String>,
+    val transmissionSessionId: String?,
+    val value: T?,
+    val errorBody: String,
+    val httpMs: Long,
+    val parseMs: Long,
+    val payloadBytes: Long
+)
+
+private class ByteCountingSource(delegate: Source) : ForwardingSource(delegate) {
+    var bytesRead: Long = 0L
+        private set
+
+    override fun read(sink: Buffer, byteCount: Long): Long {
+        val read = super.read(sink, byteCount)
+        if (read > 0L) {
+            bytesRead += read
+        }
+        return read
+    }
+}
+
 internal fun OkHttpClient.withTimeoutSeconds(timeoutSeconds: Double): OkHttpClient {
     val timeoutMs = (timeoutSeconds * 1000.0).toLong().coerceAtLeast(100L)
     return newBuilder()
@@ -80,6 +121,90 @@ internal fun OkHttpClient.withTimeoutSeconds(timeoutSeconds: Double): OkHttpClie
         .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .build()
+}
+
+/**
+ * Configures timeouts for large streaming payloads (e.g. `sync/maindata`, `torrents/info`).
+ * Uses [connectTimeoutSeconds] for fast connection probing and [readTimeoutSeconds] for
+ * inter-packet idle stalls while disabling total `callTimeout` so valid multi-MB streams
+ * making steady progress are never killed prematurely.
+ */
+internal fun OkHttpClient.withStreamingTimeoutSeconds(
+    connectTimeoutSeconds: Double,
+    readTimeoutSeconds: Double
+): OkHttpClient {
+    val connectMs = (connectTimeoutSeconds * 1000.0).toLong().coerceAtLeast(100L)
+    val readMs = (readTimeoutSeconds * 1000.0).toLong().coerceAtLeast(100L)
+    return newBuilder()
+        .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
+        .readTimeout(readMs, TimeUnit.MILLISECONDS)
+        .writeTimeout(readMs, TimeUnit.MILLISECONDS)
+        .callTimeout(0L, TimeUnit.MILLISECONDS)
+        .build()
+}
+
+internal suspend fun <T> OkHttpClient.executeCallStreaming(
+    request: Request,
+    parser: (BufferedSource) -> T
+): StreamHttpResult<T> = withContext(Dispatchers.IO) {
+    val call = newCall(request)
+    val completionHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+        if (cause != null) {
+            call.cancel()
+        }
+    }
+    try {
+        val t0 = System.nanoTime()
+        call.execute().use { resp ->
+            val tHeaders = System.nanoTime()
+            val code = resp.code
+            val cookies = resp.headers("Set-Cookie")
+            val trSid = resp.header("X-Transmission-Session-Id")
+            val body = resp.body
+            if (code !in 200..299) {
+                val errText = body?.string() ?: ""
+                StreamHttpResult(
+                    code = code,
+                    setCookies = cookies,
+                    transmissionSessionId = trSid,
+                    value = null,
+                    errorBody = errText,
+                    httpMs = (tHeaders - t0) / 1_000_000L,
+                    parseMs = 0L,
+                    payloadBytes = errText.length.toLong()
+                )
+            } else if (body == null) {
+                StreamHttpResult(
+                    code = code,
+                    setCookies = cookies,
+                    transmissionSessionId = trSid,
+                    value = null,
+                    errorBody = "",
+                    httpMs = (tHeaders - t0) / 1_000_000L,
+                    parseMs = 0L,
+                    payloadBytes = 0L
+                )
+            } else {
+                val counting = ByteCountingSource(body.source())
+                val buffered = counting.buffer()
+                val tParseStart = System.nanoTime()
+                val parsed = parser(buffered)
+                val tParseEnd = System.nanoTime()
+                StreamHttpResult(
+                    code = code,
+                    setCookies = cookies,
+                    transmissionSessionId = trSid,
+                    value = parsed,
+                    errorBody = "",
+                    httpMs = (tHeaders - t0) / 1_000_000L,
+                    parseMs = (tParseEnd - tParseStart) / 1_000_000L,
+                    payloadBytes = counting.bytesRead
+                )
+            }
+        }
+    } finally {
+        completionHandle?.dispose()
+    }
 }
 
 internal suspend fun OkHttpClient.executeCall(request: Request): HttpResult =

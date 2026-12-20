@@ -108,4 +108,38 @@ class EndpointRouterTest {
         assertTrue(router.recordLocalFailure(now = t0))
         assertEquals(ServerEndpointRoute.LOCAL, router.currentCandidate(false, 1L, now = t0.plusSeconds(60)).route)
     }
+
+    @Test
+    fun testEffectiveTimeoutPromotesImmediatelyAfterLocalConfirmation() {
+        val server = ServerConfig(
+            name = "HomeNAS",
+            url = "https://nas.example.com",
+            localURL = "http://192.168.1.20:8080",
+            preferLocalURL = true
+        )
+        val router = EndpointRouter(
+            server = server,
+            localProbeTimeout = 2.5,
+            normalTimeout = 15.0,
+            cooldownSeconds = 60.0
+        )
+        val t0 = Instant.ofEpochSecond(1_760_000_000L)
+
+        // Before login confirms local, candidate and effectiveTimeout are 2.5s
+        val initialCandidate = router.currentCandidate(isCellularOnly = false, pathGeneration = 1L, now = t0)
+        assertEquals(ServerEndpointRoute.LOCAL, initialCandidate.route)
+        assertEquals(2.5, initialCandidate.timeout, 0.0001)
+        assertFalse(router.isLocalConfirmed)
+        assertEquals(2.5, router.effectiveTimeout(initialCandidate), 0.0001)
+
+        // Once auth/login calls markSuccess(LOCAL), effectiveTimeout for the same stale candidate
+        // must immediately promote to normalTimeout (15.0s) so sync/maindata never inherits 2.5s.
+        router.markSuccess(ServerEndpointRoute.LOCAL)
+        assertTrue(router.isLocalConfirmed)
+        assertEquals(15.0, router.effectiveTimeout(initialCandidate), 0.0001)
+
+        // Recording local failure demotes localConfirmed back to false
+        assertTrue(router.recordLocalFailure(now = t0))
+        assertFalse(router.isLocalConfirmed)
+    }
 }

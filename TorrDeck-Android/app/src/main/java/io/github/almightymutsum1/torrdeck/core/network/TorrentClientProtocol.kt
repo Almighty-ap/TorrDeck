@@ -65,19 +65,32 @@ data class AddTorrentRequest(
     val upLimitBytesPerSec: Long = 0
 )
 
+data class SyncPerfMetrics(
+    val httpMs: Long = 0L,
+    val parseMs: Long = 0L,
+    val mergeMs: Long = 0L,
+    val totalMs: Long = 0L,
+    val payloadBytes: Long = 0L,
+    val rid: Int = 0,
+    val isFullUpdate: Boolean = false,
+    val torrentCount: Int = 0
+)
+
 data class SyncDeltaResult(
     val fullUpdate: Boolean,
     val rid: Int,
     val version: String,
     val torrents: List<TorrentItem>,
     val removedHashes: List<String>,
-    val updatedTorrents: Map<String, TorrentItem>,
+    val updatedTorrents: Map<String, TorrentItem> = emptyMap(),
     val categories: List<TorrentCategory>,
     val categoriesRemoved: List<String>,
     val tags: List<String>,
     val tagsRemoved: List<String>,
     val transferState: ServerTransferState,
-    val activeRoute: ServerEndpointRoute = ServerEndpointRoute.REMOTE
+    val activeRoute: ServerEndpointRoute = ServerEndpointRoute.REMOTE,
+    val torrentsChanged: Boolean = true,
+    val perfMetrics: SyncPerfMetrics? = null
 )
 
 enum class QueueAction(val rawValue: String) {
@@ -95,6 +108,9 @@ interface NetworkPathProviding {
 interface TorrentClientProtocol {
     suspend fun testConnection(): String
     suspend fun syncMaindata(reset: Boolean = false): SyncDeltaResult
+    suspend fun syncForWidget(): SyncDeltaResult = syncMaindata(reset = true)
+    fun invalidateInFlightSync() {}
+    fun close() {}
     suspend fun addTorrents(request: AddTorrentRequest)
 
     suspend fun startTorrents(torrents: List<TorrentItem>)

@@ -349,12 +349,18 @@ object TrackerDiagnosticsEngine {
             return true
         }
         if (torrent.serverType == ServerType.QBITTORRENT) {
-            if (torrent.tracker.isEmpty() &&
-                torrent.trackersCount > 0 &&
-                !torrent.state.isPausedGroup &&
-                !torrent.state.isCheckingGroup
-            ) {
-                return true
+            if (!torrent.state.isPausedGroup && !torrent.state.isCheckingGroup) {
+                if (torrent.hasInlineTrackerIssue) {
+                    return true
+                }
+                val trimmedDomain = torrent.trackerDomain.trim()
+                val hasKnownTrackerDomain = trimmedDomain.isNotEmpty() && trimmedDomain != "无 Tracker"
+                if (torrent.tracker.isEmpty() &&
+                    !hasKnownTrackerDomain &&
+                    torrent.trackersCount > 0
+                ) {
+                    return true
+                }
             }
         }
         return false
