@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import TorrDeck
 
@@ -26,6 +27,115 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+/// Thread-safe, per-session isolated URLProtocol for concurrent tests (Singleflight, slow probes, parallel widget fetches).
+/// Dispatches handlers onto a concurrent queue so slow mock endpoints never block sibling requests on the same URLSession.
+final class IsolatedMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    static let tokenHeader = "X-TorrDeck-Mock-Token"
+    private static let handlers = OSAllocatedUnfairLock(initialState: [String: Handler]())
+    private static let dispatchQueue = DispatchQueue(
+        label: "io.github.almightymutsum1.torrdeck.tests.isolatedmock",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private let stopped = OSAllocatedUnfairLock(initialState: false)
+
+    static func register(handler: @escaping Handler) -> (session: URLSession, token: String) {
+        let token = UUID().uuidString
+        handlers.withLock { $0[token] = handler }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [IsolatedMockURLProtocol.self]
+        cfg.httpAdditionalHeaders = [tokenHeader: token]
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        return (URLSession(configuration: cfg), token)
+    }
+
+    static func unregister(token: String) {
+        handlers.withLock { _ = $0.removeValue(forKey: token) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.value(forHTTPHeaderField: tokenHeader) != nil
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let token = request.value(forHTTPHeaderField: Self.tokenHeader),
+              let handler = Self.handlers.withLock({ $0[token] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        let req = request
+        Self.dispatchQueue.async { [weak self] in
+            guard let self else { return }
+            if self.stopped.withLock({ $0 }) { return }
+            do {
+                let (resp, data) = try handler(req)
+                if self.stopped.withLock({ $0 }) { return }
+                self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                if self.stopped.withLock({ $0 }) { return }
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+    }
+
+    override func stopLoading() {
+        stopped.withLock { $0 = true }
+    }
+}
+
+private final class TestSignal: Sendable {
+    private struct State: Sendable {
+        var signalled: Bool = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func signal() {
+        let pending = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+            s.signalled = true
+            let w = s.waiters
+            s.waiters.removeAll()
+            return w
+        }
+        for cont in pending {
+            cont.resume()
+        }
+    }
+
+    func reset() {
+        state.withLock { s in
+            s.signalled = false
+        }
+    }
+
+    func wait() async {
+        let alreadySignalled = state.withLock { $0.signalled }
+        if alreadySignalled { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let resumeNow = state.withLock { s -> Bool in
+                if s.signalled { return true }
+                s.waiters.append(cont)
+                return false
+            }
+            if resumeNow {
+                cont.resume()
+            }
+        }
+    }
+}
+
 final class ProtocolClientTests: XCTestCase {
     private func makeMockSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
@@ -39,12 +149,15 @@ final class ProtocolClientTests: XCTestCase {
     }
 
     func testQBittorrentLoginSyncDeltaAndV5Stop() async throws {
-        var callCount = 0
-        var stopEndpointCalled = false
+        struct Counters: Sendable {
+            var callCount = 0
+            var stopEndpointCalled = false
+        }
+        let counters = OSAllocatedUnfairLock(initialState: Counters())
         let server = ServerConfig(name: "QB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
 
-        MockURLProtocol.handler = { req in
-            callCount += 1
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            counters.withLock { $0.callCount += 1 }
             let path = req.url?.path ?? ""
             let url = req.url!
             if path == "/api/v2/auth/login" {
@@ -55,6 +168,10 @@ final class ProtocolClientTests: XCTestCase {
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (resp, Data("v5.0.3".utf8))
             }
+            if path == "/api/v2/app/webapiVersion" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data("2.11.3".utf8))
+            }
             if path == "/api/v2/sync/maindata" {
                 let isFirst = (req.url?.query?.contains("rid=0") == true)
                 if isFirst {
@@ -62,8 +179,8 @@ final class ProtocolClientTests: XCTestCase {
                         "rid": 1,
                         "full_update": true,
                         "torrents": [
-                            "hash1": ["name": "Ubuntu 24.04", "size": 2_000_000_000, "progress": 0.5, "state": "downloading", "dlspeed": 102400],
-                            "hash2": ["name": "Debian 12", "size": 1_000_000_000, "progress": 1.0, "state": "uploading", "upspeed": 51200]
+                            "hash1": ["name": "Ubuntu 24.04", "size": 2_000_000_000, "progress": 0.5, "state": "downloading", "dlspeed": 102400, "added_on": 1_700_000_000],
+                            "hash2": ["name": "Debian 12", "size": 1_000_000_000, "progress": 1.0, "state": "uploading", "upspeed": 51200, "added_on": 1_700_000_001]
                         ],
                         "server_state": ["dl_info_speed": 102400, "up_info_speed": 51200, "free_space_on_disk": 50_000_000_000]
                     ]
@@ -83,26 +200,33 @@ final class ProtocolClientTests: XCTestCase {
                 }
             }
             if path == "/api/v2/torrents/stop" {
-                stopEndpointCalled = true
+                counters.withLock { $0.stopEndpointCalled = true }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
             }
             return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
         }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
 
-        let client = QBittorrentClient(server: server, session: makeMockSession())
+        let client = QBittorrentClient(server: server, session: session)
         let first = try await client.syncMaindata(reset: true)
         XCTAssertEqual(first.torrents.count, 2)
+        XCTAssertTrue(first.torrentsChanged)
         XCTAssertEqual(first.version, "v5.0.3")
 
         let delta = try await client.syncMaindata(reset: false)
         XCTAssertEqual(delta.torrents.count, 1)
+        XCTAssertTrue(delta.torrentsChanged)
         XCTAssertEqual(delta.torrents.first?.name, "Ubuntu 24.04")
         XCTAssertEqual(delta.torrents.first?.dlSpeed, 204800)
         XCTAssertEqual(delta.torrents.first?.progress ?? 0, 0.75, accuracy: 0.001)
 
         try await client.pauseTorrents(delta.torrents)
-        XCTAssertTrue(stopEndpointCalled)
-        XCTAssertGreaterThanOrEqual(callCount, 5)
+        let snapshot = counters.withLock { $0 }
+        XCTAssertTrue(snapshot.stopEndpointCalled)
+        XCTAssertGreaterThanOrEqual(snapshot.callCount, 5)
     }
 
     func testTransmission409SessionHandshakeAndParsing() async throws {
@@ -216,6 +340,12 @@ final class ProtocolClientTests: XCTestCase {
             let isCellularOnly: Bool
             let pathGeneration: Int
         }
+        struct Captured: Sendable {
+            var seenHosts: [String] = []
+            var maindataCFHeader: String?
+            var maindataLocalHeader: String?
+            var maindataCookieHeader: String?
+        }
 
         let server = ServerConfig(
             name: "DualQB",
@@ -232,15 +362,11 @@ final class ProtocolClientTests: XCTestCase {
             ]
         )
 
-        var seenHosts: [String] = []
-        var maindataCFHeader: String?
-        var maindataLocalHeader: String?
-        var maindataCookieHeader: String?
-
-        MockURLProtocol.handler = { req in
+        let captured = OSAllocatedUnfairLock(initialState: Captured())
+        let (session, token) = IsolatedMockURLProtocol.register { req in
             let url = req.url!
             let host = url.host ?? ""
-            seenHosts.append(host)
+            captured.withLock { $0.seenHosts.append(host) }
             if host == "192.168.1.99" {
                 throw URLError(.timedOut)
             }
@@ -252,9 +378,14 @@ final class ProtocolClientTests: XCTestCase {
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.0.4".utf8))
             }
             if url.path == "/api/v2/sync/maindata" {
-                maindataCFHeader = req.value(forHTTPHeaderField: "CF-Access-Client-Id")
-                maindataLocalHeader = req.value(forHTTPHeaderField: "X-Local-Only")
-                maindataCookieHeader = req.value(forHTTPHeaderField: "Cookie")
+                let cf = req.value(forHTTPHeaderField: "CF-Access-Client-Id")
+                let local = req.value(forHTTPHeaderField: "X-Local-Only")
+                let cookie = req.value(forHTTPHeaderField: "Cookie")
+                captured.withLock {
+                    $0.maindataCFHeader = cf
+                    $0.maindataLocalHeader = local
+                    $0.maindataCookieHeader = cookie
+                }
                 let payload = try JSONSerialization.data(withJSONObject: [
                     "rid": 1,
                     "full_update": true,
@@ -265,19 +396,24 @@ final class ProtocolClientTests: XCTestCase {
             }
             return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
         }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
 
         let client = QBittorrentClient(
             server: server,
-            session: makeMockSession(),
+            session: session,
             networkPath: FixedPath(isCellularOnly: false, pathGeneration: 1)
         )
         let result = try await client.syncMaindata(reset: true)
+        let snap = captured.withLock { $0 }
         XCTAssertEqual(result.activeRoute, .remote)
-        XCTAssertTrue(seenHosts.contains("192.168.1.99"))
-        XCTAssertTrue(seenHosts.contains("qb.remote.example"))
-        XCTAssertEqual(maindataCFHeader, "cf-id")
-        XCTAssertNil(maindataLocalHeader)
-        XCTAssertEqual(maindataCookieHeader, "proxy_auth=ok; SID=remoteSid")
+        XCTAssertTrue(snap.seenHosts.contains("192.168.1.99"))
+        XCTAssertTrue(snap.seenHosts.contains("qb.remote.example"))
+        XCTAssertEqual(snap.maindataCFHeader, "cf-id")
+        XCTAssertNil(snap.maindataLocalHeader)
+        XCTAssertEqual(snap.maindataCookieHeader, "proxy_auth=ok; SID=remoteSid")
     }
 
     func testQBittorrentDoesNotFallbackOn403AuthFailure() async {
@@ -468,11 +604,15 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertTrue(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.1.0", webApiVersion: ""))
         XCTAssertFalse(QBittorrentClient.supportsIncludeTrackers(appVersion: "v5.0.4", webApiVersion: ""))
 
+        struct BatchState: Sendable {
+            var infoCallCount = 0
+            var infoHashesQueries: [String?] = []
+            var perTorrentCalls = 0
+            var omitTrackersField = false
+        }
+
         let qbServer = ServerConfig(name: "QB51", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
-        var infoCallCount = 0
-        var infoHashesQueries: [String?] = []
-        var perTorrentCalls = 0
-        var omitTrackersField = false
+        let state = OSAllocatedUnfairLock(initialState: BatchState())
 
         var maindataTorrents: [String: [String: Any]] = [:]
         for i in 1...200 {
@@ -483,8 +623,16 @@ final class ProtocolClientTests: XCTestCase {
                 "tracker": "https://pt.example/announce"
             ]
         }
+        let maindataData = try JSONSerialization.data(withJSONObject: [
+            "rid": 1,
+            "full_update": true,
+            "torrents": maindataTorrents,
+            "categories": [String: Any](),
+            "tags": [String](),
+            "server_state": ["dl_info_speed": 0, "up_info_speed": 0]
+        ])
 
-        MockURLProtocol.handler = { req in
+        let (session, token) = IsolatedMockURLProtocol.register { req in
             let url = req.url!
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             switch url.path {
@@ -496,25 +644,19 @@ final class ProtocolClientTests: XCTestCase {
             case "/api/v2/app/webapiVersion":
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
             case "/api/v2/sync/maindata":
-                let payload: [String: Any] = [
-                    "rid": 1,
-                    "full_update": true,
-                    "torrents": maindataTorrents,
-                    "categories": [String: Any](),
-                    "tags": [String](),
-                    "server_state": ["dl_info_speed": 0, "up_info_speed": 0]
-                ]
-                let data = try JSONSerialization.data(withJSONObject: payload)
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, maindataData)
             case "/api/v2/torrents/info":
-                infoCallCount += 1
                 let includeTrackers = components?.queryItems?.first(where: { $0.name == "includeTrackers" })?.value
                 XCTAssertEqual(includeTrackers, "true")
                 let hashesQuery = components?.queryItems?.first(where: { $0.name == "hashes" })?.value
-                infoHashesQueries.append(hashesQuery)
+                let shouldOmit = state.withLock { s -> Bool in
+                    s.infoCallCount += 1
+                    s.infoHashesQueries.append(hashesQuery)
+                    return s.omitTrackersField
+                }
                 let targetHashes = hashesQuery?.split(separator: "|").map(String.init) ?? (1...200).map { "h\($0)" }
                 let items: [[String: Any]] = targetHashes.map { h in
-                    if omitTrackersField {
+                    if shouldOmit {
                         return ["hash": h, "name": h]
                     }
                     let isH1 = h == "h1"
@@ -536,7 +678,7 @@ final class ProtocolClientTests: XCTestCase {
                 let data = try JSONSerialization.data(withJSONObject: items)
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
             case "/api/v2/torrents/trackers":
-                perTorrentCalls += 1
+                state.withLock { $0.perTorrentCalls += 1 }
                 let h = components?.queryItems?.first(where: { $0.name == "hash" })?.value ?? ""
                 let isH1 = h == "h1"
                 let payload: [[String: Any]] = [[
@@ -551,8 +693,12 @@ final class ProtocolClientTests: XCTestCase {
                 return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
             }
         }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
 
-        let qbClient = QBittorrentClient(server: qbServer, session: makeMockSession())
+        let qbClient = QBittorrentClient(server: qbServer, session: session)
         let sync = try await qbClient.syncMaindata(reset: true)
         XCTAssertEqual(sync.torrents.count, 200)
         let supportsBatch = await qbClient.supportsBatchTrackers
@@ -560,10 +706,11 @@ final class ProtocolClientTests: XCTestCase {
 
         // 1. Full batch uses single unfiltered /torrents/info?includeTrackers=true
         let fullBatch = try await qbClient.fetchTrackersBatch(for: sync.torrents, maxConcurrency: 8, onProgress: nil)
+        let snap1 = state.withLock { $0 }
         XCTAssertEqual(fullBatch.count, 200)
-        XCTAssertEqual(infoCallCount, 1)
-        XCTAssertNil(infoHashesQueries[0])
-        XCTAssertEqual(perTorrentCalls, 0)
+        XCTAssertEqual(snap1.infoCallCount, 1)
+        XCTAssertNil(snap1.infoHashesQueries[0])
+        XCTAssertEqual(snap1.perTorrentCalls, 0)
         XCTAssertEqual(fullBatch["h1"]?.first?.status, 4)
         XCTAssertEqual(fullBatch["h1"]?.first?.msg, "Unregistered torrent")
         XCTAssertEqual(fullBatch["h1"]?.first?.numLeeches, 3)
@@ -572,16 +719,18 @@ final class ProtocolClientTests: XCTestCase {
         // 2. Small subset uses hashes=... query filter in single request
         let subset = sync.torrents.filter { $0.hash == "h1" || $0.hash == "h2" }
         let subsetBatch = try await qbClient.fetchTrackersBatch(for: subset, maxConcurrency: 8, onProgress: nil)
+        let snap2 = state.withLock { $0 }
         XCTAssertEqual(subsetBatch.count, 2)
-        XCTAssertEqual(infoCallCount, 2)
-        XCTAssertEqual(Set(infoHashesQueries[1]?.split(separator: "|").map(String.init) ?? []), Set(["h1", "h2"]))
-        XCTAssertEqual(perTorrentCalls, 0)
+        XCTAssertEqual(snap2.infoCallCount, 2)
+        XCTAssertEqual(Set(snap2.infoHashesQueries[1]?.split(separator: "|").map(String.init) ?? []), Set(["h1", "h2"]))
+        XCTAssertEqual(snap2.perTorrentCalls, 0)
 
         // 3. Fallback if server omits "trackers" key despite 5.1.0 version
-        omitTrackersField = true
+        state.withLock { $0.omitTrackersField = true }
         let fallbackBatch = try await qbClient.fetchTrackersBatch(for: subset, maxConcurrency: 4, onProgress: nil)
+        let snap3 = state.withLock { $0 }
         XCTAssertEqual(fallbackBatch.count, 2)
-        XCTAssertEqual(perTorrentCalls, 2)
+        XCTAssertEqual(snap3.perTorrentCalls, 2)
         XCTAssertEqual(fallbackBatch["h1"]?.first?.msg, "Fallback unregistered")
         let supportsBatchAfterFallback = await qbClient.supportsBatchTrackers
         XCTAssertFalse(supportsBatchAfterFallback)
@@ -687,5 +836,688 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertEqual(second.torrents.count, 1)
         XCTAssertEqual(second.torrents.first?.hash, "h10")
         XCTAssertEqual(second.torrents.first?.upSpeed, 300)
+        XCTAssertTrue(second.torrentsChanged)
+    }
+
+    func testServerURLSessionFactoryConfigurationTuning() {
+        let cfg = ServerURLSessionFactory.makeDefaultConfiguration()
+        XCTAssertNil(cfg.urlCache)
+        XCTAssertEqual(cfg.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertNil(cfg.httpCookieStorage)
+        XCTAssertFalse(cfg.httpShouldSetCookies)
+        XCTAssertEqual(cfg.httpMaximumConnectionsPerHost, 12)
+        XCTAssertEqual(cfg.timeoutIntervalForRequest, 15.0, accuracy: 0.001)
+        XCTAssertEqual(cfg.timeoutIntervalForResource, 60.0, accuracy: 0.001)
+
+        let normalServer = ServerConfig(name: "Normal", url: "https://qb.example.com", type: .qbittorrent, allowInvalidTLS: false)
+        let normalBuilt = ServerURLSessionFactory.makeSession(for: normalServer)
+        XCTAssertFalse(normalBuilt.ownsSession)
+        XCTAssertTrue(normalBuilt.session === ServerURLSessionFactory.defaultSession)
+        XCTAssertFalse(normalBuilt.session === URLSession.shared)
+
+        let tlsServer = ServerConfig(name: "SelfSigned", url: "https://192.168.1.50:8443", type: .qbittorrent, allowInvalidTLS: true)
+        let tlsBuilt = ServerURLSessionFactory.makeSession(for: tlsServer)
+        XCTAssertTrue(tlsBuilt.ownsSession)
+        XCTAssertEqual(tlsBuilt.session.configuration.httpMaximumConnectionsPerHost, 12)
+        XCTAssertFalse(tlsBuilt.session.configuration.httpShouldSetCookies)
+        tlsBuilt.session.finishTasksAndInvalidate()
+    }
+
+    func testQBittorrentSingleflightDeduplicatesConcurrentNonResetSyncsAndResetsRidOnError() async throws {
+        struct State: Sendable {
+            var loginCalls = 0
+            var maindataCalls = 0
+            var receivedRids: [String] = []
+            var failNextIncremental = false
+            var holdMaindata = true
+        }
+        let state = OSAllocatedUnfairLock(initialState: State())
+        let maindataEntered = TestSignal()
+        let maindataRelease = DispatchSemaphore(value: 0)
+        let server = ServerConfig(name: "SFQB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            switch url.path {
+            case "/api/v2/auth/login":
+                state.withLock { $0.loginCalls += 1 }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=sf-sid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.1.0".utf8))
+            case "/api/v2/app/webapiVersion":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
+            case "/api/v2/sync/maindata":
+                let shouldHold = state.withLock { $0.holdMaindata }
+                if shouldHold {
+                    maindataEntered.signal()
+                    _ = maindataRelease.wait(timeout: .now() + 5)
+                }
+                let queryRid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "rid" })?.value ?? ""
+                let (callNum, shouldFail): (Int, Bool) = state.withLock { s in
+                    s.maindataCalls += 1
+                    s.receivedRids.append(queryRid)
+                    let fail = s.failNextIncremental && queryRid != "0"
+                    if fail { s.failNextIncremental = false }
+                    return (s.maindataCalls, fail)
+                }
+                if shouldFail {
+                    return (HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data("Internal Error".utf8))
+                }
+                if queryRid == "0" {
+                    let payload = #"{"rid":1,"full_update":true,"torrents":{"h1":{"name":"Item1","size":1024,"state":"downloading","added_on":1700000000}},"server_state":{"dl_info_speed":100}}"#
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+                }
+                let payload = "{\"rid\":\(callNum + 1),\"full_update\":false,\"server_state\":{\"dl_info_speed\":\(callNum * 100)}}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            state.withLock { $0.holdMaindata = false }
+            maindataRelease.signal()
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+
+        // 5 waves x 8 concurrent non-reset syncs must coalesce deterministically to 5 HTTP maindata calls & 1 login
+        for _ in 0..<5 {
+            maindataEntered.reset()
+            let started = OSAllocatedUnfairLock(initialState: 0)
+            let allLaunched = TestSignal()
+
+            let releaser = Task {
+                await maindataEntered.wait()
+                await allLaunched.wait()
+                // Yield briefly so all 7 sibling tasks enter the actor and attach to inFlightNormalSyncTask
+                try? await Task.sleep(for: .milliseconds(15))
+                maindataRelease.signal()
+            }
+
+            let waveResults = try await withThrowingTaskGroup(of: SyncDeltaResult.self) { group in
+                for _ in 0..<8 {
+                    group.addTask {
+                        let count = started.withLock { v -> Int in v += 1; return v }
+                        if count == 8 { allLaunched.signal() }
+                        return try await client.syncMaindata(reset: false)
+                    }
+                }
+                var results: [SyncDeltaResult] = []
+                for try await res in group {
+                    results.append(res)
+                }
+                return results
+            }
+            await releaser.value
+            XCTAssertEqual(waveResults.count, 8)
+            XCTAssertEqual(Set(waveResults.map(\.rid)).count, 1)
+        }
+
+        let afterWaves = state.withLock { $0 }
+        XCTAssertEqual(afterWaves.loginCalls, 1)
+        XCTAssertEqual(afterWaves.maindataCalls, 5)
+        XCTAssertEqual(afterWaves.receivedRids.first, "0")
+
+        // Incremental 500 error must reset rid=0 while allowing clean recovery on next non-reset sync
+        state.withLock {
+            $0.holdMaindata = false
+            $0.failNextIncremental = true
+        }
+        do {
+            _ = try await client.syncMaindata(reset: false)
+            XCTFail("Expected HTTP 500 server error")
+        } catch TorrentClientError.serverError(let code, _) {
+            XCTAssertEqual(code, 500)
+        }
+
+        let recovered = try await client.syncMaindata(reset: false)
+        XCTAssertTrue(recovered.fullUpdate)
+        XCTAssertEqual(recovered.torrents.count, 1)
+        let finalRids = state.withLock { $0.receivedRids }
+        XCTAssertEqual(finalRids.last, "0")
+    }
+
+    func testQBittorrentColdStartDoesNotSerializeMaindataBehindSlowVersionProbes() async throws {
+        struct ProbeState: Sendable {
+            var stopCalled = false
+            var pauseCalled = false
+        }
+        let probeState = OSAllocatedUnfairLock(initialState: ProbeState())
+        let server = ServerConfig(name: "SlowVerQB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            switch url.path {
+            case "/api/v2/auth/login":
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=cold-sid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                Thread.sleep(forTimeInterval: 0.55)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.0.4".utf8))
+            case "/api/v2/app/webapiVersion":
+                Thread.sleep(forTimeInterval: 0.55)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.3".utf8))
+            case "/api/v2/sync/maindata":
+                let payload = #"{"rid":1,"full_update":true,"torrents":{"h1":{"name":"FastMaindata","size":1000,"state":"downloading","added_on":1700000000}},"server_state":{"dl_info_speed":10}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            case "/api/v2/torrents/stop":
+                probeState.withLock { $0.stopCalled = true }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            case "/api/v2/torrents/pause":
+                probeState.withLock { $0.pauseCalled = true }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+        let start = ContinuousClock.now
+        let first = try await client.syncMaindata(reset: true)
+        let elapsed = start.duration(to: ContinuousClock.now)
+        let elapsedMs = elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+
+        XCTAssertEqual(first.torrents.count, 1)
+        // Must NOT serialize behind the 550ms version probe (only bounded 150ms grace window)
+        XCTAssertLessThan(elapsedMs, 450)
+
+        // Version-sensitive pause MUST wait for the background v5.0.4 probe and hit /torrents/stop
+        try await client.pauseTorrents(first.torrents)
+        let finalState = probeState.withLock { $0 }
+        XCTAssertTrue(finalState.stopCalled)
+        XCTAssertFalse(finalState.pauseCalled)
+    }
+
+    func testCancelledVersionProbeDoesNotClobberNewSessionVersionDetection() async throws {
+        struct SessionState: Sendable {
+            var loginCount = 0
+            var stopCalled = false
+        }
+        let state = OSAllocatedUnfairLock(initialState: SessionState())
+        let server = ServerConfig(name: "RaceQB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            let cookie = req.value(forHTTPHeaderField: "Cookie") ?? ""
+            switch url.path {
+            case "/api/v2/auth/login":
+                let count = state.withLock { s -> Int in
+                    s.loginCount += 1
+                    return s.loginCount
+                }
+                let sid = (count == 1) ? "old-v4-sid" : "new-v5-sid"
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=\(sid); path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                if cookie.contains("old-v4-sid") {
+                    Thread.sleep(forTimeInterval: 0.35)
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v4.6.5".utf8))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.1.0".utf8))
+            case "/api/v2/app/webapiVersion":
+                if cookie.contains("old-v4-sid") {
+                    Thread.sleep(forTimeInterval: 0.35)
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.9.3".utf8))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
+            case "/api/v2/sync/maindata":
+                let payload = #"{"rid":1,"full_update":true,"torrents":{"h1":{"name":"T","size":100,"state":"downloading","added_on":1700000000}}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            case "/api/v2/torrents/stop":
+                state.withLock { $0.stopCalled = true }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+        // Session 1 starts slow v4.6.5 probe and returns after 150ms grace
+        let first = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(first.torrents.count, 1)
+
+        // Session 2 immediately re-authenticates as v5.1.0 (cancelling old probe)
+        let ver = try await client.testConnection()
+        XCTAssertEqual(ver, "v5.1.0")
+
+        // Wait past old v4.6.5 probe completion window and verify v5.1.0 state was NOT clobbered
+        try await Task.sleep(nanoseconds: 450_000_000)
+        let supportsBatch = await client.supportsBatchTrackers
+        XCTAssertTrue(supportsBatch)
+        try await client.pauseTorrents(first.torrents)
+        XCTAssertTrue(state.withLock { $0.stopCalled })
+    }
+
+    func testQBittorrentSyncForWidgetUsesLightweightEndpointsAndFallsBackOn404() async throws {
+        struct WidgetCallState: Sendable {
+            var maindataCalls = 0
+            var transferInfoCalls = 0
+            var torrentsInfoCalls = 0
+            var altSpeedCalls = 0
+            var return404ForTransferInfo = false
+        }
+        let callState = OSAllocatedUnfairLock(initialState: WidgetCallState())
+        let server = ServerConfig(name: "WidgetQB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            switch url.path {
+            case "/api/v2/auth/login":
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=w-sid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.1.2".utf8))
+            case "/api/v2/app/webapiVersion":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
+            case "/api/v2/transfer/info":
+                let is404 = callState.withLock { s -> Bool in
+                    s.transferInfoCalls += 1
+                    return s.return404ForTransferInfo
+                }
+                if is404 {
+                    return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("Not Found".utf8))
+                }
+                let json = #"{"dl_info_speed":512000,"up_info_speed":256000,"dl_info_data":10000,"up_info_data":20000,"dl_rate_limit":0,"up_rate_limit":0,"connection_status":"connected"}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            case "/api/v2/torrents/info":
+                callState.withLock { $0.torrentsInfoCalls += 1 }
+                let json = #"[{"hash":"w1","name":"WidgetMovie","progress":0.8,"state":"downloading","dlspeed":512000,"upspeed":1000,"unused_nested":{"a":[1,2,3]}}]"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            case "/api/v2/transfer/speedLimitsMode":
+                callState.withLock { $0.altSpeedCalls += 1 }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("1".utf8))
+            case "/api/v2/sync/maindata":
+                callState.withLock { $0.maindataCalls += 1 }
+                let json = #"{"rid":1,"full_update":true,"torrents":{"fb1":{"name":"FallbackItem","size":999,"state":"uploading","upspeed":4096,"added_on":1700000000}},"server_state":{"dl_info_speed":0,"up_info_speed":4096,"free_space_on_disk":999999}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+
+        // 1. Lightweight parallel path must NOT touch sync/maindata
+        let light = try await client.syncForWidget()
+        XCTAssertEqual(light.torrents.count, 1)
+        XCTAssertEqual(light.torrents.first?.name, "WidgetMovie")
+        XCTAssertEqual(light.torrents.first?.dlSpeed, 512000)
+        XCTAssertEqual(light.transferState.dlInfoSpeed, 512000)
+        XCTAssertTrue(light.transferState.useAltSpeedLimits)
+        XCTAssertNotNil(light.perfMetrics)
+        let s1 = callState.withLock { $0 }
+        XCTAssertEqual(s1.maindataCalls, 0)
+        XCTAssertEqual(s1.transferInfoCalls, 1)
+        XCTAssertEqual(s1.torrentsInfoCalls, 1)
+        XCTAssertEqual(s1.altSpeedCalls, 1)
+
+        // 2. HTTP 404 on lightweight endpoint falls back cleanly to syncMaindata(reset: true)
+        callState.withLock { $0.return404ForTransferInfo = true }
+        let fallback = try await client.syncForWidget()
+        XCTAssertEqual(fallback.torrents.count, 1)
+        XCTAssertEqual(fallback.torrents.first?.hash, "fb1")
+        XCTAssertEqual(fallback.transferState.freeSpaceOnDisk, 999999)
+        XCTAssertEqual(callState.withLock { $0.maindataCalls }, 1)
+    }
+
+    func testTransmissionIncrementalNoChangeSetsTorrentsChangedFalse() async throws {
+        let step = OSAllocatedUnfairLock(initialState: 0)
+        let server = ServerConfig(name: "TRNoOp", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            let rawBody = Self.readRequestBody(req)
+            let json = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+            let method = (json["method"] as? String) ?? ""
+            let payload: [String: Any]
+            switch method {
+            case "session-get":
+                payload = ["result": "success", "arguments": ["version": "4.0.6", "download-dir-free-space": 800_000]]
+            case "session-stats":
+                payload = ["result": "success", "arguments": ["downloadSpeed": 0, "uploadSpeed": 0]]
+            case "torrent-get":
+                let call = step.withLock { v -> Int in v += 1; return v }
+                if call == 1 {
+                    payload = [
+                        "result": "success",
+                        "arguments": [
+                            "torrents": [
+                                ["id": 1, "hashString": "h1", "name": "Stable", "totalSize": 1000, "percentDone": 1.0, "status": 6]
+                            ]
+                        ]
+                    ]
+                } else {
+                    payload = ["result": "success", "arguments": ["torrents": [], "removed": []]]
+                }
+            default:
+                payload = ["result": "success", "arguments": [:]]
+            }
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = TransmissionClient(server: server, session: session)
+        let first = try await client.syncMaindata(reset: true)
+        XCTAssertTrue(first.torrentsChanged)
+        XCTAssertEqual(first.torrents.count, 1)
+
+        let second = try await client.syncMaindata(reset: false)
+        XCTAssertFalse(second.torrentsChanged)
+        XCTAssertTrue(second.updatedTorrents.isEmpty)
+        XCTAssertEqual(second.torrents.count, 1)
+        XCTAssertEqual(second.torrents.first?.hash, "h1")
+    }
+
+    func testQBittorrentEnsureAuthenticatedNoErrorPoisoningAnd403Relogin() async throws {
+        struct AuthState: Sendable {
+            var loginCalls = 0
+            var failFirstLogin = true
+            var validSid = "sid-1"
+            var logCalls = 0
+        }
+        let authState = OSAllocatedUnfairLock(initialState: AuthState())
+        let server = ServerConfig(name: "AuthRaceQB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            let cookie = req.value(forHTTPHeaderField: "Cookie") ?? ""
+            switch url.path {
+            case "/api/v2/auth/login":
+                let (callNum, shouldFail) = authState.withLock { s -> (Int, Bool) in
+                    s.loginCalls += 1
+                    let fail = s.failFirstLogin && s.loginCalls == 1
+                    return (s.loginCalls, fail)
+                }
+                if shouldFail {
+                    return (HTTPURLResponse(url: url, statusCode: 502, httpVersion: nil, headerFields: nil)!, Data("Bad Gateway".utf8))
+                }
+                let nextSid = "sid-\(callNum)"
+                authState.withLock { $0.validSid = nextSid }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=\(nextSid); path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.2.0".utf8))
+            case "/api/v2/app/webapiVersion":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.7".utf8))
+            case "/api/v2/log/main":
+                let activeSid = authState.withLock { s -> String in
+                    s.logCalls += 1
+                    return s.validSid
+                }
+                if !cookie.contains("SID=\(activeSid)") {
+                    return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, Data("Forbidden".utf8))
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("[]".utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+
+        // 1. First login fails with HTTP 502 -> must clear inFlightLoginTask atomically (no error poisoning)
+        do {
+            _ = try await client.fetchServerLogs(lastKnownId: -1)
+            XCTFail("Expected HTTP 502")
+        } catch TorrentClientError.serverError(let code, _) {
+            XCTAssertEqual(code, 502)
+        }
+
+        // Immediate next call must trigger a fresh login (sid-2) and succeed
+        let logs1 = try await client.fetchServerLogs(lastKnownId: -1)
+        XCTAssertTrue(logs1.isEmpty)
+        XCTAssertEqual(authState.withLock { $0.loginCalls }, 2)
+
+        // 2. Rotate server-side SID to force HTTP 403 on sid-2 across 4 concurrent requests ->
+        // must re-login cleanly (never reuse rejected sid-2) and coalesce concurrent 403 re-logins
+        authState.withLock { $0.validSid = "expired-old" }
+        let concurrentResults = try await withThrowingTaskGroup(of: Int.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    try await client.fetchServerLogs(lastKnownId: -1).count
+                }
+            }
+            var counts: [Int] = []
+            for try await c in group { counts.append(c) }
+            return counts
+        }
+        XCTAssertEqual(concurrentResults, [0, 0, 0, 0])
+        XCTAssertEqual(authState.withLock { $0.loginCalls }, 3, "Concurrent 403s must coalesce into a single re-login")
+    }
+
+    func testQBittorrentPostMutationSyncBypassesPreMutationSingleflightAndCancelledResetPreservesCache() async throws {
+        struct SyncState: Sendable {
+            var maindataCalls = 0
+            var receivedRids: [String] = []
+            var mutated = false
+            var holdCallNumber: Int? = nil
+        }
+        let syncState = OSAllocatedUnfairLock(initialState: SyncState())
+        let heldEntered = TestSignal()
+        let heldRelease = DispatchSemaphore(value: 0)
+        let server = ServerConfig(name: "MutQB", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            switch url.path {
+            case "/api/v2/auth/login":
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=mut-sid; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.1.0".utf8))
+            case "/api/v2/app/webapiVersion":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
+            case "/api/v2/torrents/stop", "/api/v2/torrents/pause":
+                syncState.withLock { $0.mutated = true }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            case "/api/v2/sync/maindata":
+                let queryRid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "rid" })?.value ?? ""
+                let (callNum, shouldHold) = syncState.withLock { s -> (Int, Bool) in
+                    s.maindataCalls += 1
+                    s.receivedRids.append(queryRid)
+                    return (s.maindataCalls, s.holdCallNumber == s.maindataCalls)
+                }
+                if shouldHold {
+                    heldEntered.signal()
+                    _ = heldRelease.wait(timeout: .now() + 5)
+                }
+                if callNum == 1 {
+                    let body = #"{"rid":1,"full_update":true,"torrents":{"h1":{"name":"Item1","size":1000,"state":"downloading","added_on":1700000000}}}"#
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+                }
+                let isMutated = syncState.withLock { $0.mutated }
+                if callNum == 2 {
+                    // Pre-mutation poll response captured before mutation
+                    let body = #"{"rid":2,"full_update":false,"torrents":{"h1":{"state":"downloading"}}}"#
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+                }
+                let stateStr = isMutated ? "stoppedDL" : "downloading"
+                let body = "{\"rid\":\(callNum),\"full_update\":false,\"torrents\":{\"h1\":{\"state\":\"\(stateStr)\"}}}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            heldRelease.signal()
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+        let initial = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(initial.torrents.first?.state, .downloading)
+
+        // 1. Start slow pre-mutation poll (call #2) holding syncGate & inFlightNormalSyncTask
+        syncState.withLock { $0.holdCallNumber = 2 }
+        heldEntered.reset()
+        let prePollTask = Task { try await client.syncMaindata(reset: false) }
+        await heldEntered.wait()
+
+        // 2. Mutation completes while pre-mutation poll is in flight (invalidates inFlightNormalSyncTask)
+        try await client.pauseTorrents(initial.torrents)
+
+        // 3. Post-mutation sync MUST NOT coalesce onto call #2; it must wait for syncGate and issue call #3
+        let postSyncTask = Task { try await client.syncMaindata(reset: false) }
+        try await Task.sleep(for: .milliseconds(20))
+        heldRelease.signal()
+
+        let preResult = try await prePollTask.value
+        let postResult = try await postSyncTask.value
+        XCTAssertEqual(preResult.rid, 2)
+        XCTAssertEqual(postResult.rid, 3)
+        XCTAssertEqual(postResult.torrents.first?.state, .pausedDL)
+        XCTAssertEqual(syncState.withLock { $0.maindataCalls }, 3)
+
+        // 4. Cancelled queued syncMaindata(reset: true) MUST NOT wipe rid or cachedTorrents
+        syncState.withLock { $0.holdCallNumber = 4 }
+        heldEntered.reset()
+        let holdingPoll = Task { try await client.syncMaindata(reset: false) }
+        await heldEntered.wait()
+
+        let cancelledReset = Task { try await client.syncMaindata(reset: true) }
+        try await Task.sleep(for: .milliseconds(20))
+        cancelledReset.cancel()
+        heldRelease.signal()
+
+        _ = try await holdingPoll.value
+        do {
+            _ = try await cancelledReset.value
+            XCTFail("Expected CancellationError for cancelled reset: true")
+        } catch is CancellationError {
+            // expected
+        }
+
+        // Next non-reset sync must STILL send incremental rid=4 (cache/rid was NOT wiped!)
+        syncState.withLock { $0.holdCallNumber = nil }
+        let afterCancelledReset = try await client.syncMaindata(reset: false)
+        XCTAssertEqual(afterCancelledReset.torrents.count, 1)
+        XCTAssertEqual(syncState.withLock { $0.receivedRids.last }, "4")
+    }
+
+    func testTransmissionOverlappingIncrementalAndFailingResetPreservesCachedTorrents() async throws {
+        struct TRState: Sendable {
+            var torrentGetCalls = 0
+            var failNextFullSync = false
+            var holdCallNumber: Int? = nil
+        }
+        let trState = OSAllocatedUnfairLock(initialState: TRState())
+        let heldEntered = TestSignal()
+        let heldRelease = DispatchSemaphore(value: 0)
+        let server = ServerConfig(name: "TRGate", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            let rawBody = Self.readRequestBody(req)
+            let json = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+            let method = (json["method"] as? String) ?? ""
+            let args = (json["arguments"] as? [String: Any]) ?? [:]
+
+            switch method {
+            case "session-get":
+                let payload: [String: Any] = ["result": "success", "arguments": ["version": "4.0.6", "download-dir-free-space": 500_000]]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, try JSONSerialization.data(withJSONObject: payload))
+            case "session-stats":
+                let payload: [String: Any] = ["result": "success", "arguments": ["downloadSpeed": 0, "uploadSpeed": 0]]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, try JSONSerialization.data(withJSONObject: payload))
+            case "torrent-get":
+                let isIncremental = (args["ids"] as? String) == "recently-active"
+                let (callNum, shouldHold, shouldFail) = trState.withLock { s -> (Int, Bool, Bool) in
+                    s.torrentGetCalls += 1
+                    let fail = !isIncremental && s.failNextFullSync
+                    if fail { s.failNextFullSync = false }
+                    return (s.torrentGetCalls, s.holdCallNumber == s.torrentGetCalls, fail)
+                }
+                if shouldHold {
+                    heldEntered.signal()
+                    _ = heldRelease.wait(timeout: .now() + 5)
+                }
+                if shouldFail {
+                    return (HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data("Server Error".utf8))
+                }
+                let payload: [String: Any]
+                if callNum == 1 {
+                    payload = [
+                        "result": "success",
+                        "arguments": [
+                            "torrents": [
+                                ["id": 1, "hashString": "h1", "name": "Seed1", "totalSize": 1000, "percentDone": 1.0, "status": 6],
+                                ["id": 2, "hashString": "h2", "name": "Seed2", "totalSize": 2000, "percentDone": 1.0, "status": 6]
+                            ]
+                        ]
+                    ]
+                } else {
+                    payload = ["result": "success", "arguments": ["torrents": [], "removed": []]]
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, try JSONSerialization.data(withJSONObject: payload))
+            default:
+                let payload: [String: Any] = ["result": "success", "arguments": [:]]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, try JSONSerialization.data(withJSONObject: payload))
+            }
+        }
+        defer {
+            heldRelease.signal()
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = TransmissionClient(server: server, session: session)
+        let first = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(first.torrents.count, 2)
+
+        // Start incremental sync (call #2) holding syncGate; concurrently start a reset: true that fails with 500
+        trState.withLock {
+            $0.holdCallNumber = 2
+            $0.failNextFullSync = true
+        }
+        heldEntered.reset()
+        let incTask = Task { try await client.syncMaindata(reset: false) }
+        await heldEntered.wait()
+
+        let failingResetTask = Task { try await client.syncMaindata(reset: true) }
+        try await Task.sleep(for: .milliseconds(20))
+        heldRelease.signal()
+
+        let incRes = try await incTask.value
+        XCTAssertEqual(incRes.torrents.count, 2, "Overlapping reset: true must not wipe cache beneath in-flight incremental sync")
+        XCTAssertFalse(incRes.torrentsChanged)
+
+        do {
+            _ = try await failingResetTask.value
+            XCTFail("Expected HTTP 500 from reset: true")
+        } catch TorrentClientError.serverError(let code, _) {
+            XCTAssertEqual(code, 500)
+        }
+
+        // Subsequent incremental sync MUST still preserve both inactive seeding torrents
+        trState.withLock { $0.holdCallNumber = nil }
+        let afterFailure = try await client.syncMaindata(reset: false)
+        XCTAssertEqual(afterFailure.torrents.count, 2)
+        XCTAssertEqual(Set(afterFailure.torrents.map(\.hash)), Set(["h1", "h2"]))
     }
 }

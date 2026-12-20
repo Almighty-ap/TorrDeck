@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import SwiftUI
 import WidgetKit
 #if canImport(UIKit)
@@ -74,6 +75,28 @@ struct AppNavigationState: Equatable, Sendable {
 
     var showsSearchTab: Bool {
         selectedTab == .search || (selectedTab == .data && dataPath.last == .torrents)
+    }
+
+    /// 仅在数据总览、种子列表及种子详情页保持自动轮询；切至工具、设置、日志、服务器管理等页面自动暂停。
+    var shouldPollCurrentDestination: Bool {
+        switch selectedTab {
+        case .data:
+            switch dataPath.last {
+            case nil, .torrents, .torrentDetail:
+                return true
+            case .servers, .serverSettings:
+                return false
+            }
+        case .search:
+            switch searchPath.last {
+            case nil, .torrents, .torrentDetail:
+                return true
+            case .servers, .serverSettings:
+                return false
+            }
+        case .tools, .settings:
+            return false
+        }
     }
 
     mutating func selectTab(_ tab: AppTab) {
@@ -180,23 +203,88 @@ enum ClipboardPromptState: Equatable {
     case detected(ClipboardDetectionResult)
 }
 
+struct ServerTorrentCounts: Equatable, Sendable {
+    var total: Int = 0
+    var downloading: Int = 0
+    var seeding: Int = 0
+    var paused: Int = 0
+    var activeTab: Int = 0
+    var activeTransfer: Int = 0
+    var checking: Int = 0
+    var errored: Int = 0
+}
+
+struct ServerTorrentMeta: Sendable {
+    let counts: ServerTorrentCounts
+    let suspectedRedCount: Int
+    let indexById: [String: TorrentItem]
+}
+
 @Observable
 @MainActor
 final class AppState {
-    var servers: [ServerConfig] = []
-    var settings: GlobalSettings = GlobalSettings()
+    nonisolated static let snapshotSaveThrottleMs: Int64 = 60_000
+    nonisolated static let maxAdaptivePollingDelaySeconds: Double = 30.0
+    nonisolated static let widgetSnapshotThrottleSeconds: TimeInterval = 15.0
+    nonisolated static let defaultSearchDebounceDuration: Duration = .milliseconds(100)
 
-    var selectedServerID: UUID? = nil // nil means aggregate all servers when multiple exist, or first default server
-    var navigation = AppNavigationState()
-    var selectedStatusTab: StatusTabKey = .all
-    var searchText: String = ""
+    var servers: [ServerConfig] = []
+    var settings: GlobalSettings = GlobalSettings() {
+        didSet {
+            guard isInitialized else { return }
+            if oldValue.savedFilter != settings.savedFilter ||
+               oldValue.sortField != settings.sortField ||
+               oldValue.sortDescending != settings.sortDescending {
+                scheduleFilterSort(isSearchChange: false)
+            }
+        }
+    }
+
+    var selectedServerID: UUID? = nil { // nil means aggregate all servers when multiple exist, or first default server
+        didSet {
+            guard oldValue != selectedServerID, isInitialized else { return }
+            scheduleFilterSort(isSearchChange: false)
+        }
+    }
+    var navigation = AppNavigationState() {
+        didSet {
+            guard isInitialized else { return }
+            setPollingDestinationActive(navigation.shouldPollCurrentDestination)
+        }
+    }
+    var selectedStatusTab: StatusTabKey = .all {
+        didSet {
+            guard oldValue != selectedStatusTab, isInitialized else { return }
+            scheduleFilterSort(isSearchChange: false)
+        }
+    }
+    var searchText: String = "" {
+        didSet {
+            guard oldValue != searchText, isInitialized else { return }
+            scheduleFilterSort(isSearchChange: true)
+        }
+    }
 
     var torrentsByServer: [UUID: [TorrentItem]] = [:] {
         didSet {
             torrentsRevision &+= 1
             derivedCache.invalidateTorrents()
+            guard !isInstallingServerTorrents else { return }
+            syncDerivedServerMetadataAfterDirectSet(next: torrentsByServer)
+            if isInitialized {
+                scheduleFilterSort(isSearchChange: false)
+            }
         }
     }
+    private(set) var torrentsRevision: Int = 0
+    private(set) var serverTorrentsRevision: [UUID: Int] = [:]
+    private(set) var serverCountsByServer: [UUID: ServerTorrentCounts] = [:]
+    private var torrentIndexByServer: [UUID: [String: TorrentItem]] = [:]
+    private(set) var filteredTorrents: [TorrentItem] = []
+    private(set) var filteredTorrentsGeneration: UInt64 = 0
+    private(set) var isFilterSortPending: Bool = false
+    private(set) var cachedSnapshotServerIDs: Set<UUID> = []
+
     var transferStateByServer: [UUID: ServerTransferState] = [:]
     var categoriesByServer: [UUID: [TorrentCategory]] = [:]
     var tagsByServer: [UUID: [String]] = [:]
@@ -206,18 +294,6 @@ final class AppState {
     private static let maxSpeedSamples = 60
 
     var reannounceBeforeDeleteDelay: Duration = .seconds(3)
-    private var torrentsRevision: Int = 0
-
-    private struct FilteredCacheKey: Equatable {
-        let rev: Int
-        let selectedServerID: UUID?
-        let searchText: String
-        let statusTab: StatusTabKey
-        let filter: TorrentFilterState
-        let sortField: TorrentSortField
-        let sortDescending: Bool
-        let diagnosedIssueIDs: Set<String>
-    }
 
     private final class DerivedCache {
         var allTorrentsRev: Int = -1
@@ -227,13 +303,6 @@ final class AppState {
         var scopedServerID: UUID? = nil
         var scopedTorrents: [TorrentItem] = []
 
-        var statusCountsRev: Int = -1
-        var statusCountsServerID: UUID? = nil
-        var statusCounts: [StatusTabKey: Int] = [:]
-
-        var filteredKey: FilteredCacheKey? = nil
-        var filteredTorrents: [TorrentItem] = []
-
         var savePathsRev: Int = -1
         var savePathsServerID: UUID? = nil
         var savePaths: [String] = []
@@ -241,13 +310,52 @@ final class AppState {
         func invalidateTorrents() {
             allTorrentsRev = -1
             scopedRev = -1
-            statusCountsRev = -1
-            filteredKey = nil
             savePathsRev = -1
         }
     }
 
     @ObservationIgnored private let derivedCache = DerivedCache()
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let credentialStore: any ServerCredentialStoring
+    @ObservationIgnored private let snapshotCache: TorrentSnapshotCache
+    @ObservationIgnored private let clientFactory: @Sendable (ServerConfig) -> any TorrentClientProtocol
+    @ObservationIgnored private let nowEpochMsProvider: @Sendable () -> Int64
+    @ObservationIgnored private let pollingSleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let searchDebounceDuration: Duration
+    @ObservationIgnored private let onWidgetSnapshotBuilt: (@Sendable (WidgetDashboardSnapshot, Bool) -> Void)?
+    @ObservationIgnored private let appInitUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+    @ObservationIgnored private var isInitialized: Bool = false
+    @ObservationIgnored private var isInstallingServerTorrents: Bool = false
+    @ObservationIgnored private var loggedColdStartCacheHit: Bool = false
+    @ObservationIgnored private var loggedColdStartNetworkFirstSync: Bool = false
+
+    @ObservationIgnored private var networkSyncedServerIDs: Set<UUID> = []
+    @ObservationIgnored private var lastSnapshotSavedEpochMsByServer: [UUID: Int64] = [:]
+    @ObservationIgnored private var dirtySnapshotServerIDs: Set<UUID> = []
+    @ObservationIgnored private var snapshotSaveTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var snapshotLoadTask: Task<Void, Never>? = nil
+
+    @ObservationIgnored private var refreshEpoch: UInt64 = 0
+    @ObservationIgnored private var refreshGenerationByServer: [UUID: UInt64] = [:]
+    @ObservationIgnored private var mutationGenerationByServer: [UUID: UInt64] = [:]
+    @ObservationIgnored private var optimisticDirtyServerIDs: Set<UUID> = []
+
+    @ObservationIgnored private var filterSortTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var filterSortGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var filterSortCompletedCount: Int = 0
+
+    @ObservationIgnored private var widgetSnapshotTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var widgetSnapshotGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingWidgetForceReload: Bool = false
+    @ObservationIgnored private var hasSyncedWidgetSnapshotOnce: Bool = false
+
+    @ObservationIgnored private var pollingLoopGeneration: UInt64 = 0
+    @ObservationIgnored private var isPollingLoopRunning: Bool = false
+    @ObservationIgnored private var activePollingIntervalSeconds: Double? = nil
+    @ObservationIgnored private(set) var isPollingDestinationActive: Bool = true
+    @ObservationIgnored private var pollingWakeContinuation: CheckedContinuation<Void, Never>? = nil
+    @ObservationIgnored private var lastSyncDurationMsByServer: [UUID: Int] = [:]
 
     var isMultiSelectMode: Bool = false
     var selectedTorrentIDs: Set<String> = []
@@ -257,7 +365,14 @@ final class AppState {
     // MARK: - Tracker Health & Red Torrent Diagnostics
     var trackerDiagnosticSummary: TrackerDiagnosticSummary? = nil
     var diagnosedIssueByTorrentID: [String: TorrentTrackerDiagnostic] = [:]
-    var diagnosedIssueIDs: Set<String> = []
+    var diagnosedIssueIDs: Set<String> = [] {
+        didSet {
+            guard oldValue != diagnosedIssueIDs, isInitialized else { return }
+            if settings.savedFilter.onlyTrackerIssues {
+                scheduleFilterSort(isSearchChange: false)
+            }
+        }
+    }
     var isScanningTrackers: Bool = false
     var trackerScanMode: TrackerScanMode = .smartFast
     var trackerScanProgressCompleted: Int = 0
@@ -307,6 +422,14 @@ final class AppState {
         navigation.popTabToRoot(tab)
     }
 
+    func openOverview() {
+        navigation.openOverview()
+    }
+
+    func openTorrents() {
+        navigation.openTorrents()
+    }
+
     func openTorrentDetail(_ torrentID: String) {
         navigation.openTorrentDetail(torrentID)
     }
@@ -324,19 +447,38 @@ final class AppState {
         navigation.clearTorrentDetails()
     }
 
-    private var clients: [UUID: any TorrentClientProtocol] = [:]
-    private var pollingTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
-    private var lastSyncErrorByServer: [UUID: String] = [:]
-    private var lastWidgetReloadDate: Date = .distantPast
-    private var lastSpeedHistorySavedDate: Date = .distantPast
+    @ObservationIgnored private var clients: [UUID: any TorrentClientProtocol] = [:]
+    @ObservationIgnored private var pollingTask: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSyncErrorByServer: [UUID: String] = [:]
+    @ObservationIgnored private var lastWidgetReloadDate: Date = .distantPast
+    @ObservationIgnored private var lastSpeedHistorySavedDate: Date = .distantPast
 
-    init() {
-        self.servers = PersistenceService.loadServers()
-        self.settings = PersistenceService.loadGlobalSettings()
+    init(
+        defaults: UserDefaults = .standard,
+        credentialStore: any ServerCredentialStoring = KeychainCredentialStore.shared,
+        snapshotCache: TorrentSnapshotCache = TorrentSnapshotCache(),
+        clientFactory: (@Sendable (ServerConfig) -> any TorrentClientProtocol)? = nil,
+        nowEpochMsProvider: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) },
+        pollingSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        searchDebounceDuration: Duration = AppState.defaultSearchDebounceDuration,
+        onWidgetSnapshotBuilt: (@Sendable (WidgetDashboardSnapshot, Bool) -> Void)? = nil,
+        autoLoadCachedSnapshots: Bool = true
+    ) {
+        self.defaults = defaults
+        self.credentialStore = credentialStore
+        self.snapshotCache = snapshotCache
+        self.clientFactory = clientFactory ?? { Self.makeClient(for: $0) }
+        self.nowEpochMsProvider = nowEpochMsProvider
+        self.pollingSleep = pollingSleep
+        self.searchDebounceDuration = searchDebounceDuration
+        self.onWidgetSnapshotBuilt = onWidgetSnapshotBuilt
+
+        self.servers = PersistenceService.loadServers(defaults: defaults, credentialStore: credentialStore)
+        self.settings = PersistenceService.loadGlobalSettings(defaults: defaults)
         self.speedHistoryByServer = {
-            let loaded = PersistenceService.loadSpeedHistory()
-            let now = Date()
+            let loaded = PersistenceService.loadSpeedHistory(defaults: defaults)
+            let now = Date(timeIntervalSince1970: Double(nowEpochMsProvider()) / 1000.0)
             let interval = settings.pollingIntervalSeconds
             var cleaned: [UUID: [SpeedSample]] = [:]
             for (id, samples) in loaded {
@@ -356,7 +498,7 @@ final class AppState {
             self.selectedServerID = def.id
         }
         for srv in servers {
-            clients[srv.id] = Self.makeClient(for: srv)
+            clients[srv.id] = self.clientFactory(srv)
             connectionStates[srv.id] = .idle
         }
         if !settings.agreedPrivacyPolicy {
@@ -367,25 +509,36 @@ final class AppState {
         } else {
             AppLogger.shared.info("App", "TorrDeck 启动完成，已加载 \(servers.count) 台服务器")
         }
-        let widgetChannelStatus = WidgetDataStore.sharedChannelStatus()
-        if widgetChannelStatus.isAvailable {
-            AppLogger.shared.info("Widget", widgetChannelStatus.diagnosticLogText)
-        } else {
-            AppLogger.shared.warn("Widget", widgetChannelStatus.diagnosticLogText)
-        }
-        let existingWidgetSnapshot = WidgetDataStore.loadSnapshot()
-        if existingWidgetSnapshot == nil || existingWidgetSnapshot?.hasServers != !servers.isEmpty {
-            syncWidgetSnapshot(forceReload: true)
-        }
-        Task { [weak self] in
-            await WidgetRefreshCoordinator.shared.register { @Sendable [weak self] in
-                guard let self else { return }
-                await self.refreshAllServersForWidget()
+        if defaults == .standard {
+            let widgetChannelStatus = WidgetDataStore.sharedChannelStatus()
+            if widgetChannelStatus.isAvailable {
+                AppLogger.shared.info("Widget", widgetChannelStatus.diagnosticLogText)
+            } else {
+                AppLogger.shared.warn("Widget", widgetChannelStatus.diagnosticLogText)
             }
+            let existingWidgetSnapshot = WidgetDataStore.loadSnapshot()
+            if existingWidgetSnapshot == nil || existingWidgetSnapshot?.hasServers != !servers.isEmpty {
+                syncWidgetSnapshot(forceReload: true)
+            }
+            Task { [weak self] in
+                await WidgetRefreshCoordinator.shared.register { @Sendable [weak self] in
+                    guard let self else { return }
+                    await self.refreshAllServersForWidget()
+                }
+            }
+        }
+        self.isPollingDestinationActive = navigation.shouldPollCurrentDestination
+        self.isInitialized = true
+        if autoLoadCachedSnapshots && !servers.isEmpty {
+            loadCachedSnapshotsAsync()
         }
     }
 
-    static func makeClient(for server: ServerConfig) -> any TorrentClientProtocol {
+    private func currentNowDate() -> Date {
+        Date(timeIntervalSince1970: Double(nowEpochMsProvider()) / 1000.0)
+    }
+
+    nonisolated static func makeClient(for server: ServerConfig) -> any TorrentClientProtocol {
         switch server.type {
         case .qbittorrent: QBittorrentClient(server: server)
         case .transmission: TransmissionClient(server: server)
@@ -395,9 +548,404 @@ final class AppState {
     func client(for serverID: UUID) -> (any TorrentClientProtocol)? {
         if let existing = clients[serverID] { return existing }
         guard let srv = servers.first(where: { $0.id == serverID }) else { return nil }
-        let created = Self.makeClient(for: srv)
+        let created = clientFactory(srv)
         clients[serverID] = created
         return created
+    }
+
+    // MARK: - Single-Pass Metadata Index, O(1) Lookup & Background Filter/Sort
+
+    nonisolated static func computeServerTorrentMeta(_ torrents: [TorrentItem]) -> ServerTorrentMeta {
+        guard !torrents.isEmpty else {
+            return ServerTorrentMeta(counts: ServerTorrentCounts(), suspectedRedCount: 0, indexById: [:])
+        }
+        var downloading = 0
+        var seeding = 0
+        var paused = 0
+        var activeTab = 0
+        var activeTransfer = 0
+        var checking = 0
+        var errored = 0
+        var suspectedRed = 0
+        var index: [String: TorrentItem] = [:]
+        index.reserveCapacity(torrents.count)
+
+        for t in torrents {
+            index[t.id] = t
+            let st = t.state
+            if st.isDownloadingGroup { downloading += 1 }
+            if st.isSeedingGroup { seeding += 1 }
+            if st.isPausedGroup { paused += 1 }
+            if st.isActiveTransfer {
+                activeTransfer += 1
+                activeTab += 1
+            } else if t.dlSpeed > 0 || t.upSpeed > 0 {
+                activeTab += 1
+            }
+            if st.isCheckingGroup { checking += 1 }
+            if st.isErroredGroup { errored += 1 }
+            if TrackerDiagnosticsEngine.isSuspectedAnomaly(t) { suspectedRed += 1 }
+        }
+
+        return ServerTorrentMeta(
+            counts: ServerTorrentCounts(
+                total: torrents.count,
+                downloading: downloading,
+                seeding: seeding,
+                paused: paused,
+                activeTab: activeTab,
+                activeTransfer: activeTransfer,
+                checking: checking,
+                errored: errored
+            ),
+            suspectedRedCount: suspectedRed,
+            indexById: index
+        )
+    }
+
+    nonisolated static func computeNextPollingDelaySeconds(
+        configSeconds: Double,
+        lastMaxSyncMs: Int
+    ) -> Double {
+        let baseSeconds = max(1.0, configSeconds)
+        guard lastMaxSyncMs > 0 else { return baseSeconds }
+        let adaptiveSeconds = min(Double(lastMaxSyncMs) * 2.0 / 1000.0, maxAdaptivePollingDelaySeconds)
+        return max(baseSeconds, adaptiveSeconds)
+    }
+
+    func isShowingCachedSnapshot(for serverID: UUID) -> Bool {
+        cachedSnapshotServerIDs.contains(serverID)
+    }
+
+    func findTorrentById(_ id: String) -> TorrentItem? {
+        if let sep = id.range(of: "::"),
+           let sid = UUID(uuidString: String(id[..<sep.lowerBound])),
+           let hit = torrentIndexByServer[sid]?[id] {
+            return hit
+        }
+        for map in torrentIndexByServer.values {
+            if let hit = map[id] {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private func syncDerivedServerMetadataAfterDirectSet(next: [UUID: [TorrentItem]]) {
+        if next.isEmpty {
+            if !serverCountsByServer.isEmpty { serverCountsByServer = [:] }
+            if !torrentIndexByServer.isEmpty { torrentIndexByServer = [:] }
+            if !suspectedRedCountByServer.isEmpty { suspectedRedCountByServer = [:] }
+            if !serverTorrentsRevision.isEmpty { serverTorrentsRevision = [:] }
+            return
+        }
+        var nextCounts: [UUID: ServerTorrentCounts] = [:]
+        var nextIndex: [UUID: [String: TorrentItem]] = [:]
+        var nextSuspected: [UUID: Int] = [:]
+        var nextRevisions = serverTorrentsRevision.filter { next[$0.key] != nil }
+        for (sid, list) in next {
+            let meta = Self.computeServerTorrentMeta(list)
+            nextCounts[sid] = meta.counts
+            nextIndex[sid] = meta.indexById
+            nextSuspected[sid] = meta.suspectedRedCount
+            nextRevisions[sid, default: 0] &+= 1
+        }
+        serverCountsByServer = nextCounts
+        torrentIndexByServer = nextIndex
+        suspectedRedCountByServer = nextSuspected
+        serverTorrentsRevision = nextRevisions
+    }
+
+    private func installServerTorrents(
+        serverID: UUID,
+        torrents: [TorrentItem],
+        meta: ServerTorrentMeta,
+        updateSuspectedCount: Bool = true,
+        triggerFilterSort: Bool = true,
+        precomputedFilteredTorrents: [TorrentItem]? = nil
+    ) {
+        isInstallingServerTorrents = true
+        torrentsByServer[serverID] = torrents
+        isInstallingServerTorrents = false
+
+        serverTorrentsRevision[serverID, default: 0] &+= 1
+        serverCountsByServer[serverID] = meta.counts
+        torrentIndexByServer[serverID] = meta.indexById
+        if updateSuspectedCount && suspectedRedCountByServer[serverID] != meta.suspectedRedCount {
+            suspectedRedCountByServer[serverID] = meta.suspectedRedCount
+        }
+
+        if let precomputed = precomputedFilteredTorrents {
+            filterSortGeneration &+= 1
+            filterSortTask?.cancel()
+            filterSortTask = nil
+            filteredTorrents = precomputed
+            filteredTorrentsGeneration &+= 1
+            filterSortCompletedCount &+= 1
+            isFilterSortPending = false
+        } else if triggerFilterSort && isInitialized && (selectedServerID == nil || selectedServerID == serverID) {
+            scheduleFilterSort(isSearchChange: false)
+        }
+    }
+
+    private func scheduleFilterSort(isSearchChange: Bool) {
+        filterSortGeneration &+= 1
+        let generation = filterSortGeneration
+        filterSortTask?.cancel()
+
+        let selectedID = selectedServerID
+        let torrentsSnapshot = torrentsByServer
+        let query = searchText
+        let statusTab = selectedStatusTab
+        let filterState = settings.savedFilter
+        let sortField = settings.sortField
+        let sortDescending = settings.sortDescending
+        let diagnosedIDs = diagnosedIssueIDs
+        let debounce = searchDebounceDuration
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldDebounce = isSearchChange && debounce > .zero && !trimmedQuery.isEmpty
+
+        if !shouldDebounce {
+            let scopedIsEmpty: Bool = if let selectedID {
+                (torrentsSnapshot[selectedID] ?? []).isEmpty
+            } else {
+                torrentsSnapshot.values.allSatisfy(\.isEmpty)
+            }
+            if scopedIsEmpty {
+                isFilterSortPending = false
+                if !filteredTorrents.isEmpty {
+                    filteredTorrents = []
+                    filteredTorrentsGeneration &+= 1
+                }
+                filterSortTask = nil
+                return
+            }
+        }
+
+        isFilterSortPending = true
+        filterSortTask = Task { [weak self] in
+            if shouldDebounce {
+                do {
+                    try await Task.sleep(for: debounce)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            let (inputCount, sorted): (Int, [TorrentItem]) = await Task.detached(priority: .userInitiated) {
+                let input: [TorrentItem]
+                if let selectedID {
+                    input = torrentsSnapshot[selectedID] ?? []
+                } else if torrentsSnapshot.count == 1, let only = torrentsSnapshot.values.first {
+                    input = only
+                } else {
+                    let totalCount = torrentsSnapshot.values.reduce(0) { $0 + $1.count }
+                    var combined: [TorrentItem] = []
+                    combined.reserveCapacity(totalCount)
+                    for list in torrentsSnapshot.values {
+                        combined.append(contentsOf: list)
+                    }
+                    input = combined
+                }
+                guard !input.isEmpty else { return (0, []) }
+                let filtered = TorrentEngine.filter(
+                    input,
+                    searchText: query,
+                    statusTab: statusTab,
+                    filterState: filterState,
+                    diagnosedIssueIDs: diagnosedIDs
+                )
+                let sortedResult = TorrentEngine.sort(filtered, by: sortField, descending: sortDescending)
+                return (input.count, sortedResult)
+            }.value
+
+            guard let self, !Task.isCancelled, generation == self.filterSortGeneration else { return }
+            self.filteredTorrents = sorted
+            self.filteredTorrentsGeneration &+= 1
+            self.filterSortCompletedCount &+= 1
+            self.isFilterSortPending = false
+            self.filterSortTask = nil
+
+            let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+            if inputCount >= 100 || elapsedMs >= 5 {
+                TorrDeckPerfLog.info(
+                    "filter_sort input=\(inputCount) output=\(sorted.count) hasQuery=\(!trimmedQuery.isEmpty) sort=\(sortField.rawValue) desc=\(sortDescending) ms=\(elapsedMs)"
+                )
+            }
+        }
+    }
+
+    // MARK: - SWR Local Snapshot Cache Scheduling
+
+    @discardableResult
+    func loadCachedSnapshotsAsync() -> Task<Void, Never> {
+        snapshotLoadTask?.cancel()
+        let serverIDs = servers.map(\.id)
+        let serverTypesByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.type) })
+        let validIDSet = Set(serverIDs)
+        let cache = snapshotCache
+        let startNs = DispatchTime.now().uptimeNanoseconds
+
+        let task = Task { [weak self] in
+            guard !serverIDs.isEmpty else { return }
+            let loaded: [(CachedServerSnapshot, ServerTorrentMeta)] = await Task.detached(priority: .userInitiated) {
+                cache.pruneSnapshots(validServerIDs: validIDSet)
+                return await withTaskGroup(of: (CachedServerSnapshot, ServerTorrentMeta)?.self) { group in
+                    for sid in serverIDs {
+                        let expectedType = serverTypesByID[sid]
+                        group.addTask {
+                            guard !Task.isCancelled,
+                                  let snap = cache.loadSnapshot(serverID: sid) else {
+                                return nil
+                            }
+                            if let expectedType,
+                               snap.serverType != expectedType || !snap.torrents.allSatisfy({ $0.serverType == expectedType }) {
+                                cache.deleteSnapshot(serverID: sid)
+                                return nil
+                            }
+                            let meta = Self.computeServerTorrentMeta(snap.torrents)
+                            return (snap, meta)
+                        }
+                    }
+                    var results: [(CachedServerSnapshot, ServerTorrentMeta)] = []
+                    for await item in group {
+                        if let item {
+                            results.append(item)
+                        }
+                    }
+                    return results
+                }
+            }.value
+
+            guard let self, !Task.isCancelled, !loaded.isEmpty else { return }
+            var appliedServers = 0
+            var appliedTorrents = 0
+            var scopeAffected = false
+
+            for (snap, meta) in loaded {
+                guard !self.networkSyncedServerIDs.contains(snap.serverID) else { continue }
+                guard let srv = self.servers.first(where: { $0.id == snap.serverID }) else { continue }
+                guard snap.serverType == srv.type && snap.torrents.allSatisfy({ $0.serverType == srv.type }) else {
+                    self.snapshotCache.enqueueDeleteSnapshot(serverID: snap.serverID)
+                    continue
+                }
+
+                self.installServerTorrents(
+                    serverID: snap.serverID,
+                    torrents: snap.torrents,
+                    meta: meta,
+                    updateSuspectedCount: true,
+                    triggerFilterSort: false
+                )
+                if self.transferStateByServer[snap.serverID] == nil {
+                    self.transferStateByServer[snap.serverID] = snap.transferState
+                }
+                if self.categoriesByServer[snap.serverID] == nil && !snap.categories.isEmpty {
+                    self.categoriesByServer[snap.serverID] = snap.categories
+                }
+                if self.tagsByServer[snap.serverID] == nil && !snap.tags.isEmpty {
+                    self.tagsByServer[snap.serverID] = snap.tags
+                }
+                self.cachedSnapshotServerIDs.insert(snap.serverID)
+                appliedServers += 1
+                appliedTorrents += snap.torrents.count
+                if self.selectedServerID == nil || self.selectedServerID == snap.serverID {
+                    scopeAffected = true
+                }
+            }
+
+            if scopeAffected && self.isInitialized {
+                self.scheduleFilterSort(isSearchChange: false)
+            }
+
+            if appliedServers > 0 {
+                let loadMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+                TorrDeckPerfLog.info(
+                    "snapshot_cache op=load servers=\(appliedServers) torrents=\(appliedTorrents) ms=\(loadMs)"
+                )
+                if appliedTorrents > 0 && !self.loggedColdStartCacheHit {
+                    self.loggedColdStartCacheHit = true
+                    let coldMs = Int((DispatchTime.now().uptimeNanoseconds &- self.appInitUptimeNs) / 1_000_000)
+                    TorrDeckPerfLog.info(
+                        "cold_start source=cache_hit ms=\(coldMs) servers=\(appliedServers) torrents=\(appliedTorrents)"
+                    )
+                }
+            }
+        }
+        snapshotLoadTask = task
+        return task
+    }
+
+    private func scheduleSnapshotSave(for serverID: UUID, force: Bool = false) {
+        guard let srv = servers.first(where: { $0.id == serverID }) else {
+            dirtySnapshotServerIDs.remove(serverID)
+            return
+        }
+        let nowMs = nowEpochMsProvider()
+        if !force,
+           let lastSaved = lastSnapshotSavedEpochMsByServer[serverID],
+           (nowMs - lastSaved) < Self.snapshotSaveThrottleMs {
+            dirtySnapshotServerIDs.insert(serverID)
+            return
+        }
+        dirtySnapshotServerIDs.remove(serverID)
+        lastSnapshotSavedEpochMsByServer[serverID] = nowMs
+
+        let snapshot = CachedServerSnapshot(
+            serverID: serverID,
+            serverType: srv.type,
+            savedAtEpochMs: nowMs,
+            torrents: torrentsByServer[serverID] ?? [],
+            transferState: transferStateByServer[serverID] ?? ServerTransferState(),
+            categories: categoriesByServer[serverID] ?? [],
+            tags: tagsByServer[serverID] ?? []
+        )
+        let cache = snapshotCache
+        let writeToken = cache.captureWriteToken(for: serverID)
+        snapshotSaveTasks[serverID]?.cancel()
+        snapshotSaveTasks[serverID] = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            let saved = cache.saveSnapshot(snapshot, token: writeToken)
+            let saveMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+            if saved {
+                TorrDeckPerfLog.info("snapshot_cache op=save torrents=\(snapshot.torrents.count) ms=\(saveMs)")
+            }
+        }
+    }
+
+    func flushDirtySnapshots() {
+        guard !dirtySnapshotServerIDs.isEmpty else { return }
+        let toFlush = Array(dirtySnapshotServerIDs)
+        for sid in toFlush {
+            guard servers.contains(where: { $0.id == sid }) else {
+                dirtySnapshotServerIDs.remove(sid)
+                continue
+            }
+            scheduleSnapshotSave(for: sid, force: true)
+        }
+    }
+
+    func awaitPendingFilterSort() async {
+        await filterSortTask?.value
+    }
+
+    func awaitPendingSnapshotLoad() async {
+        await snapshotLoadTask?.value
+    }
+
+    func awaitPendingSnapshotSaves() async {
+        let tasks = Array(snapshotSaveTasks.values)
+        for task in tasks {
+            await task.value
+        }
+        await snapshotCache.drainPendingIO()
+    }
+
+    func awaitPendingWidgetSnapshot() async {
+        await widgetSnapshotTask?.value
     }
 
     // MARK: - Derived Collections
@@ -437,30 +985,53 @@ final class AppState {
         return built
     }
 
-    /// Single-pass status tab counts across all StatusTabKeys to avoid 7x rescans per body render.
-    var statusTabCounts: [StatusTabKey: Int] {
-        let rev = torrentsRevision
-        let sid = selectedServerID
-        if derivedCache.statusCountsRev == rev && derivedCache.statusCountsServerID == sid {
-            return derivedCache.statusCounts
+    var totalTorrentCount: Int {
+        serverCountsByServer.values.reduce(0) { $0 + $1.total }
+    }
+
+    var totalActiveTransferCount: Int {
+        serverCountsByServer.values.reduce(0) { $0 + $1.activeTransfer }
+    }
+
+    var scopedTorrentCount: Int {
+        if let sid = selectedServerID {
+            return serverCountsByServer[sid]?.total ?? 0
         }
-        let items = scopedTorrents
+        return totalTorrentCount
+    }
+
+    /// O(1)/O(S) status tab counts backed by precomputed per-server ServerTorrentCounts.
+    var statusTabCounts: [StatusTabKey: Int] {
+        if let sid = selectedServerID {
+            let c = serverCountsByServer[sid] ?? ServerTorrentCounts()
+            return [
+                .all: c.total,
+                .downloading: c.downloading,
+                .seeding: c.seeding,
+                .paused: c.paused,
+                .active: c.activeTab,
+                .checking: c.checking,
+                .errored: c.errored
+            ]
+        }
+        var total = 0
         var downloading = 0
         var seeding = 0
         var paused = 0
         var active = 0
         var checking = 0
         var errored = 0
-        for t in items {
-            if t.state.isDownloadingGroup { downloading += 1 }
-            if t.state.isSeedingGroup { seeding += 1 }
-            if t.state.isPausedGroup { paused += 1 }
-            if t.state.isActiveTransfer || t.dlSpeed > 0 || t.upSpeed > 0 { active += 1 }
-            if t.state.isCheckingGroup { checking += 1 }
-            if t.state.isErroredGroup { errored += 1 }
+        for c in serverCountsByServer.values {
+            total += c.total
+            downloading += c.downloading
+            seeding += c.seeding
+            paused += c.paused
+            active += c.activeTab
+            checking += c.checking
+            errored += c.errored
         }
-        let counts: [StatusTabKey: Int] = [
-            .all: items.count,
+        return [
+            .all: total,
             .downloading: downloading,
             .seeding: seeding,
             .paused: paused,
@@ -468,37 +1039,6 @@ final class AppState {
             .checking: checking,
             .errored: errored
         ]
-        derivedCache.statusCountsRev = rev
-        derivedCache.statusCountsServerID = sid
-        derivedCache.statusCounts = counts
-        return counts
-    }
-
-    var filteredTorrents: [TorrentItem] {
-        let key = FilteredCacheKey(
-            rev: torrentsRevision,
-            selectedServerID: selectedServerID,
-            searchText: searchText,
-            statusTab: selectedStatusTab,
-            filter: settings.savedFilter,
-            sortField: settings.sortField,
-            sortDescending: settings.sortDescending,
-            diagnosedIssueIDs: diagnosedIssueIDs
-        )
-        if derivedCache.filteredKey == key {
-            return derivedCache.filteredTorrents
-        }
-        let filtered = TorrentEngine.filter(
-            scopedTorrents,
-            searchText: key.searchText,
-            statusTab: key.statusTab,
-            filterState: key.filter,
-            diagnosedIssueIDs: key.diagnosedIssueIDs
-        )
-        let sorted = TorrentEngine.sort(filtered, by: key.sortField, descending: key.sortDescending)
-        derivedCache.filteredKey = key
-        derivedCache.filteredTorrents = sorted
-        return sorted
     }
 
     var allServersTransferState: ServerTransferState {
@@ -518,16 +1058,43 @@ final class AppState {
         servers.filter { connectionStates[$0.id]?.isConnected == true }.count
     }
 
-    func openServerTorrents(_ server: ServerConfig?) {
+    @ObservationIgnored private var serverSwitchRefreshTask: Task<Void, Never>? = nil
+
+    func openServerTorrents(_ server: ServerConfig?, reset: Bool = false) {
         selectedTorrentIDs.removeAll()
         isMultiSelectMode = false
         selectedServerID = server?.id
         navigation.openTorrents()
-        if let server {
-            Task { await refreshServer(server, reset: true) }
-        } else {
-            Task { await refreshAllServers(reset: true, includeAllServers: true) }
+        refreshAfterServerSwitch(server: server, reset: reset)
+    }
+
+    func selectServerAndRefresh(_ server: ServerConfig?, reset: Bool = false) {
+        selectedServerID = server?.id
+        clearTorrentDetailsIfNeeded()
+        refreshAfterServerSwitch(server: server, reset: reset)
+    }
+
+    private func refreshAfterServerSwitch(server: ServerConfig?, reset: Bool) {
+        serverSwitchRefreshTask?.cancel()
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        serverSwitchRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            if let server {
+                await self.refreshServer(server, reset: reset)
+            } else {
+                await self.refreshAllServers(reset: reset, includeAllServers: true)
+            }
+            guard !Task.isCancelled else { return }
+            let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+            let count = server.map { self.serverCountsByServer[$0.id]?.total ?? 0 } ?? self.totalTorrentCount
+            TorrDeckPerfLog.info(
+                "switch_server target=\(server != nil ? "single" : "all") reset=\(reset) ms=\(elapsedMs) torrents=\(count)"
+            )
         }
+    }
+
+    func awaitPendingServerSwitchRefresh() async {
+        await serverSwitchRefreshTask?.value
     }
 
     var scopedCategories: [TorrentCategory] {
@@ -559,40 +1126,158 @@ final class AppState {
     }
 
     var selectedTorrents: [TorrentItem] {
-        scopedTorrents.filter { selectedTorrentIDs.contains($0.id) }
+        guard !selectedTorrentIDs.isEmpty else { return [] }
+        if let sid = selectedServerID {
+            guard let index = torrentIndexByServer[sid] else { return [] }
+            return selectedTorrentIDs.compactMap { index[$0] }
+        }
+        return selectedTorrentIDs.compactMap { findTorrentById($0) }
     }
 
     var selectedTorrentsTotalSize: Int64 {
         selectedTorrents.reduce(0) { $0 + max(0, $1.size) }
     }
 
-    // MARK: - Polling
+    // MARK: - Polling & Lifecycle
 
-    func startPolling() {
-        let wasRunning = pollingTask != nil
+    func setPollingDestinationActive(_ active: Bool) {
+        guard isPollingDestinationActive != active else { return }
+        isPollingDestinationActive = active
+        if active {
+            resumePollingWaiter()
+        }
+    }
+
+    private func waitUntilPollingDestinationActive() async {
+        while !Task.isCancelled && !isPollingDestinationActive {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    if Task.isCancelled || isPollingDestinationActive {
+                        continuation.resume()
+                    } else {
+                        pollingWakeContinuation?.resume()
+                        pollingWakeContinuation = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.resumePollingWaiter()
+                }
+            }
+        }
+    }
+
+    private func resumePollingWaiter() {
+        guard let continuation = pollingWakeContinuation else { return }
+        pollingWakeContinuation = nil
+        continuation.resume()
+    }
+
+    func startPolling(forceRestart: Bool = false) {
+        let desiredInterval = max(1.0, settings.pollingIntervalSeconds)
+        if !forceRestart,
+           isPollingLoopRunning,
+           let existing = pollingTask,
+           !existing.isCancelled,
+           activePollingIntervalSeconds == desiredInterval {
+            return
+        }
+        let wasRunning = isPollingLoopRunning
         pollingTask?.cancel()
+        resumePollingWaiter()
+        pollingLoopGeneration &+= 1
+        let loopGen = pollingLoopGeneration
+        activePollingIntervalSeconds = desiredInterval
+        isPollingLoopRunning = true
         if !wasRunning && !servers.isEmpty {
-            AppLogger.shared.debug("Polling", "启动自动轮询 (间隔 \(Int(max(1.0, settings.pollingIntervalSeconds)))s)")
+            AppLogger.shared.debug("Polling", "启动自动轮询 (间隔 \(Int(desiredInterval))s)")
         }
         pollingTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.pollingLoopGeneration == loopGen {
+                    self.isPollingLoopRunning = false
+                    self.pollingTask = nil
+                    self.activePollingIntervalSeconds = nil
+                }
+            }
             while !Task.isCancelled {
-                await self.refreshAllServers(reset: false)
-                let delaySec = max(1.0, self.settings.pollingIntervalSeconds)
-                try? await Task.sleep(for: .seconds(delaySec))
+                if !self.isPollingDestinationActive {
+                    await self.waitUntilPollingDestinationActive()
+                    if Task.isCancelled { break }
+                }
+                let polledIDs = await self.refreshAllServersReturningTargets(reset: false)
+                if Task.isCancelled { break }
+                let maxSyncMs = polledIDs.reduce(0) { acc, id in
+                    max(acc, self.lastSyncDurationMsByServer[id] ?? 0)
+                }
+                let delaySec = Self.computeNextPollingDelaySeconds(
+                    configSeconds: self.settings.pollingIntervalSeconds,
+                    lastMaxSyncMs: maxSyncMs
+                )
+                do {
+                    try await self.pollingSleep(.seconds(delaySec))
+                } catch {
+                    break
+                }
             }
         }
     }
 
     func stopPolling() {
-        if pollingTask != nil {
+        if pollingTask != nil || isPollingLoopRunning {
             AppLogger.shared.debug("Polling", "暂停自动轮询")
         }
+        pollingLoopGeneration &+= 1
+        isPollingLoopRunning = false
         pollingTask?.cancel()
         pollingTask = nil
-        PersistenceService.saveSpeedHistory(speedHistoryByServer)
-        lastSpeedHistorySavedDate = Date()
+        activePollingIntervalSeconds = nil
+        resumePollingWaiter()
+
+        #if canImport(UIKit) && TORRDECK_MAIN_APP
+        let bgTaskLock = OSAllocatedUnfairLock(initialState: UIBackgroundTaskIdentifier.invalid.rawValue)
+        let endBackgroundFlush: @MainActor @Sendable () -> Void = {
+            let rawID = bgTaskLock.withLock { current -> Int in
+                let taken = current
+                current = UIBackgroundTaskIdentifier.invalid.rawValue
+                return taken
+            }
+            let taskID = UIBackgroundTaskIdentifier(rawValue: rawID)
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+            }
+        }
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "TorrDeck.BackgroundFlush") {
+            MainActor.assumeIsolated {
+                endBackgroundFlush()
+            }
+        }
+        if bgTaskID != .invalid {
+            bgTaskLock.withLock { $0 = bgTaskID.rawValue }
+        }
+        #endif
+
+        PersistenceService.saveSpeedHistory(speedHistoryByServer, defaults: defaults, synchronously: true)
+        lastSpeedHistorySavedDate = currentNowDate()
+        flushDirtySnapshots()
         syncWidgetSnapshot(forceReload: true)
+
+        #if canImport(UIKit) && TORRDECK_MAIN_APP
+        if bgTaskID != .invalid {
+            let pendingSnapshotTasks = Array(snapshotSaveTasks.values)
+            let pendingWidgetTask = widgetSnapshotTask
+            let cache = snapshotCache
+            Task { @MainActor in
+                defer { endBackgroundFlush() }
+                for task in pendingSnapshotTasks {
+                    await task.value
+                }
+                await cache.drainPendingIO()
+                await pendingWidgetTask?.value
+            }
+        }
+        #endif
     }
 
     func refreshAllServersForWidget() async {
@@ -601,28 +1286,69 @@ final class AppState {
     }
 
     func syncWidgetSnapshot(forceReload: Bool = false) {
-        let now = Date()
+        let now = currentNowDate()
         if forceReload {
-            PersistenceService.mirrorWidgetMetadata(servers: servers, accentHex: settings.themeAccentHex)
+            pendingWidgetForceReload = true
         }
-        let snapshot = WidgetSnapshotBuilder.buildSnapshot(
-            servers: servers,
-            torrentsByServer: torrentsByServer,
-            transferStateByServer: transferStateByServer,
-            connectionStates: connectionStates,
-            accentHex: settings.themeAccentHex,
-            now: now
-        )
-        WidgetDataStore.saveSnapshot(snapshot, mirrorToKeychainFallback: forceReload)
+        if !forceReload,
+           hasSyncedWidgetSnapshotOnce,
+           now.timeIntervalSince(lastWidgetReloadDate) < Self.widgetSnapshotThrottleSeconds {
+            return
+        }
+        hasSyncedWidgetSnapshotOnce = true
+        lastWidgetReloadDate = now
 
-        if forceReload || now.timeIntervalSince(lastWidgetReloadDate) >= 15 {
-            lastWidgetReloadDate = now
-            WidgetCenter.shared.reloadAllTimelines()
+        let effectiveForceReload = forceReload || pendingWidgetForceReload
+        widgetSnapshotGeneration &+= 1
+        let generation = widgetSnapshotGeneration
+
+        let serversSnap = servers
+        let torrentsSnap = torrentsByServer
+        let transferSnap = transferStateByServer
+        let connSnap = connectionStates
+        let accentHex = settings.themeAccentHex
+        let isProductionDefaults = (defaults == .standard)
+        let customHandler = onWidgetSnapshotBuilt
+
+        widgetSnapshotTask?.cancel()
+        widgetSnapshotTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            if effectiveForceReload && isProductionDefaults && customHandler == nil {
+                PersistenceService.mirrorWidgetMetadata(servers: serversSnap, accentHex: accentHex)
+            }
+            let snapshot = WidgetSnapshotBuilder.buildSnapshot(
+                servers: serversSnap,
+                torrentsByServer: torrentsSnap,
+                transferStateByServer: transferSnap,
+                connectionStates: connSnap,
+                accentHex: accentHex,
+                now: now
+            )
+            guard !Task.isCancelled else { return }
+            if let customHandler {
+                customHandler(snapshot, effectiveForceReload)
+            } else if isProductionDefaults {
+                WidgetDataStore.saveSnapshot(snapshot, mirrorToKeychainFallback: effectiveForceReload)
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+            if effectiveForceReload {
+                await MainActor.run { [weak self] in
+                    guard let self, self.widgetSnapshotGeneration == generation else { return }
+                    self.pendingWidgetForceReload = false
+                }
+            }
         }
     }
 
-    func refreshAllServers(reset: Bool = true, includeAllServers: Bool = false) async {
-        guard !servers.isEmpty else { return }
+    func refreshAllServers(reset: Bool = false, includeAllServers: Bool = false) async {
+        _ = await refreshAllServersReturningTargets(reset: reset, includeAllServers: includeAllServers)
+    }
+
+    private func refreshAllServersReturningTargets(
+        reset: Bool = false,
+        includeAllServers: Bool = false
+    ) async -> [UUID] {
+        guard !servers.isEmpty else { return [] }
         let targetServers: [ServerConfig] = if !includeAllServers,
                                                !navigation.isViewingOverview,
                                                let sid = selectedServerID,
@@ -639,26 +1365,127 @@ final class AppState {
                 }
             }
         }
+        return targetServers.map(\.id)
+    }
+
+    private func isCurrentRefresh(serverID: UUID, epoch: UInt64, generation: UInt64) -> Bool {
+        epoch == refreshEpoch
+            && refreshGenerationByServer[serverID] == generation
+            && servers.contains(where: { $0.id == serverID })
     }
 
     func refreshServer(_ server: ServerConfig, reset: Bool = false) async {
-        guard let cli = client(for: server.id) else { return }
-        let wasConnected = connectionStates[server.id]?.isConnected ?? false
-        let prevCount = torrentsByServer[server.id]?.count
-        if reset || connectionStates[server.id] == nil || connectionStates[server.id] == .idle {
-            connectionStates[server.id] = .connecting
+        let sid = server.id
+        guard servers.contains(where: { $0.id == sid }),
+              let cli = client(for: sid) else { return }
+
+        let capturedEpoch = refreshEpoch
+        refreshGenerationByServer[sid, default: 0] &+= 1
+        let myRefreshGen = refreshGenerationByServer[sid, default: 0]
+        let capturedMutationGen = mutationGenerationByServer[sid, default: 0]
+
+        let currentConn = connectionStates[sid]
+        let wasConnected = currentConn?.isConnected ?? false
+        let prevCount = serverCountsByServer[sid]?.total
+        if reset || currentConn == nil || currentConn == .idle {
+            if connectionStates[sid] != .connecting {
+                connectionStates[sid] = .connecting
+            }
         }
+        let syncStartNs = DispatchTime.now().uptimeNanoseconds
         do {
             let result = try await cli.syncMaindata(reset: reset)
-            let incomingTorrents = result.torrents
-            let suspectedCount = await Task.detached(priority: .utility) {
-                incomingTorrents.reduce(0) { $0 + (TrackerDiagnosticsEngine.isSuspectedAnomaly($1) ? 1 : 0) }
-            }.value
-            torrentsByServer[server.id] = incomingTorrents
-            suspectedRedCountByServer[server.id] = suspectedCount
-            transferStateByServer[server.id] = result.transferState
+            guard isCurrentRefresh(serverID: sid, epoch: capturedEpoch, generation: myRefreshGen),
+                  mutationGenerationByServer[sid, default: 0] == capturedMutationGen else {
+                return
+            }
 
-            let now = Date()
+            let wallSyncMs = Int((DispatchTime.now().uptimeNanoseconds &- syncStartNs) / 1_000_000)
+            let reportedMs = result.perfMetrics?.totalMs ?? 0
+            let effectiveSyncMs = reportedMs > 0 ? reportedMs : wallSyncMs
+            lastSyncDurationMsByServer[sid] = effectiveSyncMs
+
+            let hadNetworkSync = networkSyncedServerIDs.contains(sid)
+            let wasOptimisticDirty = optimisticDirtyServerIDs.contains(sid)
+
+            let shouldApplyTorrents = reset
+                || result.fullUpdate
+                || result.torrentsChanged
+                || !hadNetworkSync
+                || torrentsByServer[sid] == nil
+                || wasOptimisticDirty
+
+            var computedMetaAndFiltered: (meta: ServerTorrentMeta, precomputedFiltered: [TorrentItem]?, canPrecompute: Bool, preFilterGen: UInt64)? = nil
+            if shouldApplyTorrents {
+                let incomingTorrents = result.torrents
+                let canPrecomputeFiltered = !isFilterSortPending
+                    && selectedServerID == sid
+                    && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let preFilterGen = filterSortGeneration
+                let statusTabSnap = selectedStatusTab
+                let filterSnap = settings.savedFilter
+                let sortFieldSnap = settings.sortField
+                let sortDescSnap = settings.sortDescending
+                let diagnosedSnap = diagnosedIssueIDs
+
+                let (meta, precomputedFiltered) = await Task.detached(priority: .userInitiated) { () -> (ServerTorrentMeta, [TorrentItem]?) in
+                    let computedMeta = Self.computeServerTorrentMeta(incomingTorrents)
+                    guard canPrecomputeFiltered else {
+                        return (computedMeta, nil)
+                    }
+                    if incomingTorrents.isEmpty {
+                        return (computedMeta, [])
+                    }
+                    let filtered = TorrentEngine.filter(
+                        incomingTorrents,
+                        searchText: "",
+                        statusTab: statusTabSnap,
+                        filterState: filterSnap,
+                        diagnosedIssueIDs: diagnosedSnap
+                    )
+                    let sorted = TorrentEngine.sort(filtered, by: sortFieldSnap, descending: sortDescSnap)
+                    return (computedMeta, sorted)
+                }.value
+
+                guard isCurrentRefresh(serverID: sid, epoch: capturedEpoch, generation: myRefreshGen),
+                      mutationGenerationByServer[sid, default: 0] == capturedMutationGen else {
+                    return
+                }
+                computedMetaAndFiltered = (meta, precomputedFiltered, canPrecomputeFiltered, preFilterGen)
+            }
+
+            networkSyncedServerIDs.insert(sid)
+            let hadCache = cachedSnapshotServerIDs.remove(sid) != nil
+
+            if let computed = computedMetaAndFiltered {
+                if let precomputedFiltered = computed.precomputedFiltered,
+                   computed.canPrecompute,
+                   !isFilterSortPending,
+                   computed.preFilterGen == filterSortGeneration,
+                   selectedServerID == sid {
+                    installServerTorrents(
+                        serverID: sid,
+                        torrents: result.torrents,
+                        meta: computed.meta,
+                        precomputedFilteredTorrents: precomputedFiltered
+                    )
+                } else {
+                    installServerTorrents(
+                        serverID: sid,
+                        torrents: result.torrents,
+                        meta: computed.meta
+                    )
+                }
+                if wasOptimisticDirty {
+                    optimisticDirtyServerIDs.remove(sid)
+                }
+            }
+
+            if transferStateByServer[sid] != result.transferState {
+                transferStateByServer[sid] = result.transferState
+            }
+
+            let now = currentNowDate()
             let sample = SpeedSample(
                 timestamp: now,
                 downloadSpeed: result.transferState.dlInfoSpeed,
@@ -666,41 +1493,79 @@ final class AppState {
             )
             let history = TorrentEngine.recordSpeedSample(
                 sample,
-                into: speedHistoryByServer[server.id] ?? [],
+                into: speedHistoryByServer[sid] ?? [],
                 pollingInterval: settings.pollingIntervalSeconds,
                 maxSamples: Self.maxSpeedSamples
             )
-            speedHistoryByServer[server.id] = history
+            speedHistoryByServer[sid] = history
             if now.timeIntervalSince(lastSpeedHistorySavedDate) >= 15 {
                 lastSpeedHistorySavedDate = now
-                PersistenceService.saveSpeedHistory(speedHistoryByServer)
+                PersistenceService.saveSpeedHistory(speedHistoryByServer, defaults: defaults)
             }
-            categoriesByServer[server.id] = result.categories
-            tagsByServer[server.id] = result.tags
-            connectionStates[server.id] = .connected(version: result.version)
-            activeRouteByServer[server.id] = result.activeRoute
-            lastSyncErrorByServer.removeValue(forKey: server.id)
+
+            if categoriesByServer[sid] != result.categories {
+                categoriesByServer[sid] = result.categories
+            }
+            if tagsByServer[sid] != result.tags {
+                tagsByServer[sid] = result.tags
+            }
+            let nextConn = ServerConnectionState.connected(version: result.version)
+            if connectionStates[sid] != nextConn {
+                connectionStates[sid] = nextConn
+            }
+            if activeRouteByServer[sid] != result.activeRoute {
+                activeRouteByServer[sid] = result.activeRoute
+            }
+            lastSyncErrorByServer.removeValue(forKey: sid)
+
+            if !loggedColdStartNetworkFirstSync {
+                loggedColdStartNetworkFirstSync = true
+                let coldMs = Int((DispatchTime.now().uptimeNanoseconds &- appInitUptimeNs) / 1_000_000)
+                TorrDeckPerfLog.info(
+                    "cold_start source=network_first_sync ms=\(coldMs) syncMs=\(effectiveSyncMs) torrents=\(result.torrents.count) changed=\(shouldApplyTorrents) hadCache=\(hadCache)"
+                )
+            }
+
+            let hasSavedSnapshot = lastSnapshotSavedEpochMsByServer[sid] != nil
+            let shouldScheduleSave: Bool = if !hasSavedSnapshot {
+                shouldApplyTorrents
+            } else {
+                result.fullUpdate || result.torrentsChanged
+            }
+            if shouldScheduleSave {
+                scheduleSnapshotSave(for: sid, force: false)
+            }
+
             syncWidgetSnapshot(forceReload: reset || !wasConnected)
 
+            let newCount = serverCountsByServer[sid]?.total ?? result.torrents.count
             if reset || !wasConnected {
                 let verLabel = result.version.isEmpty ? server.type.displayName : result.version
-                AppLogger.shared.info("Sync[\(server.name)]", "已连接 \(verLabel)，同步 \(result.torrents.count) 个种子")
-            } else if let prevCount, prevCount != result.torrents.count {
-                AppLogger.shared.debug("Sync[\(server.name)]", "种子列表变更: \(prevCount) -> \(result.torrents.count)")
+                AppLogger.shared.info("Sync[\(server.name)]", "已连接 \(verLabel)，同步 \(newCount) 个种子")
+            } else if let prevCount, prevCount != newCount {
+                AppLogger.shared.debug("Sync[\(server.name)]", "种子列表变更: \(prevCount) -> \(newCount)")
             }
         } catch {
+            guard isCurrentRefresh(serverID: sid, epoch: capturedEpoch, generation: myRefreshGen) else {
+                return
+            }
             // 退后台或任务切换导致的取消不应标记为断网错误，也不能污染上次正常连接状态
             if error.isTaskCancellation || Task.isCancelled {
-                if !wasConnected, case .connecting = connectionStates[server.id] {
-                    connectionStates[server.id] = .idle
+                if !wasConnected, case .connecting = connectionStates[sid] {
+                    connectionStates[sid] = .idle
                 }
                 return
             }
+            let wallSyncMs = Int((DispatchTime.now().uptimeNanoseconds &- syncStartNs) / 1_000_000)
+            lastSyncDurationMsByServer[sid] = wallSyncMs
             let msg = error.localizedDescription
-            connectionStates[server.id] = .error(msg)
+            let errState = ServerConnectionState.error(msg)
+            if connectionStates[sid] != errState {
+                connectionStates[sid] = errState
+            }
             syncWidgetSnapshot(forceReload: reset || wasConnected)
-            if reset || lastSyncErrorByServer[server.id] != msg {
-                lastSyncErrorByServer[server.id] = msg
+            if reset || lastSyncErrorByServer[sid] != msg {
+                lastSyncErrorByServer[sid] = msg
                 AppLogger.shared.error("Sync[\(server.name)]", msg)
             }
         }
@@ -709,7 +1574,8 @@ final class AppState {
     // MARK: - Server CRUD
 
     func saveServer(_ server: ServerConfig) {
-        let isUpdate = servers.contains { $0.id == server.id }
+        let previousServer = servers.first { $0.id == server.id }
+        let isUpdate = previousServer != nil
         var nextServers = servers
         if let idx = nextServers.firstIndex(where: { $0.id == server.id }) {
             nextServers[idx] = server
@@ -727,7 +1593,7 @@ final class AppState {
             }
         }
         do {
-            try PersistenceService.saveServersOrThrow(nextServers)
+            try PersistenceService.saveServersOrThrow(nextServers, defaults: defaults, credentialStore: credentialStore)
         } catch {
             AppLogger.shared.error("Security", error.localizedDescription)
             showToast(error.localizedDescription, isError: true)
@@ -738,7 +1604,35 @@ final class AppState {
         if wasEmpty, let first = servers.first {
             selectedServerID = first.id
         }
-        clients[server.id] = Self.makeClient(for: server)
+        if isUpdate {
+            snapshotSaveTasks.removeValue(forKey: server.id)?.cancel()
+            snapshotCache.enqueueDeleteSnapshot(serverID: server.id)
+            lastSnapshotSavedEpochMsByServer.removeValue(forKey: server.id)
+            dirtySnapshotServerIDs.remove(server.id)
+            cachedSnapshotServerIDs.remove(server.id)
+            networkSyncedServerIDs.remove(server.id)
+            optimisticDirtyServerIDs.remove(server.id)
+            refreshGenerationByServer[server.id, default: 0] &+= 1
+
+            let endpointOrTypeChanged = previousServer.map { prev in
+                prev.type != server.type
+                    || prev.normalizedBaseURL != server.normalizedBaseURL
+                    || prev.normalizedLocalBaseURL != server.normalizedLocalBaseURL
+            } ?? true
+
+            if endpointOrTypeChanged {
+                torrentsByServer.removeValue(forKey: server.id)
+                suspectedRedCountByServer.removeValue(forKey: server.id)
+                transferStateByServer.removeValue(forKey: server.id)
+                categoriesByServer.removeValue(forKey: server.id)
+                tagsByServer.removeValue(forKey: server.id)
+                activeRouteByServer.removeValue(forKey: server.id)
+                connectionStates[server.id] = .idle
+                lastSyncErrorByServer.removeValue(forKey: server.id)
+                lastSyncDurationMsByServer.removeValue(forKey: server.id)
+            }
+        }
+        clients[server.id] = clientFactory(server)
         syncWidgetSnapshot(forceReload: true)
         AppLogger.shared.info("Server", "\(isUpdate ? "更新" : "添加")服务器: \(server.name) (\(server.type.displayName))")
         showToast("已保存服务器: \(server.name)")
@@ -752,13 +1646,13 @@ final class AppState {
             nextServers[idx].sortOrder = idx
         }
         do {
-            try PersistenceService.saveServersOrThrow(nextServers)
+            try PersistenceService.saveServersOrThrow(nextServers, defaults: defaults, credentialStore: credentialStore)
         } catch {
             AppLogger.shared.error("Security", error.localizedDescription)
             showToast(error.localizedDescription, isError: true)
             return
         }
-        PersistenceService.deleteServerCredentials(for: server.id)
+        PersistenceService.deleteServerCredentials(for: server.id, credentialStore: credentialStore)
         servers = nextServers
         clients.removeValue(forKey: server.id)
         torrentsByServer.removeValue(forKey: server.id)
@@ -770,6 +1664,16 @@ final class AppState {
         activeRouteByServer.removeValue(forKey: server.id)
         speedHistoryByServer.removeValue(forKey: server.id)
         lastSyncErrorByServer.removeValue(forKey: server.id)
+        networkSyncedServerIDs.remove(server.id)
+        cachedSnapshotServerIDs.remove(server.id)
+        lastSyncDurationMsByServer.removeValue(forKey: server.id)
+        lastSnapshotSavedEpochMsByServer.removeValue(forKey: server.id)
+        dirtySnapshotServerIDs.remove(server.id)
+        optimisticDirtyServerIDs.remove(server.id)
+        refreshGenerationByServer.removeValue(forKey: server.id)
+        mutationGenerationByServer.removeValue(forKey: server.id)
+        snapshotSaveTasks.removeValue(forKey: server.id)?.cancel()
+        snapshotCache.enqueueDeleteSnapshot(serverID: server.id)
         if selectedServerID == server.id {
             selectedServerID = servers.first?.id
         }
@@ -789,7 +1693,7 @@ final class AppState {
 
     func commitServerOrder() {
         do {
-            try PersistenceService.saveServersOrThrow(servers)
+            try PersistenceService.saveServersOrThrow(servers, defaults: defaults, credentialStore: credentialStore)
         } catch {
             AppLogger.shared.error("Security", error.localizedDescription)
             showToast(error.localizedDescription, isError: true)
@@ -809,7 +1713,7 @@ final class AppState {
     // MARK: - Persistence & Toast
 
     func saveSettings() {
-        PersistenceService.saveGlobalSettings(settings)
+        PersistenceService.saveGlobalSettings(settings, defaults: defaults)
         syncWidgetSnapshot(forceReload: true)
     }
 
@@ -822,25 +1726,25 @@ final class AppState {
     @discardableResult
     func importBackup(_ archive: BackupArchive) throws -> Int {
         let previousIDs = Set(servers.map(\.id))
-            .union(PersistenceService.loadServerMetadataOnly().map(\.id))
+            .union(PersistenceService.loadServerMetadataOnly(defaults: defaults).map(\.id))
         let importedIDs = Set(archive.savedServers.map(\.id))
         let removedIDs = previousIDs.subtracting(importedIDs)
 
-        try PersistenceService.saveServersOrThrow(archive.savedServers)
+        try PersistenceService.saveServersOrThrow(archive.savedServers, defaults: defaults, credentialStore: credentialStore)
         for removedID in removedIDs {
-            PersistenceService.deleteServerCredentials(for: removedID)
+            PersistenceService.deleteServerCredentials(for: removedID, credentialStore: credentialStore)
         }
-        PersistenceService.saveGlobalSettings(archive.savedGlobalData)
+        PersistenceService.saveGlobalSettings(archive.savedGlobalData, defaults: defaults)
 
-        let reloadedServers = PersistenceService.loadServers()
-        let reloadedSettings = PersistenceService.loadGlobalSettings()
+        let reloadedServers = PersistenceService.loadServers(defaults: defaults, credentialStore: credentialStore)
+        let reloadedSettings = PersistenceService.loadGlobalSettings(defaults: defaults)
         servers = reloadedServers
         settings = reloadedSettings
 
         clients.removeAll()
         var nextConn: [UUID: ServerConnectionState] = [:]
         for srv in reloadedServers {
-            clients[srv.id] = Self.makeClient(for: srv)
+            clients[srv.id] = clientFactory(srv)
             nextConn[srv.id] = .idle
         }
         connectionStates = nextConn
@@ -850,8 +1754,22 @@ final class AppState {
         tagsByServer = [:]
         activeRouteByServer = [:]
         suspectedRedCountByServer = [:]
+        refreshEpoch &+= 1
+        refreshGenerationByServer.removeAll()
+        mutationGenerationByServer.removeAll()
+        optimisticDirtyServerIDs.removeAll()
+        networkSyncedServerIDs.removeAll()
+        cachedSnapshotServerIDs.removeAll()
+        lastSyncDurationMsByServer.removeAll()
+        lastSnapshotSavedEpochMsByServer.removeAll()
+        dirtySnapshotServerIDs.removeAll()
+        for task in snapshotSaveTasks.values {
+            task.cancel()
+        }
+        snapshotSaveTasks.removeAll()
+        snapshotCache.enqueueClearAllSnapshots()
         speedHistoryByServer = speedHistoryByServer.filter { importedIDs.contains($0.key) }
-        PersistenceService.saveSpeedHistory(speedHistoryByServer)
+        PersistenceService.saveSpeedHistory(speedHistoryByServer, defaults: defaults, synchronously: true)
         lastSyncErrorByServer.removeAll()
         isMultiSelectMode = false
         selectedTorrentIDs.removeAll()
@@ -1016,7 +1934,20 @@ final class AppState {
 
     // MARK: - Torrent Operations (Single & Batch Grouped by Server)
 
-    func performAction(on torrents: [TorrentItem], label: String, operation: @escaping (any TorrentClientProtocol, [TorrentItem]) async throws -> Void) async {
+    func performAction(
+        on torrents: [TorrentItem],
+        label: String,
+        operation: @escaping (any TorrentClientProtocol, [TorrentItem]) async throws -> Void
+    ) async {
+        await executeAction(on: torrents, label: label, optimisticPatch: nil, operation: operation)
+    }
+
+    private func executeAction(
+        on torrents: [TorrentItem],
+        label: String,
+        optimisticPatch: (@Sendable ([TorrentItem], Set<String>) -> [TorrentItem])?,
+        operation: @escaping (any TorrentClientProtocol, [TorrentItem]) async throws -> Void
+    ) async {
         let grouped = Dictionary(grouping: torrents, by: \.serverID)
         var okCount = 0
         var failedCount = 0
@@ -1030,6 +1961,30 @@ final class AppState {
             do {
                 try await operation(cli, items)
                 okCount += items.count
+                mutationGenerationByServer[sid, default: 0] &+= 1
+                await cli.invalidateInFlightNormalSync()
+                if let optimisticPatch {
+                    let targetIDs = Set(items.map(\.id))
+                    let capturedEpoch = refreshEpoch
+                    for _ in 0..<3 {
+                        guard capturedEpoch == refreshEpoch,
+                              servers.contains(where: { $0.id == sid }),
+                              let baseList = torrentsByServer[sid] else { break }
+                        let baseRev = serverTorrentsRevision[sid] ?? 0
+                        let (patched, meta) = await Task.detached(priority: .userInitiated) {
+                            let nextList = optimisticPatch(baseList, targetIDs)
+                            return (nextList, Self.computeServerTorrentMeta(nextList))
+                        }.value
+                        guard capturedEpoch == refreshEpoch,
+                              servers.contains(where: { $0.id == sid }) else { break }
+                        if (serverTorrentsRevision[sid] ?? 0) == baseRev {
+                            mutationGenerationByServer[sid, default: 0] &+= 1
+                            optimisticDirtyServerIDs.insert(sid)
+                            installServerTorrents(serverID: sid, torrents: patched, meta: meta)
+                            break
+                        }
+                    }
+                }
                 if let srv = servers.first(where: { $0.id == sid }) {
                     await refreshServer(srv, reset: false)
                 }
@@ -1049,6 +2004,107 @@ final class AppState {
         } else {
             AppLogger.shared.info(label, "成功处理 \(okCount) 个种子")
             showToast("\(label)成功 (\(okCount))")
+        }
+    }
+
+    func startTorrents(_ torrents: [TorrentItem]) async {
+        await executeAction(
+            on: torrents,
+            label: "继续",
+            optimisticPatch: { current, targetIDs in
+                current.map { item in
+                    guard targetIDs.contains(item.id), item.state.isPausedGroup else { return item }
+                    var copy = item
+                    let nextState: TorrentUnifiedState = item.progress >= 1.0 ? .stalledUP : .downloading
+                    copy.state = nextState
+                    copy.rawState = nextState.rawValue
+                    return copy
+                }
+            }
+        ) { cli, items in
+            try await cli.startTorrents(items)
+        }
+    }
+
+    func pauseTorrents(_ torrents: [TorrentItem]) async {
+        await executeAction(
+            on: torrents,
+            label: "暂停",
+            optimisticPatch: { current, targetIDs in
+                current.map { item in
+                    guard targetIDs.contains(item.id) else { return item }
+                    var copy = item
+                    let nextState: TorrentUnifiedState = (item.progress >= 1.0 || item.state.isSeedingGroup) ? .pausedUP : .pausedDL
+                    copy.state = nextState
+                    copy.rawState = nextState.rawValue
+                    copy.dlSpeed = 0
+                    copy.upSpeed = 0
+                    return copy
+                }
+            }
+        ) { cli, items in
+            try await cli.pauseTorrents(items)
+        }
+    }
+
+    func setCategory(_ torrents: [TorrentItem], category: String) async {
+        let targetCategory = category
+        await executeAction(
+            on: torrents,
+            label: "设置分类",
+            optimisticPatch: { current, targetIDs in
+                current.map { item in
+                    guard targetIDs.contains(item.id) else { return item }
+                    var copy = item
+                    copy.category = targetCategory
+                    return copy
+                }
+            }
+        ) { cli, items in
+            try await cli.setCategory(items, category: targetCategory)
+        }
+    }
+
+    func addTags(_ torrents: [TorrentItem], tags: [String]) async {
+        let cleanedTags = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        await executeAction(
+            on: torrents,
+            label: "添加标签",
+            optimisticPatch: { current, targetIDs in
+                guard !cleanedTags.isEmpty else { return current }
+                return current.map { item in
+                    guard targetIDs.contains(item.id) else { return item }
+                    var copy = item
+                    var seen = Set(item.tags)
+                    var merged = item.tags
+                    for tag in cleanedTags where seen.insert(tag).inserted {
+                        merged.append(tag)
+                    }
+                    copy.tags = merged
+                    return copy
+                }
+            }
+        ) { cli, items in
+            try await cli.addTags(items, tags: tags)
+        }
+    }
+
+    func removeTags(_ torrents: [TorrentItem], tags: [String]) async {
+        let removeSet = Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        await executeAction(
+            on: torrents,
+            label: "移除标签",
+            optimisticPatch: { current, targetIDs in
+                guard !removeSet.isEmpty else { return current }
+                return current.map { item in
+                    guard targetIDs.contains(item.id) else { return item }
+                    var copy = item
+                    copy.tags = item.tags.filter { !removeSet.contains($0) }
+                    return copy
+                }
+            }
+        ) { cli, items in
+            try await cli.removeTags(items, tags: tags)
         }
     }
 
@@ -1086,12 +2142,24 @@ final class AppState {
             }
         }
         if !split.withFiles.isEmpty {
-            await performAction(on: split.withFiles, label: "删除种子及文件") { cli, items in
+            await executeAction(
+                on: split.withFiles,
+                label: "删除种子及文件",
+                optimisticPatch: { current, targetIDs in
+                    current.filter { !targetIDs.contains($0.id) }
+                }
+            ) { cli, items in
                 try await cli.deleteTorrents(items, deleteFiles: true)
             }
         }
         if !split.torrentOnly.isEmpty {
-            await performAction(on: split.torrentOnly, label: "删除种子(保留辅种文件)") { cli, items in
+            await executeAction(
+                on: split.torrentOnly,
+                label: "删除种子(保留辅种文件)",
+                optimisticPatch: { current, targetIDs in
+                    current.filter { !targetIDs.contains($0.id) }
+                }
+            ) { cli, items in
                 try await cli.deleteTorrents(items, deleteFiles: false)
             }
         }
@@ -1235,9 +2303,9 @@ final class AppState {
 
     var trackerDiagnosticScopeCount: Int {
         if let sid = trackerDiagnosticsServerFilterID, servers.contains(where: { $0.id == sid }) {
-            return torrentsByServer[sid]?.count ?? 0
+            return serverCountsByServer[sid]?.total ?? 0
         }
-        return servers.reduce(0) { $0 + (torrentsByServer[$1.id]?.count ?? 0) }
+        return servers.reduce(0) { $0 + (serverCountsByServer[$1.id]?.total ?? 0) }
     }
 
     var trackerDiagnosticScopedSuspectedCount: Int {

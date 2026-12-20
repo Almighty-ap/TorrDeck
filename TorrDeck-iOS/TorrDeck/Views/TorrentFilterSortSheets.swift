@@ -8,8 +8,27 @@ struct TorrentFilterSheet: View {
     @State private var minMBText: String = ""
     @State private var maxMBText: String = ""
     @State private var expandedSections: Set<String> = []
+    @State private var computedFacets: ComputedFilterFacets = ComputedFilterFacets()
 
     private let defaultVisibleFacetCount = 5
+
+    private struct FacetsTaskKey: Equatable {
+        let torrentsRevision: Int
+        let selectedServerID: UUID?
+        let draft: TorrentFilterState
+        let crossCalculation: Bool
+        let diagnosedIssueIDs: Set<String>
+    }
+
+    private var facetsTaskKey: FacetsTaskKey {
+        FacetsTaskKey(
+            torrentsRevision: appState.torrentsRevision,
+            selectedServerID: appState.selectedServerID,
+            draft: draft,
+            crossCalculation: appState.settings.crossCalculation,
+            diagnosedIssueIDs: appState.diagnosedIssueIDs
+        )
+    }
 
     var body: some View {
         @Bindable var state = appState
@@ -22,13 +41,10 @@ struct TorrentFilterSheet: View {
                 }
 
                 Section("Tracker 异常快捷筛选") {
-                    let issueMatchCount = appState.scopedTorrents.reduce(0) { acc, t in
-                        acc + ((appState.diagnosedIssueIDs.contains(t.id) || TrackerDiagnosticsEngine.isSuspectedAnomaly(t)) ? 1 : 0)
-                    }
                     Toggle(isOn: $draft.onlyTrackerIssues) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("仅显示红种 / Tracker 异常")
-                            Text("当前范围匹配 \(issueMatchCount) 个（结合已扫描结果与疑似红种预检）")
+                            Text("当前范围匹配 \(computedFacets.issueMatchCount) 个（结合已扫描结果与疑似红种预检）")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -49,7 +65,7 @@ struct TorrentFilterSheet: View {
 
                 facetSection(
                     title: "状态",
-                    items: buildStateFacets(),
+                    items: computedFacets.statusFacets,
                     selected: Binding(
                         get: { Set(draft.selectedStates.map(\.rawValue)) },
                         set: { newSet in
@@ -60,25 +76,25 @@ struct TorrentFilterSheet: View {
 
                 facetSection(
                     title: "Tracker 站点",
-                    items: buildTrackerFacets(),
+                    items: computedFacets.trackerFacets,
                     selected: $draft.selectedTrackers
                 )
 
                 facetSection(
                     title: "分类",
-                    items: buildCategoryFacets(),
+                    items: computedFacets.categoryFacets,
                     selected: $draft.selectedCategories
                 )
 
                 facetSection(
                     title: "标签",
-                    items: buildTagFacets(),
+                    items: computedFacets.tagFacets,
                     selected: $draft.selectedTags
                 )
 
                 facetSection(
                     title: "保存路径",
-                    items: buildSavePathFacets(),
+                    items: computedFacets.savePathFacets,
                     selected: $draft.selectedSavePaths
                 )
             }
@@ -104,9 +120,43 @@ struct TorrentFilterSheet: View {
                 }
             }
             .onAppear {
-                draft = appState.settings.savedFilter
-                minMBText = draft.minSizeMB > 0 ? String(Int(draft.minSizeMB)) : ""
-                maxMBText = draft.maxSizeMB > 0 ? String(Int(draft.maxSizeMB)) : ""
+                let initialDraft = appState.settings.savedFilter
+                draft = initialDraft
+                minMBText = initialDraft.minSizeMB > 0 ? String(Int(initialDraft.minSizeMB)) : ""
+                maxMBText = initialDraft.maxSizeMB > 0 ? String(Int(initialDraft.maxSizeMB)) : ""
+                if appState.scopedTorrentCount <= 100 {
+                    computedFacets = TorrentEngine.computeFilterFacets(
+                        allTorrents: appState.scopedTorrents,
+                        filterState: initialDraft,
+                        crossCalculation: appState.settings.crossCalculation,
+                        diagnosedIssueIDs: appState.diagnosedIssueIDs
+                    )
+                }
+            }
+            .task(id: facetsTaskKey) {
+                let pool = appState.scopedTorrents
+                let currentDraft = draft
+                let crossCalc = appState.settings.crossCalculation
+                let diagnosed = appState.diagnosedIssueIDs
+                if pool.count <= 100 {
+                    computedFacets = TorrentEngine.computeFilterFacets(
+                        allTorrents: pool,
+                        filterState: currentDraft,
+                        crossCalculation: crossCalc,
+                        diagnosedIssueIDs: diagnosed
+                    )
+                    return
+                }
+                let result = await Task.detached(priority: .userInitiated) {
+                    TorrentEngine.computeFilterFacets(
+                        allTorrents: pool,
+                        filterState: currentDraft,
+                        crossCalculation: crossCalc,
+                        diagnosedIssueIDs: diagnosed
+                    )
+                }.value
+                guard !Task.isCancelled else { return }
+                computedFacets = result
             }
         }
     }
@@ -180,57 +230,6 @@ struct TorrentFilterSheet: View {
                 }
             }
         }
-    }
-
-    private func buildStateFacets() -> [FacetCountItem] {
-        let pool = TorrentEngine.facetPool(allTorrents: appState.scopedTorrents, excluding: .status, filterState: draft, crossCalculation: appState.settings.crossCalculation, diagnosedIssueIDs: appState.diagnosedIssueIDs)
-        let grouped = Dictionary(grouping: pool, by: \.state)
-        return grouped.map { st, list in
-            FacetCountItem(key: st.rawValue, label: st.displayName, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
-        }.sorted { $0.count > $1.count }
-    }
-
-    private func buildTrackerFacets() -> [FacetCountItem] {
-        let pool = TorrentEngine.facetPool(allTorrents: appState.scopedTorrents, excluding: .tracker, filterState: draft, crossCalculation: appState.settings.crossCalculation, diagnosedIssueIDs: appState.diagnosedIssueIDs)
-        let grouped = Dictionary(grouping: pool, by: \.trackerDomain)
-        return grouped.map { key, list in
-            FacetCountItem(key: key, label: key, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
-        }.sorted { $0.count > $1.count }
-    }
-
-    private func buildCategoryFacets() -> [FacetCountItem] {
-        let pool = TorrentEngine.facetPool(allTorrents: appState.scopedTorrents, excluding: .category, filterState: draft, crossCalculation: appState.settings.crossCalculation, diagnosedIssueIDs: appState.diagnosedIssueIDs)
-        let grouped = Dictionary(grouping: pool) { $0.category.isEmpty ? "未分类" : $0.category }
-        return grouped.map { key, list in
-            FacetCountItem(key: key, label: key, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
-        }.sorted { $0.count > $1.count }
-    }
-
-    private func buildTagFacets() -> [FacetCountItem] {
-        let pool = TorrentEngine.facetPool(allTorrents: appState.scopedTorrents, excluding: .tag, filterState: draft, crossCalculation: appState.settings.crossCalculation, diagnosedIssueIDs: appState.diagnosedIssueIDs)
-        var counts: [String: (Int, Int64)] = [:]
-        for t in pool {
-            if t.tags.isEmpty {
-                let cur = counts["无标签"] ?? (0, 0)
-                counts["无标签"] = (cur.0 + 1, cur.1 + t.size)
-            } else {
-                for tag in t.tags {
-                    let cur = counts[tag] ?? (0, 0)
-                    counts[tag] = (cur.0 + 1, cur.1 + t.size)
-                }
-            }
-        }
-        return counts.map { key, v in
-            FacetCountItem(key: key, label: key, count: v.0, totalSize: v.1)
-        }.sorted { $0.count > $1.count }
-    }
-
-    private func buildSavePathFacets() -> [FacetCountItem] {
-        let pool = TorrentEngine.facetPool(allTorrents: appState.scopedTorrents, excluding: .savePath, filterState: draft, crossCalculation: appState.settings.crossCalculation, diagnosedIssueIDs: appState.diagnosedIssueIDs)
-        let grouped = Dictionary(grouping: pool.filter { !$0.savePath.isEmpty }, by: \.savePath)
-        return grouped.map { key, list in
-            FacetCountItem(key: key, label: key, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
-        }.sorted { $0.count > $1.count }
     }
 }
 

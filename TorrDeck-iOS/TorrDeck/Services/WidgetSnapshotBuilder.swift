@@ -8,13 +8,22 @@ enum WidgetSnapshotBuilder {
         transferStateByServer: [UUID: ServerTransferState],
         connectionStates: [UUID: ServerConnectionState],
         accentHex: String,
-        now: Date = Date()
+        now: Date = Date(),
+        previousSnapshot: WidgetDashboardSnapshot? = nil
     ) -> WidgetDashboardSnapshot {
         guard !servers.isEmpty else {
             var empty = WidgetDashboardSnapshot.empty
             empty.updatedAt = now
             empty.accentHex = accentHex
             return empty
+        }
+
+        var prevFreeSpaceByServer: [UUID: Int64] = [:]
+        if let previousSnapshot {
+            prevFreeSpaceByServer.reserveCapacity(previousSnapshot.servers.count)
+            for prev in previousSnapshot.servers where prev.freeSpaceOnDisk > 0 {
+                prevFreeSpaceByServer[prev.id] = prev.freeSpaceOnDisk
+            }
         }
 
         var serverSnapshots: [WidgetServerSnapshot] = []
@@ -32,7 +41,21 @@ enum WidgetSnapshotBuilder {
         var totalPaused = 0
         var totalErrored = 0
         var onlineServers = 0
-        var activeCandidates: [TorrentItem] = []
+
+        // Single-pass O(N) time, O(1) space scalar top-3 active torrent tracking
+        var top1: TorrentItem? = nil
+        var top2: TorrentItem? = nil
+        var top3: TorrentItem? = nil
+
+        @inline(__always)
+        func ranksBefore(_ candidate: TorrentItem, _ incumbent: TorrentItem) -> Bool {
+            let candidateSpeed = candidate.dlSpeed + candidate.upSpeed
+            let incumbentSpeed = incumbent.dlSpeed + incumbent.upSpeed
+            if candidateSpeed != incumbentSpeed {
+                return candidateSpeed > incumbentSpeed
+            }
+            return candidate.id < incumbent.id
+        }
 
         for (idx, srv) in servers.enumerated() {
             let conn = connectionStates[srv.id] ?? .idle
@@ -42,6 +65,13 @@ enum WidgetSnapshotBuilder {
             let isConnected = conn.isConnected
             let isConnecting: Bool = if case .connecting = conn { true } else { false }
             let version: String = if case .connected(let ver) = conn { ver } else { "" }
+
+            var resolvedFreeSpace = max(0, transfer.freeSpaceOnDisk)
+            if isConnected && resolvedFreeSpace == 0,
+               let prevFree = prevFreeSpaceByServer[srv.id],
+               prevFree > 0 {
+                resolvedFreeSpace = prevFree
+            }
 
             var srvActive = 0
             var srvDownloading = 0
@@ -53,7 +83,28 @@ enum WidgetSnapshotBuilder {
                 if t.state.isActiveTransfer {
                     srvActive += 1
                     if t.dlSpeed > 0 || t.upSpeed > 0 {
-                        activeCandidates.append(t)
+                        if let cur1 = top1 {
+                            if ranksBefore(t, cur1) {
+                                top3 = top2
+                                top2 = cur1
+                                top1 = t
+                            } else if let cur2 = top2 {
+                                if ranksBefore(t, cur2) {
+                                    top3 = cur2
+                                    top2 = t
+                                } else if let cur3 = top3 {
+                                    if ranksBefore(t, cur3) {
+                                        top3 = t
+                                    }
+                                } else {
+                                    top3 = t
+                                }
+                            } else {
+                                top2 = t
+                            }
+                        } else {
+                            top1 = t
+                        }
                     }
                 }
                 if t.state.isDownloadingGroup { srvDownloading += 1 }
@@ -68,7 +119,7 @@ enum WidgetSnapshotBuilder {
                 totalUL += max(0, transfer.upInfoSpeed)
                 totalSessionDL += max(0, transfer.dlInfoData)
                 totalSessionUL += max(0, transfer.upInfoData)
-                totalFreeDisk += max(0, transfer.freeSpaceOnDisk)
+                totalFreeDisk += resolvedFreeSpace
             }
 
             totalTorrents += torrents.count
@@ -98,7 +149,7 @@ enum WidgetSnapshotBuilder {
                     upSpeed: isConnected ? max(0, transfer.upInfoSpeed) : 0,
                     dlSessionBytes: max(0, transfer.dlInfoData),
                     upSessionBytes: max(0, transfer.upInfoData),
-                    freeSpaceOnDisk: max(0, transfer.freeSpaceOnDisk),
+                    freeSpaceOnDisk: resolvedFreeSpace,
                     useAltSpeedLimits: transfer.useAltSpeedLimits,
                     totalTorrentCount: torrents.count,
                     activeTorrentCount: srvActive,
@@ -110,20 +161,19 @@ enum WidgetSnapshotBuilder {
             )
         }
 
-        activeCandidates.sort { lhs, rhs in
-            let lhsSpeed = lhs.dlSpeed + lhs.upSpeed
-            let rhsSpeed = rhs.dlSpeed + rhs.upSpeed
-            if lhsSpeed != rhsSpeed { return lhsSpeed > rhsSpeed }
-            return lhs.id < rhs.id
-        }
-        let topActive = activeCandidates.prefix(3).map { item in
-            WidgetActiveTorrentSnapshot(
-                id: item.id,
-                name: item.name,
-                progress: item.progress,
-                dlSpeed: max(0, item.dlSpeed),
-                upSpeed: max(0, item.upSpeed),
-                isDownloading: item.state.isDownloadingGroup
+        var topActive: [WidgetActiveTorrentSnapshot] = []
+        topActive.reserveCapacity(3)
+        for item in [top1, top2, top3] {
+            guard let item else { continue }
+            topActive.append(
+                WidgetActiveTorrentSnapshot(
+                    id: item.id,
+                    name: item.name,
+                    progress: item.progress,
+                    dlSpeed: max(0, item.dlSpeed),
+                    upSpeed: max(0, item.upSpeed),
+                    isDownloading: item.state.isDownloadingGroup
+                )
             )
         }
 
@@ -280,7 +330,8 @@ enum WidgetMainAppSyncBridge {
             torrentsByServer: torrentsByServer,
             transferStateByServer: transferByServer,
             connectionStates: connByServer,
-            accentHex: accentHex
+            accentHex: accentHex,
+            previousSnapshot: previousSnapshot
         )
         WidgetDataStore.saveSnapshot(snapshot)
         return snapshot

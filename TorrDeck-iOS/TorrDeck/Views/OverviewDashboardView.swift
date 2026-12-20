@@ -37,7 +37,7 @@ struct OverviewDashboardView: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .refreshable {
-            await appState.refreshAllServers(reset: false, includeAllServers: true)
+            await appState.refreshAllServers(reset: true, includeAllServers: true)
         }
         .navigationTitle("数据总览")
         .navigationSubtitle(overviewSubtitle)
@@ -87,8 +87,8 @@ struct OverviewDashboardView: View {
     private var overallSummaryCard: some View {
         let total = appState.allServersTransferState
         let onlineCount = appState.connectedServerCount
-        let totalTorrents = appState.allTorrents.count
-        let activeCount = appState.allTorrents.filter { $0.state.isActiveTransfer }.count
+        let totalTorrents = appState.totalTorrentCount
+        let activeCount = appState.totalActiveTransferCount
 
         return GlassContentCard(cornerRadius: 24) {
             VStack(alignment: .leading, spacing: 12) {
@@ -194,9 +194,10 @@ struct OverviewDashboardView: View {
     private func serverOverviewCard(for server: ServerConfig) -> some View {
         let stats = appState.transferStateByServer[server.id] ?? ServerTransferState()
         let conn = appState.connectionStates[server.id] ?? .idle
-        let torrents = appState.torrentsByServer[server.id] ?? []
-        let activeCount = torrents.filter { $0.state.isActiveTransfer }.count
-        let errCount = torrents.filter { $0.state.isErroredGroup }.count
+        let counts = appState.serverCountsByServer[server.id] ?? ServerTorrentCounts()
+        let torrentCount = counts.total
+        let activeCount = counts.activeTransfer
+        let errCount = counts.errored
 
         return GlassContentCard(cornerRadius: 22) {
             VStack(alignment: .leading, spacing: 10) {
@@ -275,7 +276,7 @@ struct OverviewDashboardView: View {
                             OverviewMetricCell(title: "本次下载", value: Formatters.bytes(stats.dlInfoData))
                             OverviewMetricCell(
                                 title: "种子 / 活跃",
-                                value: "\(torrents.count) / \(activeCount)"
+                                value: "\(torrentCount) / \(activeCount)"
                             )
                             OverviewMetricCell(title: "累计上传", value: Formatters.bytes(stats.alltimeUl))
                             OverviewMetricCell(title: "累计下载", value: Formatters.bytes(stats.alltimeDl))

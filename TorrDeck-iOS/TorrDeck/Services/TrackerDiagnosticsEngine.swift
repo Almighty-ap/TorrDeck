@@ -334,9 +334,17 @@ enum TrackerDiagnosticsEngine {
         if !trimmedError.isEmpty && !isBenignTrackerMessage(trimmedError) { return true }
         if torrent.state.isErroredGroup && (trimmedError.isEmpty || !isBenignTrackerMessage(trimmedError)) { return true }
         if torrent.serverType == .qbittorrent {
+            // qBittorrent 5.2+ (WebAPI >= 2.11.7) 内联 Tracker 异常标志（暂停与校验态不计为疑似红种）
+            if torrent.hasInlineTrackerIssue
+                && !torrent.state.isPausedGroup
+                && !torrent.state.isCheckingGroup {
+                return true
+            }
             // qBittorrent 仅在有工作中的 Tracker 时填充 tracker 字段；
-            // 当非暂停、非校验任务拥有 Tracker 但 tracker 为空时，大概率处于红种/无法汇报状态。
+            // 当非暂停、非校验任务拥有 Tracker 且 tracker 与 trackerDomain 均为空/无 Tracker 时，大概率处于红种状态。
+            // 同时校验 trackerDomain 可避免脱敏 SWR 快照（剥离 raw tracker 以保护 passkey，保留真实 trackerDomain）在筛选与角标中误报。
             if torrent.tracker.isEmpty
+                && (torrent.trackerDomain.isEmpty || torrent.trackerDomain == "无 Tracker")
                 && torrent.trackersCount > 0
                 && !torrent.state.isPausedGroup
                 && !torrent.state.isCheckingGroup {

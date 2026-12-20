@@ -98,6 +98,17 @@ struct EndpointRouter: Sendable {
         !localBaseURL.isEmpty && !remoteBaseURL.isEmpty
     }
 
+    var isLocalConfirmed: Bool {
+        localConfirmed
+    }
+
+    func effectiveTimeout(for candidate: EndpointCandidate) -> TimeInterval {
+        if candidate.route == .local && localConfirmed {
+            return normalTimeout
+        }
+        return candidate.timeout
+    }
+
     mutating func currentCandidate(
         isCellularOnly: Bool,
         pathGeneration: Int,
@@ -193,11 +204,29 @@ final class SelfSignedTLSDelegate: NSObject, URLSessionDelegate, Sendable {
 }
 
 enum ServerURLSessionFactory {
+    static let defaultMaxConnectionsPerHost = 12
+    static let defaultRequestTimeout: TimeInterval = 15.0
+    static let defaultResourceTimeout: TimeInterval = 60.0
+
+    static func makeDefaultConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpMaximumConnectionsPerHost = defaultMaxConnectionsPerHost
+        config.timeoutIntervalForRequest = defaultRequestTimeout
+        config.timeoutIntervalForResource = defaultResourceTimeout
+        return config
+    }
+
+    static let defaultSession: URLSession = URLSession(configuration: makeDefaultConfiguration())
+
     static func makeSession(for server: ServerConfig) -> (session: URLSession, ownsSession: Bool) {
         guard server.allowInvalidTLS, !server.configuredHosts.isEmpty else {
-            return (.shared, false)
+            return (defaultSession, false)
         }
-        let config = URLSessionConfiguration.default
+        let config = makeDefaultConfiguration()
         let delegate = SelfSignedTLSDelegate(allowedHosts: server.configuredHosts)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         return (session, true)

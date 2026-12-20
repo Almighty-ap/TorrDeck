@@ -61,6 +61,7 @@ targets:
       - path: TorrDeck/Models/TorrentModels.swift
       - path: TorrDeck/Services/EndpointRouter.swift
       - path: TorrDeck/Services/TorrentClientProtocol.swift
+      - path: TorrDeck/Services/QBittorrentMaindataParser.swift
       - path: TorrDeck/Services/QBittorrentClient.swift
       - path: TorrDeck/Services/TransmissionClient.swift
       - path: TorrDeck/Services/WidgetSnapshotBuilder.swift

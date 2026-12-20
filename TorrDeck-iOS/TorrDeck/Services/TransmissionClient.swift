@@ -10,9 +10,13 @@ actor TransmissionClient: TorrentClientProtocol {
     private var authenticatedRoute: ServerEndpointRoute?
     private var cachedVersion: String = ""
     private var cachedTorrentsByHash: [String: TorrentItem] = [:]
+    private var lastSnapshotTorrents: [TorrentItem] = []
+    private var lastSnapshotTags: [String] = []
     private var numericIdToHash: [Int: String] = [:]
     private var hasFullSync: Bool = false
     private var syncRid: Int = 0
+    private var syncGateLocked: Bool = false
+    private var syncGateWaiters: [CheckedContinuation<Void, Never>] = []
 
     private static let torrentFields: [String] = [
         "id", "hashString", "name", "totalSize", "percentDone", "status",
@@ -128,7 +132,7 @@ actor TransmissionClient: TorrentClientProtocol {
         let url = try rpcEndpoint(baseURL: candidate.baseURL)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = candidate.timeout
+        req.timeoutInterval = router.effectiveTimeout(for: candidate)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         ServerRequestHeaderInjector.applyHeaders(
             from: server,
@@ -209,21 +213,52 @@ actor TransmissionClient: TorrentClientProtocol {
         }
     }
 
+    private func acquireSyncGate() async {
+        if !syncGateLocked {
+            syncGateLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            syncGateWaiters.append(continuation)
+        }
+    }
+
+    private func releaseSyncGate() {
+        if !syncGateWaiters.isEmpty {
+            let next = syncGateWaiters.removeFirst()
+            next.resume()
+        } else {
+            syncGateLocked = false
+        }
+    }
+
     func testConnection() async throws -> String {
+        await acquireSyncGate()
+        defer { releaseSyncGate() }
+        try Task.checkCancellation()
         let args = try await rpcCall(method: "session-get", forceReprobe: true)
         let ver = (args["version"] as? String) ?? ""
         cachedVersion = ver
         return ver
     }
 
-    func syncMaindata(reset: Bool) async throws -> SyncDeltaResult {
-        let doFullSync = reset || !hasFullSync
-        if doFullSync {
-            cachedTorrentsByHash.removeAll()
-            numericIdToHash.removeAll()
-            hasFullSync = false
-        }
+    private nonisolated static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let dur = start.duration(to: ContinuousClock.now)
+        let ms = dur.components.seconds * 1000 + dur.components.attoseconds / 1_000_000_000_000_000
+        return Int(max(0, ms))
+    }
 
+    func syncMaindata(reset: Bool) async throws -> SyncDeltaResult {
+        await acquireSyncGate()
+        defer { releaseSyncGate() }
+        try Task.checkCancellation()
+        return try await executeSyncMaindataLocked(reset: reset)
+    }
+
+    private func executeSyncMaindataLocked(reset: Bool) async throws -> SyncDeltaResult {
+        let doFullSync = reset || !hasFullSync
+
+        let httpStart = ContinuousClock.now
         // session-get 先行确保 sessionId 有效，再串行拉取 stats 和种子列表
         // 注：actor 隔离要求 rpcCall 返回的 non-Sendable [String: Any] 不可跨隔离边界，
         // 因此不能使用 async let 并发（Swift 6 严格并发限制）
@@ -234,6 +269,7 @@ actor TransmissionClient: TorrentClientProtocol {
             torrentReqArgs["ids"] = "recently-active"
         }
         let torrentArgs = try await rpcCall(method: "torrent-get", arguments: torrentReqArgs)
+        let httpMs = Self.elapsedMs(since: httpStart)
 
         if let v = sessionArgs["version"] as? String, !v.isEmpty {
             cachedVersion = v
@@ -265,8 +301,11 @@ actor TransmissionClient: TorrentClientProtocol {
             connectionStatus: "connected"
         )
 
+        let mergeStart = ContinuousClock.now
         if doFullSync {
             cachedTorrentsByHash.removeAll()
+            lastSnapshotTorrents = []
+            lastSnapshotTags = []
             numericIdToHash.removeAll()
         }
 
@@ -287,36 +326,62 @@ actor TransmissionClient: TorrentClientProtocol {
         let rawList = (torrentArgs["torrents"] as? [[String: Any]]) ?? []
         let parsedBatch = rawList.map { Self.parseTrTorrent($0, serverID: server.id) }
         var deltaMap: [String: TorrentItem] = [:]
+        var changedCount = removedHashes.count
         for t in parsedBatch {
-            cachedTorrentsByHash[t.hash] = t
+            let previous = cachedTorrentsByHash[t.hash]
+            if doFullSync || previous != t {
+                cachedTorrentsByHash[t.hash] = t
+                deltaMap[t.hash] = t
+                changedCount += 1
+            }
             if let numId = t.trNumericID {
                 numericIdToHash[numId] = t.hash
             }
-            deltaMap[t.hash] = t
         }
 
-        hasFullSync = true
+        let torrentsChanged = doFullSync || !deltaMap.isEmpty || !removedHashes.isEmpty
+        if doFullSync {
+            hasFullSync = true
+        }
         syncRid += 1
 
-        let allItems = Array(cachedTorrentsByHash.values)
-        var allTagsSet = Set<String>()
-        for t in allItems {
-            allTagsSet.formUnion(t.tags)
+        if torrentsChanged || (lastSnapshotTorrents.isEmpty && !cachedTorrentsByHash.isEmpty) {
+            let allItems = Array(cachedTorrentsByHash.values)
+            lastSnapshotTorrents = allItems
+            var allTagsSet = Set<String>()
+            for t in allItems {
+                allTagsSet.formUnion(t.tags)
+            }
+            lastSnapshotTags = allTagsSet.sorted()
         }
+
+        let mergeMs = Self.elapsedMs(since: mergeStart)
+        let metrics = SyncPerfMetrics(
+            httpMs: httpMs,
+            parseMs: 0,
+            mergeMs: mergeMs,
+            payloadBytes: 0,
+            totalTorrents: lastSnapshotTorrents.count,
+            changedTorrents: changedCount,
+            fullUpdate: doFullSync,
+            rid: syncRid
+        )
 
         return SyncDeltaResult(
             fullUpdate: doFullSync,
             rid: syncRid,
             version: cachedVersion,
-            torrents: allItems,
+            torrents: lastSnapshotTorrents,
             removedHashes: removedHashes,
-            updatedTorrents: deltaMap,
+            updatedTorrents: torrentsChanged ? deltaMap : [:],
             categories: [],
             categoriesRemoved: [],
-            tags: allTagsSet.sorted(),
+            tags: lastSnapshotTags,
             tagsRemoved: [],
             transferState: transfer,
-            activeRoute: router.activeRoute
+            activeRoute: router.activeRoute,
+            torrentsChanged: torrentsChanged,
+            perfMetrics: metrics
         )
     }
 

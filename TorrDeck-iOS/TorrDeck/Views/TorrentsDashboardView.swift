@@ -13,13 +13,34 @@ struct TorrentsDashboardView: View {
     @State private var showSortSheet: Bool = false
     @State private var showChartPanel: Bool = false
     @State private var torrentPendingSingleDelete: TorrentItem? = nil
+    @State private var singleDeleteCrossSeedCount: Int = 0
+    @State private var singleDeletePrepTask: Task<Void, Never>? = nil
+    @State private var cachedChartBuckets: [ChartBarBucket] = []
     @State private var openedSwipeTorrentID: String? = nil
     @State private var scrollTracker = ScrollInteractionTracker()
+
+    private struct ChartCacheKey: Equatable {
+        let showChartPanel: Bool
+        let filteredGeneration: UInt64
+        let byTrackers: Bool
+        let sortFieldIndex: Int
+        let reverseOrder: Bool
+    }
+
+    private var chartCacheKey: ChartCacheKey {
+        ChartCacheKey(
+            showChartPanel: showChartPanel,
+            filteredGeneration: appState.filteredTorrentsGeneration,
+            byTrackers: appState.settings.displayBarChartTrackers,
+            sortFieldIndex: appState.settings.barChartSortFieldsIndex,
+            reverseOrder: appState.settings.barChartReverseOrder
+        )
+    }
 
     private var dashboardSubtitle: String {
         guard !appState.servers.isEmpty else { return "" }
         let stats = appState.aggregatedTransferState
-        return "\(appState.filteredTorrents.count)/\(appState.scopedTorrents.count) 种子 · ↑\(Formatters.speed(stats.upInfoSpeed)) ↓\(Formatters.speed(stats.dlInfoSpeed))"
+        return "\(appState.filteredTorrents.count)/\(appState.scopedTorrentCount) 种子 · ↑\(Formatters.speed(stats.upInfoSpeed)) ↓\(Formatters.speed(stats.dlInfoSpeed))"
     }
 
     var body: some View {
@@ -39,7 +60,7 @@ struct TorrentsDashboardView: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .refreshable {
-            await appState.refreshAllServers(reset: false)
+            await appState.refreshAllServers(reset: true)
         }
         .onScrollPhaseChange { _, newPhase in
             let scrolling = (newPhase == .interacting || newPhase == .decelerating || newPhase == .animating)
@@ -174,8 +195,7 @@ struct TorrentsDashboardView: View {
             titleVisibility: .visible
         ) {
             if let target = torrentPendingSingleDelete {
-                let serverPool = appState.torrentsByServer[target.serverID] ?? appState.allTorrents
-                let crossCount = TorrentEngine.findCrossSeeds(for: [target], within: serverPool).count
+                let crossCount = singleDeleteCrossSeedCount
                 Button("仅删除种子（保留文件）") {
                     Task { await appState.deleteTorrentsSafely([target], deleteFiles: false, deleteCrossSeed: false) }
                 }
@@ -189,6 +209,27 @@ struct TorrentsDashboardView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+        }
+        .task(id: chartCacheKey) {
+            guard showChartPanel else { return }
+            let snapshot = appState.filteredTorrents
+            let byTrackers = appState.settings.displayBarChartTrackers
+            let sortField = BarChartSortField(rawValue: appState.settings.barChartSortFieldsIndex) ?? .torrentCount
+            let reverseOrder = appState.settings.barChartReverseOrder
+            let buckets = await Task.detached(priority: .utility) {
+                TorrentEngine.computeChartBuckets(
+                    from: snapshot,
+                    byTrackers: byTrackers,
+                    sortField: sortField,
+                    reverseOrder: reverseOrder
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedChartBuckets = buckets
+        }
+        .onDisappear {
+            singleDeletePrepTask?.cancel()
+            singleDeletePrepTask = nil
         }
         .onChange(of: appState.isMultiSelectMode) { _, _ in
             if openedSwipeTorrentID != nil {
@@ -259,7 +300,13 @@ struct TorrentsDashboardView: View {
     private var dashboardTorrentListSection: some View {
         let items = appState.filteredTorrents
         if items.isEmpty {
-            noTorrentsEmptyCard
+            if appState.isFilterSortPending && appState.scopedTorrentCount > 0 {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+            } else {
+                noTorrentsEmptyCard
+            }
         } else {
             ForEach(items) { torrent in
                 torrentRowContainer(torrent)
@@ -273,10 +320,9 @@ struct TorrentsDashboardView: View {
                 HStack(spacing: 8) {
                     if appState.servers.count > 1 {
                         Button {
-                            appState.selectedServerID = nil
-                            Task { await appState.refreshAllServers(reset: true) }
+                            appState.selectServerAndRefresh(nil, reset: false)
                         } label: {
-                            GlassChip(title: "全部 (\(appState.allTorrents.count))", isSelected: appState.selectedServerID == nil, accent: appState.settings.accentColor)
+                            GlassChip(title: "全部 (\(appState.totalTorrentCount))", isSelected: appState.selectedServerID == nil, accent: appState.settings.accentColor)
                                 .glassEffectID("server_all", in: chipNamespace)
                         }
                         .buttonStyle(.plain)
@@ -284,7 +330,7 @@ struct TorrentsDashboardView: View {
 
                     ForEach(appState.servers) { srv in
                         let selected = appState.selectedServerID == srv.id
-                        let count = appState.torrentsByServer[srv.id]?.count ?? 0
+                        let count = appState.serverCountsByServer[srv.id]?.total ?? 0
                         let routeTag: String = if srv.hasLocalURL,
                                                   appState.connectionStates[srv.id]?.isConnected == true,
                                                   let route = appState.activeRouteByServer[srv.id] {
@@ -293,8 +339,7 @@ struct TorrentsDashboardView: View {
                             ""
                         }
                         Button {
-                            appState.selectedServerID = srv.id
-                            Task { await appState.refreshServer(srv, reset: true) }
+                            appState.selectServerAndRefresh(srv, reset: false)
                         } label: {
                             GlassChip(
                                 title: "\(srv.name)\(routeTag) (\(count))",
@@ -339,7 +384,7 @@ struct TorrentsDashboardView: View {
                 if appState.settings.displayStatistical {
                     Divider().opacity(0.3)
                     HStack {
-                        StatMiniItem(title: "种子总数", value: "\(appState.filteredTorrents.count)/\(appState.scopedTorrents.count)")
+                        StatMiniItem(title: "种子总数", value: "\(appState.filteredTorrents.count)/\(appState.scopedTorrentCount)")
                         Spacer()
                         StatMiniItem(title: "剩余空间", value: Formatters.bytes(stats.freeSpaceOnDisk))
                         Spacer()
@@ -499,12 +544,7 @@ struct TorrentsDashboardView: View {
 
     private var trackerBarChartCard: some View {
         let sortField = BarChartSortField(rawValue: appState.settings.barChartSortFieldsIndex) ?? .torrentCount
-        let buckets = TorrentEngine.computeChartBuckets(
-            from: appState.filteredTorrents,
-            byTrackers: appState.settings.displayBarChartTrackers,
-            sortField: sortField,
-            reverseOrder: appState.settings.barChartReverseOrder
-        )
+        let buckets = cachedChartBuckets
 
         return GlassContentCard(cornerRadius: 22) {
             VStack(alignment: .leading, spacing: 10) {
@@ -672,7 +712,7 @@ struct TorrentsDashboardView: View {
                 }
             },
             onDelete: {
-                torrentPendingSingleDelete = torrent
+                prepareSingleDeleteDialog(for: torrent)
             }
         ) {
             TorrentRowCard(
@@ -681,6 +721,25 @@ struct TorrentsDashboardView: View {
                 isSelected: isSelected,
                 diagnostic: diagnostic
             )
+            .equatable()
+        }
+    }
+
+    private func prepareSingleDeleteDialog(for torrent: TorrentItem) {
+        singleDeletePrepTask?.cancel()
+        let serverPool = appState.torrentsByServer[torrent.serverID] ?? []
+        if serverPool.count <= 200 {
+            singleDeleteCrossSeedCount = TorrentEngine.findCrossSeeds(for: [torrent], within: serverPool).count
+            torrentPendingSingleDelete = torrent
+            return
+        }
+        singleDeletePrepTask = Task {
+            let count = await Task.detached(priority: .userInitiated) {
+                TorrentEngine.findCrossSeeds(for: [torrent], within: serverPool).count
+            }.value
+            guard !Task.isCancelled else { return }
+            singleDeleteCrossSeedCount = count
+            torrentPendingSingleDelete = torrent
         }
     }
 
@@ -1268,11 +1327,42 @@ private struct StatMiniItem: View {
     }
 }
 
-struct TorrentRowCard: View {
+struct TorrentRowCard: View, Equatable {
     let torrent: TorrentItem
     let isMultiSelectMode: Bool
     let isSelected: Bool
-    var diagnostic: TorrentTrackerDiagnostic? = nil
+    let diagnostic: TorrentTrackerDiagnostic?
+
+    init(
+        torrent: TorrentItem,
+        isMultiSelectMode: Bool,
+        isSelected: Bool,
+        diagnostic: TorrentTrackerDiagnostic? = nil
+    ) {
+        self.torrent = torrent
+        self.isMultiSelectMode = isMultiSelectMode
+        self.isSelected = isSelected
+        self.diagnostic = diagnostic
+    }
+
+    nonisolated static func == (lhs: TorrentRowCard, rhs: TorrentRowCard) -> Bool {
+        lhs.isMultiSelectMode == rhs.isMultiSelectMode
+            && lhs.isSelected == rhs.isSelected
+            && lhs.diagnostic == rhs.diagnostic
+            && lhs.torrent == rhs.torrent
+    }
+
+    private static func formatRatio2(_ ratio: Double) -> String {
+        guard ratio.isFinite, abs(ratio) < 1e14 else {
+            return ratio.isFinite ? String(format: "%.2f", ratio) : "0.00"
+        }
+        let scaled = Int64((ratio * 100.0).rounded())
+        let sign = scaled < 0 ? "-" : ""
+        let absVal = abs(scaled)
+        let whole = absVal / 100
+        let frac = absVal % 100
+        return frac < 10 ? "\(sign)\(whole).0\(frac)" : "\(sign)\(whole).\(frac)"
+    }
 
     var body: some View {
         GlassContentCard(cornerRadius: 18, tint: isSelected ? Color.accentColor.opacity(0.16) : nil, isSelected: isSelected) {
@@ -1322,7 +1412,7 @@ struct TorrentRowCard: View {
                                 .foregroundStyle(.blue)
                         }
                         if torrent.dlSpeed == 0 && torrent.upSpeed == 0 {
-                            Text("R: \(String(format: "%.2f", torrent.ratio))")
+                            Text("R: \(Self.formatRatio2(torrent.ratio))")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

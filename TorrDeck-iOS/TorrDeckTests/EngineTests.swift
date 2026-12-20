@@ -1590,6 +1590,227 @@ final class EngineTests: XCTestCase {
         // 3. Invalid non-plist bytes return nil safely
         XCTAssertNil(ProvisioningProfileInfo.parse(from: Data("not a provisioning profile".utf8)))
     }
+
+    func testEndpointRouterEffectiveTimeoutPromotesImmediatelyAfterLocalConfirmation() {
+        let server = ServerConfig(
+            name: "DualTimeout",
+            url: "https://remote.example.com",
+            localURL: "http://192.168.1.10:8080",
+            preferLocalURL: true,
+            type: .qbittorrent
+        )
+        var router = EndpointRouter(server: server, localProbeTimeout: 2.5, normalTimeout: 15.0, cooldownSeconds: 60.0)
+        let preLoginCandidate = router.currentCandidate(isCellularOnly: false, pathGeneration: 1)
+        XCTAssertEqual(preLoginCandidate.route, .local)
+        XCTAssertEqual(preLoginCandidate.timeout, 2.5, accuracy: 0.001)
+        XCTAssertFalse(router.isLocalConfirmed)
+        XCTAssertEqual(router.effectiveTimeout(for: preLoginCandidate), 2.5, accuracy: 0.001)
+
+        // Marking LAN success must immediately promote timeout even for the already-captured candidate
+        router.markSuccess(route: .local)
+        XCTAssertTrue(router.isLocalConfirmed)
+        XCTAssertEqual(router.effectiveTimeout(for: preLoginCandidate), 15.0, accuracy: 0.001)
+
+        // Recording local failure resets confirmation and drops effectiveTimeout back
+        XCTAssertTrue(router.recordLocalFailure())
+        XCTAssertFalse(router.isLocalConfirmed)
+        XCTAssertEqual(router.effectiveTimeout(for: preLoginCandidate), 2.5, accuracy: 0.001)
+    }
+
+    func testComputeFilterFacetsMatchesFacetPoolAcrossAllDimensions() {
+        let sid = UUID()
+        var items: [TorrentItem] = [
+            makeTorrent(serverID: sid, hash: "h1", name: "Alpha", size: 500 * 1024 * 1024, state: .downloading, category: "Movies", tags: ["4K", "PT"], tracker: "https://a.example/ann", savePath: "/data/movies"),
+            makeTorrent(serverID: sid, hash: "h2", name: "Beta", size: 1500 * 1024 * 1024, state: .uploading, category: "Movies", tags: ["PT"], tracker: "https://a.example/ann", savePath: "/data/movies"),
+            makeTorrent(serverID: sid, hash: "h3", name: "Gamma", size: 200 * 1024 * 1024, state: .pausedUP, category: "", tags: [], tracker: "https://b.example/ann", savePath: "/data/tv"),
+            makeTorrent(serverID: sid, hash: "h4", name: "Delta", size: 3000 * 1024 * 1024, state: .error, category: "TV", tags: ["HDR"], tracker: "", savePath: ""),
+            makeTorrent(serverID: sid, hash: "h5", name: "Epsilon", size: 800 * 1024 * 1024, state: .stalledUP, category: "", tags: ["4K", "HDR"], tracker: "https://b.example/ann", savePath: "/data/tv")
+        ]
+        items[4].errorString = "Unregistered torrent"
+        let diagnosed: Set<String> = [items[0].id]
+
+        let statesToTest: [TorrentFilterState] = [
+            TorrentFilterState(),
+            TorrentFilterState(selectedStates: [.downloading, .uploading]),
+            TorrentFilterState(selectedTrackers: ["a.example"], selectedCategories: ["Movies"], selectedTags: ["PT"]),
+            TorrentFilterState(selectedCategories: ["未分类"], selectedTags: ["无标签"]),
+            TorrentFilterState(selectedSavePaths: ["/data/tv"], minSizeMB: 100, maxSizeMB: 2000, onlyTrackerIssues: true)
+        ]
+
+        func referenceFacets(
+            for filterState: TorrentFilterState,
+            crossCalculation: Bool
+        ) -> ComputedFilterFacets {
+            let issueCount = items.reduce(0) { acc, t in
+                acc + ((diagnosed.contains(t.id) || TrackerDiagnosticsEngine.isSuspectedAnomaly(t)) ? 1 : 0)
+            }
+            func sortItems(_ list: [FacetCountItem]) -> [FacetCountItem] {
+                list.sorted { lhs, rhs in
+                    if lhs.count != rhs.count { return lhs.count > rhs.count }
+                    return lhs.key < rhs.key
+                }
+            }
+            let stPool = TorrentEngine.facetPool(allTorrents: items, excluding: .status, filterState: filterState, crossCalculation: crossCalculation, diagnosedIssueIDs: diagnosed)
+            let stFacets = sortItems(Dictionary(grouping: stPool, by: \.state).map { st, list in
+                FacetCountItem(key: st.rawValue, label: st.displayName, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
+            })
+            let trPool = TorrentEngine.facetPool(allTorrents: items, excluding: .tracker, filterState: filterState, crossCalculation: crossCalculation, diagnosedIssueIDs: diagnosed)
+            let trFacets = sortItems(Dictionary(grouping: trPool, by: \.trackerDomain).map { k, list in
+                FacetCountItem(key: k, label: k, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
+            })
+            let catPool = TorrentEngine.facetPool(allTorrents: items, excluding: .category, filterState: filterState, crossCalculation: crossCalculation, diagnosedIssueIDs: diagnosed)
+            let catFacets = sortItems(Dictionary(grouping: catPool, by: { $0.category.isEmpty ? "未分类" : $0.category }).map { k, list in
+                FacetCountItem(key: k, label: k, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
+            })
+            let tagPool = TorrentEngine.facetPool(allTorrents: items, excluding: .tag, filterState: filterState, crossCalculation: crossCalculation, diagnosedIssueIDs: diagnosed)
+            var tagCounts: [String: (Int, Int64)] = [:]
+            for t in tagPool {
+                if t.tags.isEmpty {
+                    let cur = tagCounts["无标签"] ?? (0, 0)
+                    tagCounts["无标签"] = (cur.0 + 1, cur.1 + t.size)
+                } else {
+                    for tag in t.tags {
+                        let cur = tagCounts[tag] ?? (0, 0)
+                        tagCounts[tag] = (cur.0 + 1, cur.1 + t.size)
+                    }
+                }
+            }
+            let tagFacets = sortItems(tagCounts.map { k, v in
+                FacetCountItem(key: k, label: k, count: v.0, totalSize: v.1)
+            })
+            let pathPool = TorrentEngine.facetPool(allTorrents: items, excluding: .savePath, filterState: filterState, crossCalculation: crossCalculation, diagnosedIssueIDs: diagnosed)
+            let pathFacets = sortItems(Dictionary(grouping: pathPool.filter { !$0.savePath.isEmpty }, by: \.savePath).map { k, list in
+                FacetCountItem(key: k, label: k, count: list.count, totalSize: list.reduce(0) { $0 + $1.size })
+            })
+            return ComputedFilterFacets(
+                issueMatchCount: issueCount,
+                statusFacets: stFacets,
+                trackerFacets: trFacets,
+                categoryFacets: catFacets,
+                tagFacets: tagFacets,
+                savePathFacets: pathFacets
+            )
+        }
+
+        for filterState in statesToTest {
+            for cross in [false, true] {
+                let actual = TorrentEngine.computeFilterFacets(
+                    allTorrents: items,
+                    filterState: filterState,
+                    crossCalculation: cross,
+                    diagnosedIssueIDs: diagnosed
+                )
+                let expected = referenceFacets(for: filterState, crossCalculation: cross)
+                XCTAssertEqual(actual, expected)
+            }
+        }
+    }
+
+    func testWidgetSnapshotBuilderScalarTop3ParityAndFreeSpacePreservation() {
+        let srv = ServerConfig(name: "NAS", url: "http://192.168.1.2:8080", type: .qbittorrent, isDefault: true)
+        var torrents: [TorrentItem] = []
+        for i in 0..<120 {
+            var item = makeTorrent(
+                serverID: srv.id,
+                hash: String(format: "h%03d", i),
+                name: "Item \(i)",
+                state: (i % 4 == 0) ? .downloading : ((i % 4 == 1) ? .uploading : .pausedUP)
+            )
+            if i == 10 { item.dlSpeed = 5_000_000; item.upSpeed = 1_000_000 }
+            else if i == 25 { item.dlSpeed = 3_000_000; item.upSpeed = 3_000_000 } // tie with 10 -> broken by id
+            else if i == 50 { item.dlSpeed = 9_000_000; item.upSpeed = 0 }
+            else if i == 77 { item.dlSpeed = 0; item.upSpeed = 4_000_000 }
+            else if item.state.isActiveTransfer { item.dlSpeed = Int64(i * 100); item.upSpeed = 0 }
+            else { item.dlSpeed = 0; item.upSpeed = 0 }
+            torrents.append(item)
+        }
+
+        let prev = WidgetSnapshotBuilder.buildSnapshot(
+            servers: [srv],
+            torrentsByServer: [srv.id: torrents],
+            transferStateByServer: [srv.id: ServerTransferState(dlInfoSpeed: 100, upInfoSpeed: 50, freeSpaceOnDisk: 123_456_789_000)],
+            connectionStates: [srv.id: .connected(version: "v5.1.0")],
+            accentHex: "#0A84FF"
+        )
+        XCTAssertEqual(prev.topActiveTorrents.count, 3)
+        XCTAssertEqual(prev.topActiveTorrents[0].id, "\(srv.id.uuidString)::h050")
+        XCTAssertEqual(prev.topActiveTorrents[1].id, "\(srv.id.uuidString)::h010")
+        XCTAssertEqual(prev.topActiveTorrents[2].id, "\(srv.id.uuidString)::h025")
+        XCTAssertEqual(prev.totalFreeSpaceOnDisk, 123_456_789_000)
+
+        // Lightweight syncForWidget returns freeSpaceOnDisk == 0 -> must preserve previous non-zero free space
+        let widgetRefresh = WidgetSnapshotBuilder.buildSnapshot(
+            servers: [srv],
+            torrentsByServer: [srv.id: torrents],
+            transferStateByServer: [srv.id: ServerTransferState(dlInfoSpeed: 200, upInfoSpeed: 80, freeSpaceOnDisk: 0)],
+            connectionStates: [srv.id: .connected(version: "v5.1.0")],
+            accentHex: "#0A84FF",
+            previousSnapshot: prev
+        )
+        XCTAssertEqual(widgetRefresh.totalFreeSpaceOnDisk, 123_456_789_000)
+        XCTAssertEqual(widgetRefresh.servers.first?.freeSpaceOnDisk, 123_456_789_000)
+
+        // WidgetFormatters.timeShort formatting produces valid HH:mm and guards non-finite dates
+        let timeStr = WidgetFormatters.timeShort(Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(timeStr.count, 5)
+        XCTAssertEqual(timeStr[timeStr.index(timeStr.startIndex, offsetBy: 2)], ":")
+        XCTAssertEqual(WidgetFormatters.timeShort(Date(timeIntervalSince1970: .nan)), "--:--")
+        XCTAssertEqual(WidgetFormatters.timeShort(Date(timeIntervalSince1970: .infinity)), "--:--")
+        XCTAssertEqual(WidgetFormatters.timeShort(Date(timeIntervalSince1970: -.infinity)), "--:--")
+    }
+
+    func testTrackerDiagnosticsSanitizedSWRAndInlineTrackerIssueFlags() {
+        let sid = UUID()
+
+        // 1. Healthy sanitized SWR snapshot torrent: tracker stripped to "", real trackerDomain preserved
+        var healthyCached = makeTorrent(serverID: sid, hash: "cached_ok", name: "Healthy.Cached.mkv", state: .uploading, tracker: "")
+        healthyCached.trackerDomain = "pt.example.org"
+        healthyCached.trackersCount = 2
+        XCTAssertFalse(
+            TrackerDiagnosticsEngine.isSuspectedAnomaly(healthyCached),
+            "Sanitized SWR snapshot with real trackerDomain must NOT false-positive"
+        )
+
+        // 2. Genuine red torrent: tracker == "" AND trackerDomain == "无 Tracker" or ""
+        var genuineRedDefault = makeTorrent(serverID: sid, hash: "red_default", name: "Red.Default.mkv", state: .stalledUP, tracker: "")
+        genuineRedDefault.trackerDomain = "无 Tracker"
+        genuineRedDefault.trackersCount = 1
+        XCTAssertTrue(TrackerDiagnosticsEngine.isSuspectedAnomaly(genuineRedDefault))
+
+        var genuineRedEmpty = makeTorrent(serverID: sid, hash: "red_empty", name: "Red.Empty.mkv", state: .downloading, tracker: "")
+        genuineRedEmpty.trackerDomain = ""
+        genuineRedEmpty.trackersCount = 1
+        XCTAssertTrue(TrackerDiagnosticsEngine.isSuspectedAnomaly(genuineRedEmpty))
+
+        // 3. qBittorrent 5.2+ inline tracker issue flags (active -> suspected; paused/checking -> ignored)
+        var inlineErrorActive = makeTorrent(serverID: sid, hash: "inline_err", name: "InlineErr.mkv", state: .uploading, tracker: "https://pt.example.org/announce")
+        inlineErrorActive.hasTrackerError = true
+        XCTAssertTrue(TrackerDiagnosticsEngine.isSuspectedAnomaly(inlineErrorActive))
+
+        var inlineWarnPaused = makeTorrent(serverID: sid, hash: "inline_paused", name: "PausedWarn.mkv", state: .pausedUP, tracker: "https://pt.example.org/announce")
+        inlineWarnPaused.hasTrackerWarning = true
+        XCTAssertFalse(TrackerDiagnosticsEngine.isSuspectedAnomaly(inlineWarnPaused))
+
+        var inlineOtherChecking = makeTorrent(serverID: sid, hash: "inline_chk", name: "CheckingErr.mkv", state: .checkingUP, tracker: "https://pt.example.org/announce")
+        inlineOtherChecking.hasOtherAnnounceError = true
+        XCTAssertFalse(TrackerDiagnosticsEngine.isSuspectedAnomaly(inlineOtherChecking))
+
+        // 4. Filter & facet consistency across sanitized SWR pool
+        let pool = [healthyCached, genuineRedDefault, genuineRedEmpty, inlineErrorActive, inlineWarnPaused, inlineOtherChecking]
+        let onlyIssues = TorrentEngine.filter(
+            pool,
+            searchText: "",
+            statusTab: .all,
+            filterState: TorrentFilterState(onlyTrackerIssues: true)
+        )
+        XCTAssertEqual(Set(onlyIssues.map(\.hash)), Set(["red_default", "red_empty", "inline_err"]))
+        let facets = TorrentEngine.computeFilterFacets(
+            allTorrents: pool,
+            filterState: TorrentFilterState(),
+            crossCalculation: true
+        )
+        XCTAssertEqual(facets.issueMatchCount, 3)
+    }
 }
 
 private struct FailingCredentialStore: ServerCredentialStoring {

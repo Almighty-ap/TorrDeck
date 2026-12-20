@@ -298,10 +298,14 @@ enum WidgetFormatters {
     }
 
     static func timeShort(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        let timestamp = date.timeIntervalSince1970
+        guard timestamp.isFinite, abs(timestamp) <= 253_402_300_800 else { return "--:--" }
+        let comps = Calendar.autoupdatingCurrent.dateComponents([.hour, .minute], from: date)
+        guard let hour = comps.hour, let minute = comps.minute,
+              (0...23).contains(hour), (0...59).contains(minute) else {
+            return "--:--"
+        }
+        return String(format: "%02d:%02d", hour, minute)
     }
 
     static func accentColor(hex: String) -> Color {

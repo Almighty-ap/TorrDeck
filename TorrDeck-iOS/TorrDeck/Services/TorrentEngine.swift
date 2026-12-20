@@ -196,6 +196,15 @@ struct FacetCountItem: Identifiable, Hashable, Sendable {
     let totalSize: Int64
 }
 
+struct ComputedFilterFacets: Equatable, Sendable {
+    var issueMatchCount: Int = 0
+    var statusFacets: [FacetCountItem] = []
+    var trackerFacets: [FacetCountItem] = []
+    var categoryFacets: [FacetCountItem] = []
+    var tagFacets: [FacetCountItem] = []
+    var savePathFacets: [FacetCountItem] = []
+}
+
 struct ChartBarBucket: Identifiable, Hashable, Sendable {
     var id: String { label }
     let label: String
@@ -291,57 +300,85 @@ enum TorrentEngine {
         filterState: TorrentFilterState,
         diagnosedIssueIDs: Set<String> = []
     ) -> [TorrentItem] {
+        guard !torrents.isEmpty else { return [] }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return torrents.filter { torrent in
-            if !statusTab.matches(torrent) { return false }
+        let hasQuery = !query.isEmpty
+        let onlyIssues = filterState.onlyTrackerIssues
+        let selectedStates = filterState.selectedStates
+        let hasStates = !selectedStates.isEmpty
+        let selectedTrackers = filterState.selectedTrackers
+        let hasTrackers = !selectedTrackers.isEmpty
+        let selectedCategories = filterState.selectedCategories
+        let hasCategories = !selectedCategories.isEmpty
+        let selectedTags = filterState.selectedTags
+        let hasTags = !selectedTags.isEmpty
+        let hasUntaggedFilter = hasTags && selectedTags.contains("无标签")
+        let selectedSavePaths = filterState.selectedSavePaths
+        let hasSavePaths = !selectedSavePaths.isEmpty
+        let hasMinSize = filterState.minSizeMB > 0
+        let hasMaxSize = filterState.maxSizeMB > 0
 
-            if filterState.onlyTrackerIssues {
-                if !diagnosedIssueIDs.contains(torrent.id) && !TrackerDiagnosticsEngine.isSuspectedAnomaly(torrent) {
-                    return false
-                }
-            }
-
-            if !query.isEmpty {
-                let inName = torrent.name.lowercased().contains(query)
-                let inHash = torrent.hash.lowercased().contains(query)
-                let inTracker = torrent.trackerDomain.lowercased().contains(query)
-                let inCat = torrent.category.lowercased().contains(query)
-                let inPath = torrent.savePath.lowercased().contains(query)
-                let inTag = torrent.tags.contains { $0.lowercased().contains(query) }
-                if !(inName || inHash || inTracker || inCat || inPath || inTag) {
-                    return false
-                }
-            }
-
-            if !filterState.selectedStates.isEmpty && !filterState.selectedStates.contains(torrent.state) {
-                return false
-            }
-            if !filterState.selectedTrackers.isEmpty && !filterState.selectedTrackers.contains(torrent.trackerDomain) {
-                return false
-            }
-            if !filterState.selectedCategories.isEmpty {
-                let catKey = torrent.category.isEmpty ? "未分类" : torrent.category
-                if !filterState.selectedCategories.contains(catKey) { return false }
-            }
-            if !filterState.selectedTags.isEmpty {
-                if filterState.selectedTags.contains("无标签") && torrent.tags.isEmpty {
-                    // matched untagged
-                } else if Set(torrent.tags).isDisjoint(with: filterState.selectedTags) {
-                    return false
-                }
-            }
-            if !filterState.selectedSavePaths.isEmpty && !filterState.selectedSavePaths.contains(torrent.savePath) {
-                return false
-            }
-            let sizeMB = Double(torrent.size) / (1024.0 * 1024.0)
-            if filterState.minSizeMB > 0 && sizeMB < filterState.minSizeMB {
-                return false
-            }
-            if filterState.maxSizeMB > 0 && sizeMB > filterState.maxSizeMB {
-                return false
-            }
-            return true
+        // Fast path: no status tab, no search query, and no active filters -> return original array CoW
+        if statusTab == .all &&
+            !onlyIssues &&
+            !hasQuery &&
+            !hasStates &&
+            !hasTrackers &&
+            !hasCategories &&
+            !hasTags &&
+            !hasSavePaths &&
+            !hasMinSize &&
+            !hasMaxSize {
+            return torrents
         }
+
+        var result: [TorrentItem] = []
+        result.reserveCapacity(min(torrents.count, 64))
+        for torrent in torrents {
+            if !statusTab.matches(torrent) { continue }
+
+            if onlyIssues {
+                if !diagnosedIssueIDs.contains(torrent.id) && !TrackerDiagnosticsEngine.isSuspectedAnomaly(torrent) {
+                    continue
+                }
+            }
+
+            if hasQuery && !torrent.searchKeyLower.contains(query) {
+                continue
+            }
+
+            if hasStates && !selectedStates.contains(torrent.state) {
+                continue
+            }
+            if hasTrackers && !selectedTrackers.contains(torrent.trackerDomain) {
+                continue
+            }
+            if hasCategories {
+                let catKey = torrent.category.isEmpty ? "未分类" : torrent.category
+                if !selectedCategories.contains(catKey) { continue }
+            }
+            if hasTags {
+                if hasUntaggedFilter && torrent.tags.isEmpty {
+                    // matched untagged
+                } else if !torrent.tags.contains(where: { selectedTags.contains($0) }) {
+                    continue
+                }
+            }
+            if hasSavePaths && !selectedSavePaths.contains(torrent.savePath) {
+                continue
+            }
+            if hasMinSize || hasMaxSize {
+                let sizeMB = Double(torrent.size) / (1024.0 * 1024.0)
+                if hasMinSize && sizeMB < filterState.minSizeMB {
+                    continue
+                }
+                if hasMaxSize && sizeMB > filterState.maxSizeMB {
+                    continue
+                }
+            }
+            result.append(torrent)
+        }
+        return result
     }
 
     private static func compareComparable<T: Comparable>(_ lhs: T, _ rhs: T) -> ComparisonResult {
@@ -360,10 +397,11 @@ enum TorrentEngine {
     }
 
     static func sort(_ torrents: [TorrentItem], by field: TorrentSortField, descending: Bool) -> [TorrentItem] {
-        torrents.sorted { a, b in
+        guard torrents.count > 1 else { return torrents }
+        return torrents.sorted { a, b in
             let order: ComparisonResult = switch field {
             case .addedOn: compareComparable(a.addedOn, b.addedOn)
-            case .name: a.name.localizedStandardCompare(b.name)
+            case .name: TorrentItem.compareStandardNatural(a.name, b.name)
             case .size: compareComparable(a.size, b.size)
             case .dlSpeed: compareComparable(a.dlSpeed, b.dlSpeed)
             case .upSpeed: compareComparable(a.upSpeed, b.upSpeed)
@@ -371,7 +409,7 @@ enum TorrentEngine {
             case .ratio: compareDoubles(a.ratio, b.ratio)
             case .eta: compareComparable(a.eta, b.eta)
             case .state: compareComparable(a.state.displayName, b.state.displayName)
-            case .category: a.category.localizedStandardCompare(b.category)
+            case .category: TorrentItem.compareStandardNatural(a.category, b.category)
             case .numSeeds: compareComparable(a.numSeeds, b.numSeeds)
             case .numLeechs: compareComparable(a.numLeechs, b.numLeechs)
             case .uploaded: compareComparable(a.uploaded, b.uploaded)
@@ -384,6 +422,158 @@ enum TorrentEngine {
             // Strict weak ordering deterministic tie-breaker
             return a.id < b.id
         }
+    }
+
+    private struct FacetAccumulator {
+        let key: String
+        let label: String
+        var count: Int = 0
+        var totalSize: Int64 = 0
+
+        mutating func add(_ size: Int64) {
+            count += 1
+            totalSize += size
+        }
+
+        func toItem() -> FacetCountItem {
+            FacetCountItem(key: key, label: label, count: count, totalSize: totalSize)
+        }
+    }
+
+    /// Single-pass O(N) computation of all 5 filter-sheet facet dimensions plus tracker-issue match count.
+    /// Produces exact parity with 5 separate `facetPool` + grouping passes while eliminating intermediate allocations.
+    static func computeFilterFacets(
+        allTorrents: [TorrentItem],
+        filterState: TorrentFilterState,
+        crossCalculation: Bool,
+        diagnosedIssueIDs: Set<String> = []
+    ) -> ComputedFilterFacets {
+        guard !allTorrents.isEmpty else { return ComputedFilterFacets() }
+
+        var stateMap: [String: FacetAccumulator] = [:]
+        stateMap.reserveCapacity(16)
+        var trackerMap: [String: FacetAccumulator] = [:]
+        trackerMap.reserveCapacity(32)
+        var categoryMap: [String: FacetAccumulator] = [:]
+        categoryMap.reserveCapacity(16)
+        var tagMap: [String: FacetAccumulator] = [:]
+        tagMap.reserveCapacity(32)
+        var savePathMap: [String: FacetAccumulator] = [:]
+        savePathMap.reserveCapacity(16)
+
+        let onlyIssues = filterState.onlyTrackerIssues
+        let selectedStates = filterState.selectedStates
+        let hasStates = !selectedStates.isEmpty
+        let selectedTrackers = filterState.selectedTrackers
+        let hasTrackers = !selectedTrackers.isEmpty
+        let selectedCategories = filterState.selectedCategories
+        let hasCategories = !selectedCategories.isEmpty
+        let selectedTags = filterState.selectedTags
+        let hasTags = !selectedTags.isEmpty
+        let hasUntaggedFilter = hasTags && selectedTags.contains("无标签")
+        let selectedSavePaths = filterState.selectedSavePaths
+        let hasSavePaths = !selectedSavePaths.isEmpty
+        let hasMinSize = filterState.minSizeMB > 0
+        let hasMaxSize = filterState.maxSizeMB > 0
+
+        var issueMatchCount = 0
+
+        for t in allTorrents {
+            let isIssue = diagnosedIssueIDs.contains(t.id) || TrackerDiagnosticsEngine.isSuspectedAnomaly(t)
+            if isIssue {
+                issueMatchCount += 1
+            }
+
+            let includeStatus: Bool
+            let includeTracker: Bool
+            let includeCategory: Bool
+            let includeTag: Bool
+            let includeSavePath: Bool
+
+            let catKey = t.category.isEmpty ? "未分类" : t.category
+
+            if !crossCalculation {
+                includeStatus = true
+                includeTracker = true
+                includeCategory = true
+                includeTag = true
+                includeSavePath = true
+            } else {
+                if onlyIssues && !isIssue { continue }
+                if hasMinSize || hasMaxSize {
+                    let sizeMB = Double(t.size) / (1024.0 * 1024.0)
+                    if hasMinSize && sizeMB < filterState.minSizeMB { continue }
+                    if hasMaxSize && sizeMB > filterState.maxSizeMB { continue }
+                }
+
+                let okState = !hasStates || selectedStates.contains(t.state)
+                let okTracker = !hasTrackers || selectedTrackers.contains(t.trackerDomain)
+                let okCategory = !hasCategories || selectedCategories.contains(catKey)
+                let okTag: Bool
+                if !hasTags {
+                    okTag = true
+                } else if hasUntaggedFilter && t.tags.isEmpty {
+                    okTag = true
+                } else {
+                    okTag = t.tags.contains { selectedTags.contains($0) }
+                }
+                let okSavePath = !hasSavePaths || selectedSavePaths.contains(t.savePath)
+
+                includeStatus = okTracker && okCategory && okTag && okSavePath
+                includeTracker = okState && okCategory && okTag && okSavePath
+                includeCategory = okState && okTracker && okTag && okSavePath
+                includeTag = okState && okTracker && okCategory && okSavePath
+                includeSavePath = okState && okTracker && okCategory && okTag
+            }
+
+            if includeStatus {
+                let rawKey = t.state.rawValue
+                stateMap[rawKey, default: FacetAccumulator(key: rawKey, label: t.state.displayName)].add(t.size)
+            }
+            if includeTracker {
+                let domain = t.trackerDomain
+                trackerMap[domain, default: FacetAccumulator(key: domain, label: domain)].add(t.size)
+            }
+            if includeCategory {
+                categoryMap[catKey, default: FacetAccumulator(key: catKey, label: catKey)].add(t.size)
+            }
+            if includeTag {
+                if t.tags.isEmpty {
+                    tagMap["无标签", default: FacetAccumulator(key: "无标签", label: "无标签")].add(t.size)
+                } else {
+                    for tag in t.tags {
+                        tagMap[tag, default: FacetAccumulator(key: tag, label: tag)].add(t.size)
+                    }
+                }
+            }
+            if includeSavePath && !t.savePath.isEmpty {
+                let path = t.savePath
+                savePathMap[path, default: FacetAccumulator(key: path, label: path)].add(t.size)
+            }
+        }
+
+        func finalize(_ map: [String: FacetAccumulator]) -> [FacetCountItem] {
+            guard !map.isEmpty else { return [] }
+            var items: [FacetCountItem] = []
+            items.reserveCapacity(map.count)
+            for acc in map.values {
+                items.append(acc.toItem())
+            }
+            items.sort { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs.key < rhs.key
+            }
+            return items
+        }
+
+        return ComputedFilterFacets(
+            issueMatchCount: issueMatchCount,
+            statusFacets: finalize(stateMap),
+            trackerFacets: finalize(trackerMap),
+            categoryFacets: finalize(categoryMap),
+            tagFacets: finalize(tagMap),
+            savePathFacets: finalize(savePathMap)
+        )
     }
 
     static func facetPool(

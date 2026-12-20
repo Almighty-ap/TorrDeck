@@ -1,6 +1,7 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import os
 import Security
 import SwiftUI
 import UniformTypeIdentifiers
@@ -248,32 +249,36 @@ struct PersistenceService: Sendable {
         _ = credentialStore.deleteHeaderSecrets(for: serverID)
     }
 
-    static func loadGlobalSettings() -> GlobalSettings {
-        guard let data = UserDefaults.standard.data(forKey: savedGlobalDataKey) else {
+    static func loadGlobalSettings(defaults: UserDefaults = .standard) -> GlobalSettings {
+        guard let data = defaults.data(forKey: savedGlobalDataKey) else {
             return GlobalSettings()
         }
         var settings = (try? JSONDecoder().decode(GlobalSettings.self, from: data)) ?? GlobalSettings()
         // 旧版本默认 0.35 会让主界面透出，升级时迁移到 0.85
         if settings.drawerBackgroundAlpha == 0.35 {
             settings.drawerBackgroundAlpha = 0.85
-            saveGlobalSettings(settings)
+            saveGlobalSettings(settings, defaults: defaults)
         }
         return settings
     }
 
-    static func saveGlobalSettings(_ settings: GlobalSettings) {
+    static func saveGlobalSettings(_ settings: GlobalSettings, defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: savedGlobalDataKey)
+            defaults.set(data, forKey: savedGlobalDataKey)
         }
-        WidgetDataStore.saveSharedAccentHex(settings.themeAccentHex)
+        if defaults == .standard {
+            WidgetDataStore.saveSharedAccentHex(settings.themeAccentHex)
+        }
     }
 
     // MARK: - Speed History Persistence
 
     private static let speedHistoryKey = "speedHistoryByServer"
+    private static let speedHistoryQueue = DispatchQueue(label: "com.torrdeck.persistence.speedHistory", qos: .utility)
+    private static let speedHistorySaveGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
 
-    static func loadSpeedHistory() -> [UUID: [SpeedSample]] {
-        guard let data = UserDefaults.standard.data(forKey: speedHistoryKey) else { return [:] }
+    static func loadSpeedHistory(defaults: UserDefaults = .standard) -> [UUID: [SpeedSample]] {
+        guard let data = defaults.data(forKey: speedHistoryKey) else { return [:] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let raw = try? decoder.decode([String: [SpeedSample]].self, from: data) else { return [:] }
@@ -286,12 +291,44 @@ struct PersistenceService: Sendable {
         return result
     }
 
-    static func saveSpeedHistory(_ history: [UUID: [SpeedSample]]) {
+    private static func encodeSpeedHistory(_ history: [UUID: [SpeedSample]]) -> Data? {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let raw = Dictionary(uniqueKeysWithValues: history.map { ($0.key.uuidString, $0.value) })
-        if let data = try? encoder.encode(raw) {
-            UserDefaults.standard.set(data, forKey: speedHistoryKey)
+        return try? encoder.encode(raw)
+    }
+
+    /// 持久化速度历史。生产环境默认在后台串行队列完成 JSON 编码与写盘并按世代号合并高频调用，
+    /// 避免在 `@MainActor` 主线程同步编码；传入自定义 `UserDefaults` 或 `synchronously: true` 时同步落盘以兼容测试与退后台刷盘。
+    static func saveSpeedHistory(
+        _ history: [UUID: [SpeedSample]],
+        defaults: UserDefaults = .standard,
+        synchronously: Bool = false
+    ) {
+        if defaults != .standard {
+            if let data = encodeSpeedHistory(history) {
+                defaults.set(data, forKey: speedHistoryKey)
+            }
+            return
+        }
+        let generation = speedHistorySaveGeneration.withLock { gen -> UInt64 in
+            gen &+= 1
+            return gen
+        }
+        if synchronously {
+            speedHistoryQueue.sync {
+                if let data = encodeSpeedHistory(history) {
+                    UserDefaults.standard.set(data, forKey: speedHistoryKey)
+                }
+            }
+            return
+        }
+        speedHistoryQueue.async {
+            let latest = speedHistorySaveGeneration.withLock { $0 }
+            guard generation == latest else { return }
+            if let data = encodeSpeedHistory(history) {
+                UserDefaults.standard.set(data, forKey: speedHistoryKey)
+            }
         }
     }
 

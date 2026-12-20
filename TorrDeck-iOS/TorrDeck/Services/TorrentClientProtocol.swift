@@ -1,4 +1,41 @@
 import Foundation
+import os
+
+/// Sanitized performance telemetry logger shared across Main App and Widget Extension.
+/// Callers MUST NEVER include server IPs, URLs, credentials, cookies, or torrent names.
+enum TorrDeckPerfLog {
+    private static let logger = Logger(
+        subsystem: "io.github.almightymutsum1.torrdeck",
+        category: "TorrDeckPerf"
+    )
+
+    static func info(_ message: String) {
+        logger.info("\(message, privacy: .public)")
+    }
+
+    static func debug(_ message: String) {
+        logger.debug("\(message, privacy: .public)")
+    }
+
+    static func i(_ message: String) {
+        info(message)
+    }
+}
+
+struct SyncPerfMetrics: Equatable, Sendable {
+    var httpMs: Int = 0
+    var parseMs: Int = 0
+    var mergeMs: Int = 0
+    var payloadBytes: Int64 = 0
+    var totalTorrents: Int = 0
+    var changedTorrents: Int = 0
+    var fullUpdate: Bool = false
+    var rid: Int = 0
+
+    var totalMs: Int {
+        httpMs + parseMs + mergeMs
+    }
+}
 
 enum TorrentClientError: LocalizedError, Sendable {
     case invalidURL
@@ -50,19 +87,22 @@ struct SyncDeltaResult: Sendable {
     var version: String
     var torrents: [TorrentItem]
     var removedHashes: [String]
-    var updatedTorrents: [String: TorrentItem]
+    var updatedTorrents: [String: TorrentItem] = [:]
     var categories: [TorrentCategory]
     var categoriesRemoved: [String]
     var tags: [String]
     var tagsRemoved: [String]
     var transferState: ServerTransferState
     var activeRoute: ServerEndpointRoute = .remote
+    var torrentsChanged: Bool = true
+    var perfMetrics: SyncPerfMetrics? = nil
 }
 
 protocol TorrentClientProtocol: Sendable {
     func testConnection() async throws -> String
     func syncMaindata(reset: Bool) async throws -> SyncDeltaResult
     func syncForWidget() async throws -> SyncDeltaResult
+    func invalidateInFlightNormalSync() async
     func addTorrents(_ request: AddTorrentRequest) async throws
 
     func startTorrents(_ torrents: [TorrentItem]) async throws
@@ -125,6 +165,8 @@ extension TorrentClientProtocol {
     func syncForWidget() async throws -> SyncDeltaResult {
         try await syncMaindata(reset: true)
     }
+
+    func invalidateInFlightNormalSync() async {}
 }
 
 enum QueueAction: String, Sendable {

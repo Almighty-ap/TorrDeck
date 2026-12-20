@@ -112,8 +112,8 @@ struct RootView: View {
             PrivacyPolicySheet()
                 .interactiveDismissDisabled(!appState.settings.agreedPrivacyPolicy)
         }
-        .task {
-            appState.startPolling()
+        .onChange(of: appState.navigation.shouldPollCurrentDestination, initial: true) { _, isActive in
+            appState.setPollingDestinationActive(isActive)
         }
     }
 

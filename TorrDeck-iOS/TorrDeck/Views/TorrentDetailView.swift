@@ -10,9 +10,12 @@ struct TorrentDetailView: View {
     @State private var selectedTab: Int = 0
     @State private var trackers: [TorrentTracker] = []
     @State private var peers: [TorrentPeer] = []
+    @State private var sortedPeers: [TorrentPeer] = []
     @State private var files: [TorrentFileEntry] = []
+    @State private var fileTree: [TorrentFileTreeNode] = []
     @State private var peerGeoMap: [String: PeerGeoInfo] = [:]
     @State private var crossSeeds: [CrossSeedMatch] = []
+    @State private var lastCrossSeedFingerprint: Int? = nil
 
     @State private var showRenameAlert: Bool = false
     @State private var renameText: String = ""
@@ -51,7 +54,13 @@ struct TorrentDetailView: View {
     @State private var syncedShareLimitKey: String = ""
 
     private var torrent: TorrentItem? {
-        appState.allTorrents.first(where: { $0.id == torrentID })
+        appState.findTorrentById(torrentID)
+    }
+
+    private struct CrossSeedTaskKey: Equatable {
+        let torrentID: String
+        let serverID: UUID
+        let serverRevision: Int
     }
 
     var body: some View {
@@ -134,26 +143,56 @@ struct TorrentDetailView: View {
         }
     }
 
-    private func crossSeedStructureKey(for t: TorrentItem, pool: [TorrentItem]) -> Int {
+    nonisolated private static func computeCrossSeedStructureFingerprint(
+        for t: TorrentItem,
+        pool: [TorrentItem]
+    ) -> Int {
         var hasher = Hasher()
         hasher.combine(t.id)
         hasher.combine(t.contentPath)
         hasher.combine(t.name)
         hasher.combine(t.size)
+        hasher.combine(t.totalSize)
+        hasher.combine(t.savePath)
         hasher.combine(pool.count)
         for item in pool {
             hasher.combine(item.id)
             hasher.combine(item.contentPath)
+            hasher.combine(item.name)
             hasher.combine(item.size)
+            hasher.combine(item.totalSize)
+            hasher.combine(item.savePath)
         }
         return hasher.finalize()
+    }
+
+    nonisolated private static func sortPeers(
+        _ peers: [TorrentPeer],
+        sortIndex: Int,
+        reverse: Bool
+    ) -> [TorrentPeer] {
+        peers.sorted { lhs, rhs in
+            switch sortIndex {
+            case 1:
+                if lhs.upSpeed != rhs.upSpeed { return reverse ? lhs.upSpeed < rhs.upSpeed : lhs.upSpeed > rhs.upSpeed }
+            case 2:
+                if lhs.progress != rhs.progress { return reverse ? lhs.progress < rhs.progress : lhs.progress > rhs.progress }
+            default:
+                if lhs.dlSpeed != rhs.dlSpeed { return reverse ? lhs.dlSpeed < rhs.dlSpeed : lhs.dlSpeed > rhs.dlSpeed }
+            }
+            if lhs.ip != rhs.ip { return lhs.ip < rhs.ip }
+            return lhs.port < rhs.port
+        }
     }
 
     // MARK: - Tab 1: General
 
     private func generalTab(_ t: TorrentItem) -> some View {
-        let poolSnapshot = appState.allTorrents
-        let structureKey = crossSeedStructureKey(for: t, pool: poolSnapshot)
+        let crossSeedKey = CrossSeedTaskKey(
+            torrentID: t.id,
+            serverID: t.serverID,
+            serverRevision: appState.serverTorrentsRevision[t.serverID] ?? 0
+        )
         let pct = min(max(t.progress, 0), 1)
         let shareKey = "\(t.id):\(t.ratioLimit):\(t.seedingTimeLimit)"
 
@@ -243,12 +282,10 @@ struct TorrentDetailView: View {
                             HStack(spacing: 8) {
                                 Button {
                                     Task {
-                                        await appState.performAction(on: [t], label: t.state.isPausedGroup ? "开始" : "暂停") { c, items in
-                                            if t.state.isPausedGroup {
-                                                try await c.startTorrents(items)
-                                            } else {
-                                                try await c.pauseTorrents(items)
-                                            }
+                                        if t.state.isPausedGroup {
+                                            await appState.startTorrents([t])
+                                        } else {
+                                            await appState.pauseTorrents([t])
                                         }
                                     }
                                 } label: {
@@ -463,13 +500,20 @@ struct TorrentDetailView: View {
             .padding(14)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
-        .task(id: structureKey) {
+        .task(id: crossSeedKey) {
             let target = t
-            let pool = poolSnapshot
-            let matches = await Task.detached(priority: .utility) {
-                TorrentEngine.findCrossSeeds(for: [target], within: pool)
+            let serverPool = appState.torrentsByServer[target.serverID] ?? []
+            let previousFingerprint = lastCrossSeedFingerprint
+            let outcome = await Task.detached(priority: .utility) { () -> (Int, [CrossSeedMatch])? in
+                let fingerprint = Self.computeCrossSeedStructureFingerprint(for: target, pool: serverPool)
+                if let previousFingerprint, previousFingerprint == fingerprint {
+                    return nil
+                }
+                let matches = TorrentEngine.findCrossSeeds(for: [target], within: serverPool)
+                return (fingerprint, matches)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let (fingerprint, matches) = outcome else { return }
+            lastCrossSeedFingerprint = fingerprint
             crossSeeds = matches
         }
         .onAppear {
@@ -990,21 +1034,7 @@ struct TorrentDetailView: View {
     // MARK: - Tab 3: Peers
 
     private func peersTab(_ t: TorrentItem) -> some View {
-        let sortedPeers = peers.sorted { lhs, rhs in
-            let reverse = appState.settings.peerReverseOrder
-            switch appState.settings.peerSortIndex {
-            case 1:
-                if lhs.upSpeed != rhs.upSpeed { return reverse ? lhs.upSpeed < rhs.upSpeed : lhs.upSpeed > rhs.upSpeed }
-            case 2:
-                if lhs.progress != rhs.progress { return reverse ? lhs.progress < rhs.progress : lhs.progress > rhs.progress }
-            default:
-                if lhs.dlSpeed != rhs.dlSpeed { return reverse ? lhs.dlSpeed < rhs.dlSpeed : lhs.dlSpeed > rhs.dlSpeed }
-            }
-            if lhs.ip != rhs.ip { return lhs.ip < rhs.ip }
-            return lhs.port < rhs.port
-        }
-
-        return ScrollView {
+        ScrollView {
             LazyVStack(spacing: 10) {
                 HStack {
                     Picker("Peer 排序", selection: Binding(
@@ -1097,6 +1127,12 @@ struct TorrentDetailView: View {
             .padding(14)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .onChange(of: appState.settings.peerSortIndex) { _, newIndex in
+            sortedPeers = Self.sortPeers(peers, sortIndex: newIndex, reverse: appState.settings.peerReverseOrder)
+        }
+        .onChange(of: appState.settings.peerReverseOrder) { _, newReverse in
+            sortedPeers = Self.sortPeers(peers, sortIndex: appState.settings.peerSortIndex, reverse: newReverse)
+        }
         .alert("确认禁止该IP地址?", isPresented: Binding(
             get: { banCandidate != nil },
             set: { if !$0 { banCandidate = nil } }
@@ -1124,17 +1160,16 @@ struct TorrentDetailView: View {
     // MARK: - Tab 4: Files Tree
 
     private func filesTab(_ t: TorrentItem) -> some View {
-        let tree = FileTreeBuilder.buildTree(from: files)
-        return ScrollView {
+        ScrollView {
             LazyVStack(spacing: 8) {
-                if tree.isEmpty {
+                if fileTree.isEmpty {
                     GlassContentCard {
                         Text("暂无文件列表信息")
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                     }
                 } else {
-                    ForEach(tree) { node in
+                    ForEach(fileTree) { node in
                         FileTreeNodeRow(node: node, depth: 0) { indices, priority in
                             Task {
                                 guard let cli = appState.client(for: t.serverID) else { return }
@@ -1161,9 +1196,32 @@ struct TorrentDetailView: View {
         case 1:
             if let list = try? await cli.fetchTrackers(for: t) { trackers = list }
         case 2:
-            if let list = try? await cli.fetchPeers(for: t) { peers = list }
+            if let list = try? await cli.fetchPeers(for: t) {
+                guard !Task.isCancelled else { return }
+                peers = list
+                let capturedSortIndex = appState.settings.peerSortIndex
+                let capturedReverse = appState.settings.peerReverseOrder
+                let sorted = await Task.detached(priority: .userInitiated) {
+                    Self.sortPeers(list, sortIndex: capturedSortIndex, reverse: capturedReverse)
+                }.value
+                guard !Task.isCancelled,
+                      peers == list,
+                      appState.settings.peerSortIndex == capturedSortIndex,
+                      appState.settings.peerReverseOrder == capturedReverse else { return }
+                sortedPeers = sorted
+            }
         case 3:
-            if let list = try? await cli.fetchFiles(for: t) { files = list }
+            if let list = try? await cli.fetchFiles(for: t) {
+                guard !Task.isCancelled else { return }
+                if list != files || (fileTree.isEmpty && !list.isEmpty) {
+                    let builtTree = await Task.detached(priority: .userInitiated) {
+                        FileTreeBuilder.buildTree(from: list)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    files = list
+                    fileTree = builtTree
+                }
+            }
         default:
             break
         }

@@ -15,13 +15,16 @@ struct TorrDeckApp: App {
                     appState.handleIncomingURL(url)
                 }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:
                 appState.startPolling()
                 appState.checkClipboardOnForeground()
-            case .background, .inactive:
+            case .background:
                 appState.stopPolling()
+            case .inactive:
+                // 下拉控制中心、通知或系统弹窗属于短暂 .inactive，不中断在途轮询与连接
+                break
             @unknown default:
                 break
             }

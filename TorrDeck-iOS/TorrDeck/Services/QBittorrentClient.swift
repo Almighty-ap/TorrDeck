@@ -1,6 +1,9 @@
 import Foundation
+import os
 
 actor QBittorrentClient: TorrentClientProtocol {
+    private static let versionProbeSyncGraceNs: UInt64 = 150_000_000
+
     private let server: ServerConfig
     private let session: URLSession
     private let ownsSession: Bool
@@ -13,9 +16,25 @@ actor QBittorrentClient: TorrentClientProtocol {
     private var cachedWebApiVersion: String = ""
     private var usesV5PauseResume: Bool = false
     private var supportsIncludeTrackers: Bool = false
+    private var versionDetected: Bool = false
+    private var versionProbeGeneration: UInt64 = 0
+    private var versionProbeTask: Task<Void, Never>?
+
+    private var inFlightLoginTask: Task<String, Error>?
+    private var inFlightLoginRoute: ServerEndpointRoute?
+    private var loginGeneration: UInt64 = 0
+
+    private var inFlightNormalSyncTask: Task<SyncDeltaResult, Error>?
+    private var normalSyncGeneration: UInt64 = 0
+    private var syncGateLocked: Bool = false
+    private var syncGateWaiters: [CheckedContinuation<Void, Never>] = []
+
     private var cachedTorrents: [String: TorrentItem] = [:]
+    private var lastSnapshotTorrents: [TorrentItem] = []
     private var cachedCategories: [String: TorrentCategory] = [:]
+    private var lastSnapshotCategories: [TorrentCategory] = []
     private var cachedTags: Set<String> = []
+    private var lastSnapshotTags: [String] = []
     private var cachedTransferState = ServerTransferState()
 
     init(
@@ -37,12 +56,38 @@ actor QBittorrentClient: TorrentClientProtocol {
     }
 
     deinit {
+        versionProbeTask?.cancel()
         if ownsSession {
             session.finishTasksAndInvalidate()
         }
     }
 
-    private func endpoint(_ path: String, baseURL: String) throws -> URL {
+    private nonisolated static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let dur = start.duration(to: ContinuousClock.now)
+        let ms = dur.components.seconds * 1000 + dur.components.attoseconds / 1_000_000_000_000_000
+        return Int(max(0, ms))
+    }
+
+    private func acquireSyncGate() async {
+        if !syncGateLocked {
+            syncGateLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            syncGateWaiters.append(continuation)
+        }
+    }
+
+    private func releaseSyncGate() {
+        if !syncGateWaiters.isEmpty {
+            let next = syncGateWaiters.removeFirst()
+            next.resume()
+        } else {
+            syncGateLocked = false
+        }
+    }
+
+    private nonisolated static func endpoint(_ path: String, baseURL: String) throws -> URL {
         guard let url = URL(string: "\(baseURL)\(path)") else {
             throw TorrentClientError.invalidURL
         }
@@ -66,11 +111,59 @@ actor QBittorrentClient: TorrentClientProtocol {
         Self.formEncode(params)
     }
 
-    private func login(using candidate: EndpointCandidate) async throws {
-        let url = try endpoint("/api/v2/auth/login", baseURL: candidate.baseURL)
+    private func invalidateVersionProbe() {
+        versionProbeGeneration &+= 1
+        versionProbeTask?.cancel()
+        versionProbeTask = nil
+        versionDetected = false
+    }
+
+    private func invalidateAuthSession() {
+        loginGeneration &+= 1
+        inFlightLoginTask = nil
+        inFlightLoginRoute = nil
+        sidCookie = nil
+        authenticatedRoute = nil
+        invalidateVersionProbe()
+    }
+
+    private func clearInFlightLoginIfMatching(generation: UInt64) {
+        if loginGeneration == generation {
+            inFlightLoginTask = nil
+            inFlightLoginRoute = nil
+        }
+    }
+
+    private func clearInFlightNormalSyncIfMatching(generation: UInt64) {
+        if normalSyncGeneration == generation {
+            inFlightNormalSyncTask = nil
+        }
+    }
+
+    private func runInFlightLoginHandshake(
+        generation: UInt64,
+        using candidate: EndpointCandidate,
+        launchVersionProbe: Bool
+    ) async throws -> String {
+        defer {
+            clearInFlightLoginIfMatching(generation: generation)
+        }
+        return try await performLoginHandshake(
+            generation: generation,
+            using: candidate,
+            launchVersionProbe: launchVersionProbe
+        )
+    }
+
+    private func performLoginHandshake(
+        generation: UInt64,
+        using candidate: EndpointCandidate,
+        launchVersionProbe: Bool
+    ) async throws -> String {
+        let url = try Self.endpoint("/api/v2/auth/login", baseURL: candidate.baseURL)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = candidate.timeout
+        req.timeoutInterval = router.effectiveTimeout(for: candidate)
         req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         ServerRequestHeaderInjector.applyHeaders(
             from: server,
@@ -106,65 +199,365 @@ actor QBittorrentClient: TorrentClientProtocol {
             throw TorrentClientError.authenticationFailed("账号或密码错误")
         }
 
+        let extractedSid: String
         if let setCookie = http.value(forHTTPHeaderField: "Set-Cookie"),
            let extracted = Self.extractSID(from: setCookie) {
-            sidCookie = extracted
-        } else if let cookies = HTTPCookieStorage.shared.cookies(for: url),
-                  let sid = cookies.first(where: { $0.name == "SID" })?.value {
-            sidCookie = sid
+            extractedSid = extracted
         } else {
-            // IP whitelisted qBittorrent instances return Ok. without SID cookie
-            sidCookie = ""
+            // IP whitelisted qBittorrent instances return Ok. without SID cookie.
+            // Never fall back to HTTPCookieStorage.shared (prevents cross-server SID leakage).
+            extractedSid = ""
         }
 
+        guard generation == loginGeneration else {
+            if let current = sidCookie, authenticatedRoute == candidate.route {
+                return current
+            }
+            return extractedSid
+        }
         authenticatedRoute = candidate.route
         router.markSuccess(route: candidate.route)
-        _ = try? await detectVersion(using: candidate)
+        invalidateVersionProbe()
+        // Register & launch parallel version probe BEFORE publishing sidCookie so concurrent
+        // callers of awaitVersionDetected() never observe sidCookie != nil with probe == nil.
+        if launchVersionProbe {
+            triggerVersionDetectionAsync(using: candidate, sid: extractedSid, forceRestart: true)
+        }
+        sidCookie = extractedSid
+        return extractedSid
+    }
+
+    private func ensureAuthenticated(
+        candidate: EndpointCandidate,
+        forceReloginIfMatchingSid: String? = nil,
+        launchVersionProbe: Bool = true
+    ) async throws -> String {
+        if let matchingSid = forceReloginIfMatchingSid {
+            if let current = sidCookie,
+               authenticatedRoute == candidate.route {
+                if current != matchingSid {
+                    if launchVersionProbe && !versionDetected {
+                        triggerVersionDetectionAsync(using: candidate, sid: current, forceRestart: false)
+                    }
+                    return current
+                }
+                // Clear the known-rejected SID immediately so concurrent callers coalesce
+                // onto the singleflight re-login instead of reusing the stale SID.
+                sidCookie = nil
+            }
+        } else if let current = sidCookie, authenticatedRoute == candidate.route {
+            if launchVersionProbe && !versionDetected {
+                triggerVersionDetectionAsync(using: candidate, sid: current, forceRestart: false)
+            }
+            return current
+        }
+
+        let loginTask: Task<String, Error>
+        if let existing = inFlightLoginTask, inFlightLoginRoute == candidate.route {
+            loginTask = existing
+        } else {
+            loginGeneration &+= 1
+            let gen = loginGeneration
+            let created: Task<String, Error> = Task.detached { [self] in
+                try await self.runInFlightLoginHandshake(
+                    generation: gen,
+                    using: candidate,
+                    launchVersionProbe: launchVersionProbe
+                )
+            }
+            inFlightLoginTask = created
+            inFlightLoginRoute = candidate.route
+            loginTask = created
+        }
+
+        let sid = try await loginTask.value
+        if launchVersionProbe && !versionDetected {
+            triggerVersionDetectionAsync(using: candidate, sid: sid, forceRestart: false)
+        }
+        return sid
     }
 
     static func extractSID(from setCookieHeader: String) -> String? {
-        for part in setCookieHeader.split(separator: ";") {
-            let trimmed = part.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("SID=") {
-                return String(trimmed.dropFirst(4))
+        for rawCookie in setCookieHeader.split(separator: ",") {
+            for part in rawCookie.split(separator: ";") {
+                let trimmed = part.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("SID=") {
+                    return String(trimmed.dropFirst(4))
+                }
             }
         }
         return nil
     }
 
-    private func detectVersion(using candidate: EndpointCandidate) async throws -> String {
-        let data = try await sendAuthorizedOnCandidate(
-            candidate,
-            path: "/api/v2/app/version",
-            method: "GET",
-            body: nil,
-            contentType: nil,
-            retryOnAuthFailure: false
+    @discardableResult
+    private func triggerVersionDetectionAsync(
+        using candidate: EndpointCandidate,
+        sid: String,
+        forceRestart: Bool
+    ) -> Task<Void, Never> {
+        if !forceRestart {
+            if versionDetected {
+                return versionProbeTask ?? Task.detached {}
+            }
+            if let existing = versionProbeTask, !existing.isCancelled {
+                return existing
+            }
+        } else {
+            versionProbeGeneration &+= 1
+            versionProbeTask?.cancel()
+            versionProbeTask = nil
+            versionDetected = false
+        }
+
+        let gen = versionProbeGeneration
+        let timeout = router.effectiveTimeout(for: candidate)
+        let promoted = EndpointCandidate(
+            route: candidate.route,
+            baseURL: candidate.baseURL,
+            timeout: timeout
         )
-        let ver = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        cachedVersion = ver
-        let cleaned = ver.lowercased().replacingOccurrences(of: "v", with: "")
+        let serverSnapshot = server
+        let sessionSnapshot = session
+
+        let task: Task<Void, Never> = Task.detached { [weak self] in
+            do {
+                let (ver, webApi) = try await QBittorrentClient.fetchVersionsParallel(
+                    server: serverSnapshot,
+                    session: sessionSnapshot,
+                    candidate: promoted,
+                    sid: sid
+                )
+                if Task.isCancelled { return }
+                guard let self else { return }
+                await self.commitVersionProbeResult(
+                    generation: gen,
+                    appVersion: ver,
+                    webApiVersion: webApi
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled || error.isTaskCancellation {
+                    return
+                }
+                guard let self else { return }
+                await self.markVersionProbeFinishedIfCurrent(generation: gen)
+            }
+        }
+        versionProbeTask = task
+        return task
+    }
+
+    private func commitVersionProbeResult(
+        generation: UInt64,
+        appVersion: String,
+        webApiVersion: String
+    ) {
+        guard generation == versionProbeGeneration else { return }
+        cachedVersion = appVersion
+        cachedWebApiVersion = webApiVersion
+        let cleaned = appVersion.lowercased().replacingOccurrences(of: "v", with: "")
         if let majorStr = cleaned.split(separator: ".").first, let major = Int(majorStr) {
             usesV5PauseResume = major >= 5
         }
-        if let apiData = try? await sendAuthorizedOnCandidate(
-            candidate,
-            path: "/api/v2/app/webapiVersion",
+        supportsIncludeTrackers = Self.supportsIncludeTrackers(
+            appVersion: appVersion,
+            webApiVersion: webApiVersion
+        )
+        versionDetected = true
+    }
+
+    private func markVersionProbeFinishedIfCurrent(generation: UInt64) {
+        guard generation == versionProbeGeneration else { return }
+        versionDetected = true
+    }
+
+    private struct TimeoutState: Sendable {
+        var resumed: Bool = false
+        var timer: Task<Void, Never>? = nil
+    }
+
+    private static func awaitWithTimeout(
+        _ task: Task<Void, Never>,
+        timeoutNanoseconds: UInt64
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let state = OSAllocatedUnfairLock(initialState: TimeoutState())
+            let finish: @Sendable () -> Void = {
+                let outcome: (shouldResume: Bool, timerToCancel: Task<Void, Never>?) = state.withLock { s in
+                    if s.resumed { return (false, nil) }
+                    s.resumed = true
+                    let t = s.timer
+                    s.timer = nil
+                    return (true, t)
+                }
+                outcome.timerToCancel?.cancel()
+                if outcome.shouldResume {
+                    continuation.resume()
+                }
+            }
+            let timerTask = Task {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                finish()
+            }
+            let alreadyDone = state.withLock { s -> Bool in
+                if s.resumed { return true }
+                s.timer = timerTask
+                return false
+            }
+            if alreadyDone {
+                timerTask.cancel()
+            }
+            Task {
+                await task.value
+                finish()
+            }
+        }
+    }
+
+    private func waitForVersionProbeGracePeriod() async {
+        guard !versionDetected, let probe = versionProbeTask else { return }
+        await Self.awaitWithTimeout(probe, timeoutNanoseconds: Self.versionProbeSyncGraceNs)
+    }
+
+    private func awaitVersionDetected() async {
+        if versionDetected { return }
+        if sidCookie == nil {
+            try? await ensureSessionInitialized(forceReprobe: false)
+        }
+        if versionDetected { return }
+        var probe = versionProbeTask
+        if probe == nil || probe?.isCancelled == true {
+            if let sid = sidCookie {
+                let candidate = router.currentCandidate(
+                    isCellularOnly: networkPath.isCellularOnly,
+                    pathGeneration: networkPath.pathGeneration,
+                    forceReprobe: false
+                )
+                probe = triggerVersionDetectionAsync(using: candidate, sid: sid, forceRestart: false)
+            }
+        }
+        if let probe {
+            await probe.value
+        }
+    }
+
+    private nonisolated static func executeRawAuthorized(
+        server: ServerConfig,
+        session: URLSession,
+        candidate: EndpointCandidate,
+        timeout: TimeInterval,
+        sid: String,
+        path: String,
+        method: String,
+        body: Data?,
+        contentType: String?
+    ) async throws -> (data: Data, statusCode: Int) {
+        let url = try Self.endpoint(path, baseURL: candidate.baseURL)
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        if let contentType, body != nil {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        let defaultCookie = sid.isEmpty ? nil : "SID=\(sid)"
+        ServerRequestHeaderInjector.applyHeaders(
+            from: server,
+            route: candidate.route,
+            to: &req,
+            defaultCookie: defaultCookie,
+            defaultReferer: candidate.baseURL
+        )
+        req.httpBody = body
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
+            throw TorrentClientError.networkError(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw TorrentClientError.invalidResponse("无有效 HTTP 状态码")
+        }
+        return (data, http.statusCode)
+    }
+
+    private nonisolated static func fetchAppVersion(
+        server: ServerConfig,
+        session: URLSession,
+        candidate: EndpointCandidate,
+        sid: String
+    ) async throws -> String {
+        let (data, status) = try await Self.executeRawAuthorized(
+            server: server,
+            session: session,
+            candidate: candidate,
+            timeout: candidate.timeout,
+            sid: sid,
+            path: "/api/v2/app/version",
             method: "GET",
             body: nil,
-            contentType: nil,
-            retryOnAuthFailure: false
-        ) {
-            cachedWebApiVersion = String(data: apiData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        } else {
-            cachedWebApiVersion = ""
-        }
-        supportsIncludeTrackers = Self.supportsIncludeTrackers(
-            appVersion: cachedVersion,
-            webApiVersion: cachedWebApiVersion
+            contentType: nil
         )
-        return ver
+        guard (200...299).contains(status) else {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            throw TorrentClientError.serverError(status, msg)
+        }
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private nonisolated static func fetchWebApiVersion(
+        server: ServerConfig,
+        session: URLSession,
+        candidate: EndpointCandidate,
+        sid: String
+    ) async throws -> String {
+        do {
+            let (data, status) = try await Self.executeRawAuthorized(
+                server: server,
+                session: session,
+                candidate: candidate,
+                timeout: candidate.timeout,
+                sid: sid,
+                path: "/api/v2/app/webapiVersion",
+                method: "GET",
+                body: nil,
+                contentType: nil
+            )
+            guard (200...299).contains(status) else { return "" }
+            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
+            return ""
+        }
+    }
+
+    private nonisolated static func fetchVersionsParallel(
+        server: ServerConfig,
+        session: URLSession,
+        candidate: EndpointCandidate,
+        sid: String
+    ) async throws -> (appVersion: String, webApiVersion: String) {
+        async let verFetch = fetchAppVersion(
+            server: server,
+            session: session,
+            candidate: candidate,
+            sid: sid
+        )
+        async let webApiFetch = fetchWebApiVersion(
+            server: server,
+            session: session,
+            candidate: candidate,
+            sid: sid
+        )
+        let ver = try await verFetch
+        let webApi = try await webApiFetch
+        return (ver, webApi)
     }
 
     static func parseSemver(_ raw: String) -> (major: Int, minor: Int, patch: Int)? {
@@ -228,8 +621,7 @@ actor QBittorrentClient: TorrentClientProtocol {
                candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
-                sidCookie = nil
-                authenticatedRoute = nil
+                invalidateAuthSession()
                 #if TORRDECK_MAIN_APP
                 let serverName = server.name
                 Task { @MainActor in
@@ -258,44 +650,27 @@ actor QBittorrentClient: TorrentClientProtocol {
         contentType: String?,
         retryOnAuthFailure: Bool
     ) async throws -> Data {
-        if sidCookie == nil {
-            try await login(using: candidate)
-        }
-
-        let url = try endpoint(path, baseURL: candidate.baseURL)
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.timeoutInterval = candidate.timeout
-        if let contentType, body != nil {
-            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        }
-        let defaultCookie = (sidCookie?.isEmpty == false) ? "SID=\(sidCookie!)" : nil
-        ServerRequestHeaderInjector.applyHeaders(
-            from: server,
-            route: candidate.route,
-            to: &req,
-            defaultCookie: defaultCookie,
-            defaultReferer: candidate.baseURL
+        let currentSid = try await ensureAuthenticated(candidate: candidate)
+        // Re-evaluate timeout AFTER ensureAuthenticated: a successful LAN login marks
+        // router.localConfirmed = true, promoting sync/maindata to normalTimeout (15s) immediately.
+        let timeout = router.effectiveTimeout(for: candidate)
+        let (data, statusCode) = try await Self.executeRawAuthorized(
+            server: server,
+            session: session,
+            candidate: candidate,
+            timeout: timeout,
+            sid: currentSid,
+            path: path,
+            method: method,
+            body: body,
+            contentType: contentType
         )
-        req.httpBody = body
-
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch {
-            if error.isTaskCancellation || Task.isCancelled {
-                throw CancellationError()
-            }
-            throw TorrentClientError.networkError(error.localizedDescription)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw TorrentClientError.invalidResponse("无有效 HTTP 状态码")
-        }
-        if http.statusCode == 403 {
+        if statusCode == 403 {
             if retryOnAuthFailure {
-                sidCookie = nil
-                try await login(using: candidate)
+                _ = try await ensureAuthenticated(
+                    candidate: candidate,
+                    forceReloginIfMatchingSid: currentSid
+                )
                 return try await sendAuthorizedOnCandidate(
                     candidate,
                     path: path,
@@ -306,20 +681,21 @@ actor QBittorrentClient: TorrentClientProtocol {
                 )
             }
             let bodyText = String(data: data, encoding: .utf8) ?? ""
-            if bodyText.lowercased().contains("banned") {
+            if bodyText.lowercased().contains("banned") || bodyText.contains("禁止") {
                 throw TorrentClientError.ipBanned
             }
             throw TorrentClientError.authenticationFailed("会话已失效 (403)")
         }
-        guard (200...299).contains(http.statusCode) else {
+        guard (200...299).contains(statusCode) else {
             let msg = String(data: data, encoding: .utf8) ?? ""
-            throw TorrentClientError.serverError(http.statusCode, msg)
+            throw TorrentClientError.serverError(statusCode, msg)
         }
         return data
     }
 
     private func postForm(_ path: String, params: [(String, String)]) async throws {
         _ = try await sendAuthorized(path: path, method: "POST", body: formEncode(params))
+        invalidateInFlightNormalSync()
     }
 
     private func postWithFallback(primaryPath: String, fallbackPath: String, params: [(String, String)]) async throws {
@@ -330,12 +706,21 @@ actor QBittorrentClient: TorrentClientProtocol {
         }
     }
 
+    func invalidateInFlightNormalSync() {
+        normalSyncGeneration &+= 1
+        inFlightNormalSyncTask = nil
+    }
+
     func testConnection() async throws -> String {
+        await acquireSyncGate()
+        defer { releaseSyncGate() }
+        try Task.checkCancellation()
         rid = 0
-        sidCookie = nil
-        authenticatedRoute = nil
+        invalidateInFlightNormalSync()
+        invalidateAuthSession()
         cachedVersion = ""
         cachedWebApiVersion = ""
+        usesV5PauseResume = false
         supportsIncludeTrackers = false
         let candidate = router.currentCandidate(
             isCellularOnly: networkPath.isCellularOnly,
@@ -343,11 +728,21 @@ actor QBittorrentClient: TorrentClientProtocol {
             forceReprobe: true
         )
         do {
-            try await login(using: candidate)
-            if cachedVersion.isEmpty {
-                return try await detectVersion(using: candidate)
-            }
-            return cachedVersion
+            let sid = try await ensureAuthenticated(candidate: candidate, launchVersionProbe: false)
+            let gen = versionProbeGeneration
+            let promoted = EndpointCandidate(
+                route: candidate.route,
+                baseURL: candidate.baseURL,
+                timeout: router.effectiveTimeout(for: candidate)
+            )
+            let (ver, webApi) = try await Self.fetchVersionsParallel(
+                server: server,
+                session: session,
+                candidate: promoted,
+                sid: sid
+            )
+            commitVersionProbeResult(generation: gen, appVersion: ver, webApiVersion: webApi)
+            return ver
         } catch {
             if error.isTaskCancellation || Task.isCancelled {
                 throw CancellationError()
@@ -355,18 +750,27 @@ actor QBittorrentClient: TorrentClientProtocol {
             if candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
-                sidCookie = nil
-                authenticatedRoute = nil
+                invalidateAuthSession()
                 let fallback = router.currentCandidate(
                     isCellularOnly: networkPath.isCellularOnly,
                     pathGeneration: networkPath.pathGeneration,
                     forceReprobe: false
                 )
-                try await login(using: fallback)
-                if cachedVersion.isEmpty {
-                    return try await detectVersion(using: fallback)
-                }
-                return cachedVersion
+                let sid = try await ensureAuthenticated(candidate: fallback, launchVersionProbe: false)
+                let gen = versionProbeGeneration
+                let promoted = EndpointCandidate(
+                    route: fallback.route,
+                    baseURL: fallback.baseURL,
+                    timeout: router.effectiveTimeout(for: fallback)
+                )
+                let (ver, webApi) = try await Self.fetchVersionsParallel(
+                    server: server,
+                    session: session,
+                    candidate: promoted,
+                    sid: sid
+                )
+                commitVersionProbeResult(generation: gen, appVersion: ver, webApiVersion: webApi)
+                return ver
             }
             throw error
         }
@@ -374,81 +778,214 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     func syncMaindata(reset: Bool) async throws -> SyncDeltaResult {
         if reset {
+            await acquireSyncGate()
+            defer { releaseSyncGate() }
+            try Task.checkCancellation()
+            invalidateInFlightNormalSync()
+            return try await executeSyncMaindataLocked(reset: true)
+        }
+
+        // Per-server singleflight deduplication for concurrent non-reset syncMaindata calls.
+        // Executes inside an unstructured Task isolated from any individual caller's cancellation
+        // so SwiftUI `.task` teardown cannot abort an in-flight delta and desync qBittorrent `rid`.
+        let task: Task<SyncDeltaResult, Error>
+        if let existing = inFlightNormalSyncTask {
+            task = existing
+        } else {
+            normalSyncGeneration &+= 1
+            let gen = normalSyncGeneration
+            let created: Task<SyncDeltaResult, Error> = Task.detached { [self] in
+                try await self.runSerializedNormalSync(generation: gen)
+            }
+            inFlightNormalSyncTask = created
+            task = created
+        }
+        return try await task.value
+    }
+
+    private func runSerializedNormalSync(generation: UInt64) async throws -> SyncDeltaResult {
+        await acquireSyncGate()
+        defer {
+            clearInFlightNormalSyncIfMatching(generation: generation)
+            releaseSyncGate()
+        }
+        return try await executeSyncMaindataLocked(reset: false)
+    }
+
+    private func executeSyncMaindataLocked(reset: Bool) async throws -> SyncDeltaResult {
+        try Task.checkCancellation()
+        if reset {
             rid = 0
             cachedTorrents.removeAll()
+            lastSnapshotTorrents = []
             cachedCategories.removeAll()
+            lastSnapshotCategories = []
             cachedTags.removeAll()
+            lastSnapshotTags = []
             cachedTransferState = ServerTransferState()
         }
-        let data = try await sendAuthorized(
-            path: "/api/v2/sync/maindata?rid=\(rid)",
-            method: "GET",
-            forceReprobe: reset
-        )
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw TorrentClientError.invalidResponse("maindata JSON 解析失败")
+
+        let currentRid = rid
+        let httpStart = ContinuousClock.now
+        let data: Data
+        do {
+            data = try await sendAuthorized(
+                path: "/api/v2/sync/maindata?rid=\(currentRid)",
+                method: "GET",
+                forceReprobe: reset
+            )
+        } catch {
+            // Packet-loss safety (qB < 5.3.0): reset rid=0 when an incremental request fails
+            // so the next sync recovers cleanly, while keeping cachedTorrents to avoid UI flash.
+            if !error.isTaskCancellation && !Task.isCancelled && currentRid > 0 && rid == currentRid {
+                rid = 0
+            }
+            throw error
+        }
+        let httpMs = Self.elapsedMs(since: httpStart)
+
+        let parseStart = ContinuousClock.now
+        let parsed: ParsedMaindata
+        do {
+            parsed = try QBittorrentMaindataParser.parseMaindata(
+                data,
+                serverID: server.id,
+                existingTorrents: cachedTorrents,
+                existingCategories: cachedCategories,
+                existingTransferState: cachedTransferState,
+                expectReset: reset || currentRid == 0
+            )
+        } catch {
+            if currentRid > 0 && rid == currentRid {
+                rid = 0
+            }
+            throw error
+        }
+        let parseMs = Self.elapsedMs(since: parseStart)
+
+        // Bounded grace join (150ms) for background version probe so fast servers fill version
+        // immediately while slow version probes never stall cold-start maindata display.
+        await waitForVersionProbeGracePeriod()
+
+        let mergeStart = ContinuousClock.now
+        let nextRid = parsed.rid ?? rid
+        let fullUpdate = parsed.fullUpdate ?? (nextRid == 1)
+
+        if parsed.ridSelfHealRequired {
+            rid = 0
+            TorrDeckPerfLog.info("sync_rid_self_heal incompleteNew=\(parsed.incompleteNewHashes.count)")
+        } else {
+            rid = nextRid
         }
 
-        let nextRid = root["rid"] as? Int ?? rid
-        rid = nextRid
-        let fullUpdate = (root["full_update"] as? Bool) ?? (nextRid == 1)
-
+        var changedTorrentsCount = 0
+        let torrentsChanged: Bool
         if fullUpdate {
-            cachedTorrents.removeAll()
-            cachedCategories.removeAll()
-            cachedTags.removeAll()
-        }
-
-        if let torrentsDict = root["torrents"] as? [String: [String: Any]] {
-            for (hash, dict) in torrentsDict {
-                if fullUpdate || cachedTorrents[hash] == nil {
-                    cachedTorrents[hash] = Self.parseTorrentDict(hash: hash, dict: dict, serverID: server.id)
-                } else {
-                    cachedTorrents[hash] = Self.mergeDeltaTorrent(cachedTorrents[hash], hash: hash, rawDict: dict, serverID: server.id)
+            cachedTorrents.removeAll(keepingCapacity: true)
+            cachedTorrents.reserveCapacity(parsed.torrents.count)
+            for (h, item) in parsed.torrents {
+                cachedTorrents[h] = item
+            }
+            for h in parsed.removedHashes {
+                cachedTorrents.removeValue(forKey: h)
+            }
+            changedTorrentsCount = cachedTorrents.count
+            torrentsChanged = true
+        } else {
+            var mutated = false
+            for (h, item) in parsed.torrents {
+                cachedTorrents[h] = item
+                changedTorrentsCount += 1
+                mutated = true
+            }
+            for h in parsed.removedHashes {
+                if cachedTorrents.removeValue(forKey: h) != nil {
+                    changedTorrentsCount += 1
+                    mutated = true
                 }
             }
+            torrentsChanged = mutated
         }
 
-        let removedHashes = (root["torrents_removed"] as? [String]) ?? []
-        for h in removedHashes {
-            cachedTorrents.removeValue(forKey: h)
+        if torrentsChanged || (lastSnapshotTorrents.isEmpty && !cachedTorrents.isEmpty) {
+            lastSnapshotTorrents = cachedTorrents.isEmpty ? [] : Array(cachedTorrents.values)
         }
 
-        if let catsDict = root["categories"] as? [String: [String: Any]] {
-            for (name, cdict) in catsDict {
-                cachedCategories[name] = TorrentCategory(name: name, savePath: (cdict["savePath"] as? String) ?? "")
+        var catsChanged = fullUpdate
+        if fullUpdate {
+            cachedCategories.removeAll(keepingCapacity: true)
+        }
+        for (name, cat) in parsed.categories {
+            if cachedCategories[name] != cat {
+                cachedCategories[name] = cat
+                catsChanged = true
             }
         }
-        let categoriesRemoved = (root["categories_removed"] as? [String]) ?? []
-        for c in categoriesRemoved {
-            cachedCategories.removeValue(forKey: c)
+        for c in parsed.categoriesRemoved {
+            if cachedCategories.removeValue(forKey: c) != nil {
+                catsChanged = true
+            }
+        }
+        if catsChanged {
+            lastSnapshotCategories = cachedCategories.isEmpty
+                ? []
+                : cachedCategories.values.sorted { $0.name < $1.name }
         }
 
-        if let newTags = root["tags"] as? [String] {
-            cachedTags.formUnion(newTags)
+        var tagsChanged = fullUpdate
+        if fullUpdate {
+            cachedTags.removeAll(keepingCapacity: true)
         }
-        let tagsRemoved = (root["tags_removed"] as? [String]) ?? []
-        for t in tagsRemoved {
-            cachedTags.remove(t)
+        for t in parsed.tagsAdded {
+            if cachedTags.insert(t).inserted {
+                tagsChanged = true
+            }
+        }
+        for t in parsed.tagsRemoved {
+            if cachedTags.remove(t) != nil {
+                tagsChanged = true
+            }
+        }
+        if tagsChanged {
+            lastSnapshotTags = cachedTags.isEmpty ? [] : cachedTags.sorted()
         }
 
-        if let stateDict = root["server_state"] as? [String: Any] {
-            cachedTransferState = Self.mergeServerState(cachedTransferState, with: stateDict)
+        if let state = parsed.serverState {
+            cachedTransferState = state
         }
+
+        let mergeMs = Self.elapsedMs(since: mergeStart)
+        let metrics = SyncPerfMetrics(
+            httpMs: httpMs,
+            parseMs: parseMs,
+            mergeMs: mergeMs,
+            payloadBytes: Int64(data.count),
+            totalTorrents: lastSnapshotTorrents.count,
+            changedTorrents: changedTorrentsCount,
+            fullUpdate: fullUpdate,
+            rid: nextRid
+        )
+        TorrDeckPerfLog.info(
+            "sync_maindata rid=\(nextRid) full=\(fullUpdate) torrents=\(lastSnapshotTorrents.count) " +
+            "changed=\(torrentsChanged) changedCount=\(changedTorrentsCount) bytes=\(data.count) " +
+            "httpMs=\(httpMs) parseMs=\(parseMs) mergeMs=\(mergeMs)"
+        )
 
         return SyncDeltaResult(
             fullUpdate: fullUpdate,
             rid: nextRid,
             version: cachedVersion,
-            torrents: Array(cachedTorrents.values),
-            removedHashes: removedHashes,
-            updatedTorrents: cachedTorrents,
-            categories: cachedCategories.values.sorted { $0.name < $1.name },
-            categoriesRemoved: categoriesRemoved,
-            tags: cachedTags.sorted(),
-            tagsRemoved: tagsRemoved,
+            torrents: lastSnapshotTorrents,
+            removedHashes: parsed.removedHashes,
+            updatedTorrents: torrentsChanged ? parsed.torrents : [:],
+            categories: lastSnapshotCategories,
+            categoriesRemoved: parsed.categoriesRemoved,
+            tags: lastSnapshotTags,
+            tagsRemoved: parsed.tagsRemoved,
             transferState: cachedTransferState,
-            activeRoute: router.activeRoute
+            activeRoute: router.activeRoute,
+            torrentsChanged: torrentsChanged,
+            perfMetrics: metrics
         )
     }
 
@@ -478,21 +1015,39 @@ actor QBittorrentClient: TorrentClientProtocol {
         guard var item = existing else {
             return parseTorrentDict(hash: hash, dict: rawDict, serverID: serverID)
         }
+        func int64Opt(_ key: String) -> Int64? {
+            if let v = rawDict[key] as? Int64 { return v }
+            if let v = rawDict[key] as? Int { return Int64(v) }
+            if let v = rawDict[key] as? Double, v.isFinite { return Int64(v) }
+            return nil
+        }
+        func intOpt(_ key: String) -> Int? {
+            if let v = rawDict[key] as? Int { return v }
+            if let v = rawDict[key] as? Int64 { return Int(clamping: v) }
+            if let v = rawDict[key] as? Double, v.isFinite { return Int(v) }
+            return nil
+        }
+        func doubleOpt(_ key: String) -> Double? {
+            if let v = rawDict[key] as? Double { return v }
+            if let v = rawDict[key] as? Int { return Double(v) }
+            if let v = rawDict[key] as? Int64 { return Double(v) }
+            return nil
+        }
         if let v = rawDict["name"] as? String { item.name = v }
-        if let v = rawDict["size"] as? Int64 { item.size = v } else if let v = rawDict["size"] as? Int { item.size = Int64(v) }
-        if let v = rawDict["total_size"] as? Int64 { item.totalSize = v } else if let v = rawDict["total_size"] as? Int { item.totalSize = Int64(v) }
-        if let v = rawDict["progress"] as? Double { item.progress = v }
+        if let v = int64Opt("size") { item.size = v }
+        if let v = int64Opt("total_size") { item.totalSize = max(v, item.size) } else { item.totalSize = max(item.totalSize, item.size) }
+        if let v = doubleOpt("progress") { item.progress = v }
         if let v = rawDict["state"] as? String {
             item.rawState = v
             item.state = TorrentUnifiedState.fromQbState(v)
         }
-        if let v = rawDict["dlspeed"] as? Int64 { item.dlSpeed = v } else if let v = rawDict["dlspeed"] as? Int { item.dlSpeed = Int64(v) }
-        if let v = rawDict["upspeed"] as? Int64 { item.upSpeed = v } else if let v = rawDict["upspeed"] as? Int { item.upSpeed = Int64(v) }
-        if let v = rawDict["eta"] as? Int64 { item.eta = v } else if let v = rawDict["eta"] as? Int { item.eta = Int64(v) }
-        if let v = rawDict["ratio"] as? Double { item.ratio = v }
+        if let v = int64Opt("dlspeed") { item.dlSpeed = v }
+        if let v = int64Opt("upspeed") { item.upSpeed = v }
+        if let v = int64Opt("eta") { item.eta = v }
+        if let v = doubleOpt("ratio") { item.ratio = v }
         if let v = rawDict["category"] as? String { item.category = v }
         if let v = rawDict["tags"] as? String {
-            item.tags = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            item.tags = QBittorrentMaindataParser.parseTagsString(v)
         }
         if let v = rawDict["save_path"] as? String { item.savePath = v }
         if let v = rawDict["content_path"] as? String { item.contentPath = v }
@@ -500,31 +1055,35 @@ actor QBittorrentClient: TorrentClientProtocol {
             item.tracker = v
             item.trackerDomain = TorrentItem.extractTrackerDomain(from: v)
         }
-        if let v = rawDict["trackers_count"] as? Int { item.trackersCount = v }
-        if let v = rawDict["num_seeds"] as? Int { item.numSeeds = v }
-        if let v = rawDict["num_complete"] as? Int { item.numComplete = v }
-        if let v = rawDict["num_leechs"] as? Int { item.numLeechs = v }
-        if let v = rawDict["num_incomplete"] as? Int { item.numIncomplete = v }
-        if let v = rawDict["downloaded"] as? Int64 { item.downloaded = v }
-        if let v = rawDict["uploaded"] as? Int64 { item.uploaded = v }
-        if let v = rawDict["amount_left"] as? Int64 { item.amountLeft = v }
-        if let v = rawDict["added_on"] as? Int64 { item.addedOn = v }
-        if let v = rawDict["completion_on"] as? Int64 { item.completionOn = v }
-        if let v = rawDict["last_activity"] as? Int64 { item.lastActivity = v }
-        if let v = rawDict["time_active"] as? Int64 { item.timeActive = v }
-        if let v = rawDict["seeding_time"] as? Int64 { item.seedingTime = v }
-        if let v = rawDict["availability"] as? Double { item.availability = v }
-        if let v = rawDict["priority"] as? Int { item.priority = v }
+        if let v = intOpt("trackers_count") { item.trackersCount = v }
+        if let v = intOpt("num_seeds") { item.numSeeds = v }
+        if let v = intOpt("num_complete") { item.numComplete = v }
+        if let v = intOpt("num_leechs") { item.numLeechs = v }
+        if let v = intOpt("num_incomplete") { item.numIncomplete = v }
+        if let v = int64Opt("downloaded") { item.downloaded = v }
+        if let v = int64Opt("uploaded") { item.uploaded = v }
+        if let v = int64Opt("amount_left") { item.amountLeft = v }
+        if let v = int64Opt("added_on") { item.addedOn = v }
+        if let v = int64Opt("completion_on") { item.completionOn = v }
+        if let v = int64Opt("last_activity") { item.lastActivity = v }
+        if let v = int64Opt("time_active") { item.timeActive = v }
+        if let v = int64Opt("seeding_time") { item.seedingTime = v }
+        if let v = doubleOpt("availability") { item.availability = v }
+        if let v = intOpt("priority") { item.priority = v }
         if let v = rawDict["auto_tmm"] as? Bool { item.autoTmm = v }
         if let v = rawDict["force_start"] as? Bool { item.forceStart = v }
         if let v = rawDict["super_seeding"] as? Bool { item.superSeeding = v }
         if let v = rawDict["seq_dl"] as? Bool { item.sequentialDownload = v }
         if let v = rawDict["f_l_piece_prio"] as? Bool { item.firstLastPiecePrio = v }
-        if let v = rawDict["dl_limit"] as? Int64 { item.dlLimit = v }
-        if let v = rawDict["up_limit"] as? Int64 { item.upLimit = v }
-        if let v = rawDict["ratio_limit"] as? Double { item.ratioLimit = v }
-        if let v = rawDict["seeding_time_limit"] as? Int64 { item.seedingTimeLimit = v }
+        if let v = int64Opt("dl_limit") { item.dlLimit = v }
+        if let v = int64Opt("up_limit") { item.upLimit = v }
+        if let v = doubleOpt("ratio_limit") { item.ratioLimit = v }
+        if let v = int64Opt("seeding_time_limit") { item.seedingTimeLimit = v }
         if let v = rawDict["magnet_uri"] as? String { item.magnetUri = v }
+        if let v = rawDict["comment"] as? String { item.comment = v }
+        if let v = rawDict["has_tracker_warning"] as? Bool { item.hasTrackerWarning = v }
+        if let v = rawDict["has_tracker_error"] as? Bool { item.hasTrackerError = v }
+        if let v = rawDict["has_other_announce_error"] as? Bool { item.hasOtherAnnounceError = v }
         return item
     }
 
@@ -593,7 +1152,10 @@ actor QBittorrentClient: TorrentClientProtocol {
             magnetUri: (dict["magnet_uri"] as? String) ?? "",
             comment: (dict["comment"] as? String) ?? "",
             errorString: "",
-            trackerDomain: TorrentItem.extractTrackerDomain(from: trackerUrl)
+            trackerDomain: TorrentItem.extractTrackerDomain(from: trackerUrl),
+            hasTrackerWarning: (dict["has_tracker_warning"] as? Bool) ?? false,
+            hasTrackerError: (dict["has_tracker_error"] as? Bool) ?? false,
+            hasOtherAnnounceError: (dict["has_other_announce_error"] as? Bool) ?? false
         )
     }
 
@@ -642,6 +1204,7 @@ actor QBittorrentClient: TorrentClientProtocol {
             appendField("tags", request.tags.joined(separator: ","))
         }
         if request.startPaused {
+            await awaitVersionDetected()
             appendField(usesV5PauseResume ? "stopped" : "paused", "true")
             appendField("paused", "true")
         }
@@ -683,6 +1246,7 @@ actor QBittorrentClient: TorrentClientProtocol {
         if str == "Fails." {
             throw TorrentClientError.serverError(400, "添加种子被服务器拒绝")
         }
+        invalidateInFlightNormalSync()
     }
 
     private func hashesString(_ torrents: [TorrentItem]) -> String {
@@ -691,6 +1255,7 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     func startTorrents(_ torrents: [TorrentItem]) async throws {
         guard !torrents.isEmpty else { return }
+        await awaitVersionDetected()
         let params = [("hashes", hashesString(torrents))]
         if usesV5PauseResume {
             try await postWithFallback(primaryPath: "/api/v2/torrents/start", fallbackPath: "/api/v2/torrents/resume", params: params)
@@ -701,6 +1266,7 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     func pauseTorrents(_ torrents: [TorrentItem]) async throws {
         guard !torrents.isEmpty else { return }
+        await awaitVersionDetected()
         let params = [("hashes", hashesString(torrents))]
         if usesV5PauseResume {
             try await postWithFallback(primaryPath: "/api/v2/torrents/stop", fallbackPath: "/api/v2/torrents/pause", params: params)
@@ -881,22 +1447,22 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     var supportsBatchTrackers: Bool {
         get async {
-            if sidCookie == nil {
-                try? await ensureSessionInitialized()
-            }
+            await awaitVersionDetected()
             return supportsIncludeTrackers
         }
     }
 
-    private func ensureSessionInitialized() async throws {
-        if sidCookie != nil { return }
+    private func ensureSessionInitialized(forceReprobe: Bool = false) async throws {
         let candidate = router.currentCandidate(
             isCellularOnly: networkPath.isCellularOnly,
             pathGeneration: networkPath.pathGeneration,
-            forceReprobe: false
+            forceReprobe: forceReprobe
         )
+        if sidCookie != nil && authenticatedRoute == candidate.route {
+            return
+        }
         do {
-            try await login(using: candidate)
+            _ = try await ensureAuthenticated(candidate: candidate)
             router.markSuccess(route: candidate.route)
         } catch {
             if error.isTaskCancellation || Task.isCancelled {
@@ -905,14 +1471,13 @@ actor QBittorrentClient: TorrentClientProtocol {
             if candidate.route == .local,
                EndpointRouter.isFallbackEligible(error),
                router.recordLocalFailure() {
-                sidCookie = nil
-                authenticatedRoute = nil
+                invalidateAuthSession()
                 let fallback = router.currentCandidate(
                     isCellularOnly: networkPath.isCellularOnly,
                     pathGeneration: networkPath.pathGeneration,
                     forceReprobe: false
                 )
-                try await login(using: fallback)
+                _ = try await ensureAuthenticated(candidate: fallback)
                 router.markSuccess(route: fallback.route)
                 return
             }
@@ -938,28 +1503,13 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     func fetchTrackers(for torrent: TorrentItem) async throws -> [TorrentTracker] {
         let data = try await sendAuthorized(path: "/api/v2/torrents/trackers?hash=\(torrent.hash)", method: "GET")
-        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
-        }
-        return Self.parseTrackersArray(arr)
+        return (try? QBittorrentMaindataParser.parseTrackers(data)) ?? []
     }
 
     private func fetchTrackersInfoChunk(path: String) async throws -> (byHash: [String: [TorrentTracker]], sawTrackersField: Bool, count: Int) {
         let data = try await sendAuthorized(path: path, method: "GET")
-        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            throw TorrentClientError.invalidResponse("torrents/info JSON 解析失败")
-        }
-        var byHash: [String: [TorrentTracker]] = [:]
-        byHash.reserveCapacity(arr.count)
-        var sawTrackersField = false
-        for item in arr {
-            guard let hash = item["hash"] as? String, !hash.isEmpty else { continue }
-            if let rawTrackers = item["trackers"] as? [[String: Any]] {
-                sawTrackersField = true
-                byHash[hash] = Self.parseTrackersArray(rawTrackers)
-            }
-        }
-        return (byHash, sawTrackersField, arr.count)
+        let parsed = try QBittorrentMaindataParser.parseTorrentsInfoTrackers(data)
+        return (parsed.byHash, parsed.sawTrackersField, parsed.count)
     }
 
     private func fetchTrackersViaInfo(
@@ -1087,8 +1637,9 @@ actor QBittorrentClient: TorrentClientProtocol {
         guard total > 0 else { return [:] }
 
         if sidCookie == nil {
-            try await ensureSessionInitialized()
+            try await ensureSessionInitialized(forceReprobe: false)
         }
+        await awaitVersionDetected()
 
         if supportsIncludeTrackers {
             do {
@@ -1276,125 +1827,106 @@ actor QBittorrentClient: TorrentClientProtocol {
         return trimmed
     }
 
-    private struct WidgetQBTransferDTO: Decodable {
-        let dl_info_speed: Int64?
-        let up_info_speed: Int64?
-        let dl_info_data: Int64?
-        let up_info_data: Int64?
-        let dl_rate_limit: Int64?
-        let up_rate_limit: Int64?
-        let connection_status: String?
-    }
-
-    private struct WidgetQBTorrentDTO: Decodable {
-        let hash: String?
-        let name: String?
-        let progress: Double?
-        let state: String?
-        let dlspeed: Int64?
-        let upspeed: Int64?
-    }
-
-    /// Low-memory widget sync using minimal Decodable DTOs to stay well within WidgetKit's 30MB cap.
-    func syncForWidget() async throws -> SyncDeltaResult {
-        let transferData = try await sendAuthorized(path: "/api/v2/transfer/info", method: "GET", forceReprobe: true)
-        let torrentsData = try await sendAuthorized(path: "/api/v2/torrents/info", method: "GET")
-        let decoder = JSONDecoder()
-        let transferDTO = try? decoder.decode(WidgetQBTransferDTO.self, from: transferData)
-        let torrentDTOs = (try? decoder.decode([WidgetQBTorrentDTO].self, from: torrentsData)) ?? []
-
-        var useAlt = false
-        if let altData = try? await sendAuthorized(path: "/api/v2/transfer/speedLimitsMode", method: "GET"),
-           let altText = String(data: altData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            useAlt = (altText == "1")
-        }
-
-        let transfer = ServerTransferState(
-            dlInfoSpeed: transferDTO?.dl_info_speed ?? 0,
-            upInfoSpeed: transferDTO?.up_info_speed ?? 0,
-            dlInfoData: transferDTO?.dl_info_data ?? 0,
-            upInfoData: transferDTO?.up_info_data ?? 0,
-            alltimeDl: 0,
-            alltimeUl: 0,
-            freeSpaceOnDisk: 0,
-            dlRateLimit: transferDTO?.dl_rate_limit ?? 0,
-            upRateLimit: transferDTO?.up_rate_limit ?? 0,
-            useAltSpeedLimits: useAlt,
-            connectionStatus: transferDTO?.connection_status ?? "connected"
+    private func fetchWidgetTransferInfo() async throws -> (state: ServerTransferState, httpMs: Int, parseMs: Int, bytes: Int64) {
+        let httpStart = ContinuousClock.now
+        let data = try await sendAuthorized(
+            path: "/api/v2/transfer/info",
+            method: "GET",
+            forceReprobe: false
         )
+        let httpMs = Self.elapsedMs(since: httpStart)
+        let parseStart = ContinuousClock.now
+        let state = try QBittorrentMaindataParser.parseWidgetTransferInfo(data)
+        let parseMs = Self.elapsedMs(since: parseStart)
+        return (state, httpMs, parseMs, Int64(data.count))
+    }
 
-        let items: [TorrentItem] = torrentDTOs.compactMap { dto in
-            guard let hash = dto.hash, !hash.isEmpty else { return nil }
-            let rawState = dto.state ?? "unknown"
-            return TorrentItem(
-                id: "\(server.id.uuidString)::\(hash)",
-                serverID: server.id,
-                serverType: .qbittorrent,
-                trNumericID: nil,
-                hash: hash,
-                name: dto.name ?? hash,
-                size: 0,
-                totalSize: 0,
-                progress: dto.progress ?? 0,
-                state: TorrentUnifiedState.fromQbState(rawState),
-                rawState: rawState,
-                dlSpeed: dto.dlspeed ?? 0,
-                upSpeed: dto.upspeed ?? 0,
-                eta: 0,
-                ratio: 0,
-                category: "",
-                tags: [],
-                savePath: "",
-                contentPath: "",
-                tracker: "",
-                trackersCount: 0,
-                numSeeds: 0,
-                numComplete: 0,
-                numLeechs: 0,
-                numIncomplete: 0,
-                downloaded: 0,
-                uploaded: 0,
-                amountLeft: 0,
-                addedOn: 0,
-                completionOn: 0,
-                lastActivity: 0,
-                timeActive: 0,
-                seedingTime: 0,
-                availability: 0,
-                priority: 0,
-                autoTmm: false,
-                forceStart: false,
-                superSeeding: false,
-                sequentialDownload: false,
-                firstLastPiecePrio: false,
-                dlLimit: 0,
-                upLimit: 0,
-                ratioLimit: -2,
-                seedingTimeLimit: -2,
-                magnetUri: "",
-                comment: "",
-                errorString: "",
-                inlineTrackers: [],
-                inlinePeers: [],
-                inlineFiles: [],
-                trackerDomain: "无 Tracker"
+    private func fetchWidgetTorrentsInfo(serverID: UUID) async throws -> (items: [TorrentItem], httpMs: Int, parseMs: Int, bytes: Int64) {
+        let httpStart = ContinuousClock.now
+        let data = try await sendAuthorized(
+            path: "/api/v2/torrents/info",
+            method: "GET",
+            forceReprobe: false
+        )
+        let httpMs = Self.elapsedMs(since: httpStart)
+        let parseStart = ContinuousClock.now
+        let items = try QBittorrentMaindataParser.parseWidgetTorrentsInfo(data, serverID: serverID)
+        let parseMs = Self.elapsedMs(since: parseStart)
+        return (items, httpMs, parseMs, Int64(data.count))
+    }
+
+    private func fetchWidgetAltSpeedEnabled() async throws -> Bool {
+        do {
+            let data = try await sendAuthorized(
+                path: "/api/v2/transfer/speedLimitsMode",
+                method: "GET",
+                forceReprobe: false,
+                allowFallback: false
             )
+            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text == "1"
+        } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
+            return false
         }
+    }
 
-        return SyncDeltaResult(
-            fullUpdate: true,
-            rid: 1,
-            version: cachedVersion,
-            torrents: items,
-            removedHashes: [],
-            updatedTorrents: [:],
-            categories: [],
-            categoriesRemoved: [],
-            tags: [],
-            tagsRemoved: [],
-            transferState: transfer,
-            activeRoute: router.activeRoute
-        )
+    /// Low-memory parallel widget sync using streaming UTF-8 parsers to stay well within WidgetKit's 30MB cap.
+    /// Avoids contending with `/api/v2/sync/maindata` `rid` state; falls back to `syncMaindata(reset: true)` only on HTTP 404.
+    func syncForWidget() async throws -> SyncDeltaResult {
+        do {
+            try await ensureSessionInitialized(forceReprobe: true)
+            let serverID = server.id
+
+            async let transferFetch = fetchWidgetTransferInfo()
+            async let torrentsFetch = fetchWidgetTorrentsInfo(serverID: serverID)
+            async let altSpeedFetch = fetchWidgetAltSpeedEnabled()
+
+            let transferResult = try await transferFetch
+            let torrentsResult = try await torrentsFetch
+            let useAlt = try await altSpeedFetch
+
+            await waitForVersionProbeGracePeriod()
+
+            var transfer = transferResult.state
+            transfer.useAltSpeedLimits = useAlt
+
+            let metrics = SyncPerfMetrics(
+                httpMs: transferResult.httpMs + torrentsResult.httpMs,
+                parseMs: transferResult.parseMs + torrentsResult.parseMs,
+                mergeMs: 0,
+                payloadBytes: transferResult.bytes + torrentsResult.bytes,
+                totalTorrents: torrentsResult.items.count,
+                changedTorrents: torrentsResult.items.count,
+                fullUpdate: true,
+                rid: 0
+            )
+            TorrDeckPerfLog.info(
+                "sync_widget torrents=\(torrentsResult.items.count) bytes=\(metrics.payloadBytes) " +
+                "httpMs=\(metrics.httpMs) parseMs=\(metrics.parseMs)"
+            )
+
+            return SyncDeltaResult(
+                fullUpdate: true,
+                rid: 0,
+                version: cachedVersion,
+                torrents: torrentsResult.items,
+                removedHashes: [],
+                updatedTorrents: [:],
+                categories: [],
+                categoriesRemoved: [],
+                tags: [],
+                tagsRemoved: [],
+                transferState: transfer,
+                activeRoute: router.activeRoute,
+                torrentsChanged: true,
+                perfMetrics: metrics
+            )
+        } catch TorrentClientError.serverError(let code, _) where code == 404 {
+            return try await syncMaindata(reset: true)
+        }
     }
 
     func fetchFiles(for torrent: TorrentItem) async throws -> [TorrentFileEntry] {
