@@ -1,12 +1,22 @@
 package io.github.almightymutsum1.torrdeck.network
 
+import io.github.almightymutsum1.torrdeck.core.model.AddTorrentPreset
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
+import io.github.almightymutsum1.torrdeck.core.model.GlobalSettings
+import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
+import io.github.almightymutsum1.torrdeck.core.model.HRSatisfyMode
 import io.github.almightymutsum1.torrdeck.core.model.HeaderScope
+import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
+import io.github.almightymutsum1.torrdeck.core.model.SavedFilterPreset
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerCustomHeader
 import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
+import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
+import io.github.almightymutsum1.torrdeck.core.model.SiteHRRule
+import io.github.almightymutsum1.torrdeck.core.model.SpeedLimitPreset
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckJson
+import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
 import io.github.almightymutsum1.torrdeck.core.model.TorrentUnifiedState
 import io.github.almightymutsum1.torrdeck.core.network.AddTorrentRequest
 import io.github.almightymutsum1.torrdeck.core.network.DefaultTorrentClientFactory
@@ -22,7 +32,12 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.Dispatcher
@@ -38,6 +53,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.net.URLDecoder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -779,7 +795,9 @@ class ProtocolClientTests {
                             "version": "4.0.6",
                             "download-dir": "/data",
                             "download-dir-free-space": 0,
+                            "speed-limit-down-enabled": true,
                             "speed-limit-down": 500,
+                            "speed-limit-up-enabled": true,
                             "speed-limit-up": 200,
                             "alt-speed-enabled": true
                           }
@@ -1514,6 +1532,574 @@ class ProtocolClientTests {
         } finally {
             releasePreMutation.countDown()
             qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testPTWorkflowModelsAndSettingsBackwardCompatSerialization() {
+        // Default SpeedLimitPreset list matches cross-platform contract verbatim
+        assertEquals(4, SpeedLimitPreset.defaultPresets.size)
+        assertEquals("preset_unlimited", SpeedLimitPreset.defaultPresets[0].id)
+        assertEquals(0L, SpeedLimitPreset.defaultPresets[0].downloadLimitBytes)
+        assertEquals(0L, SpeedLimitPreset.defaultPresets[0].uploadLimitBytes)
+        assertEquals("preset_light", SpeedLimitPreset.defaultPresets[1].id)
+        assertEquals(10_485_760L, SpeedLimitPreset.defaultPresets[1].downloadLimitBytes)
+        assertEquals(5_242_880L, SpeedLimitPreset.defaultPresets[1].uploadLimitBytes)
+        assertEquals("preset_seed_cap", SpeedLimitPreset.defaultPresets[2].id)
+        assertEquals(0L, SpeedLimitPreset.defaultPresets[2].downloadLimitBytes)
+        assertEquals(10_485_760L, SpeedLimitPreset.defaultPresets[2].uploadLimitBytes)
+        assertEquals("preset_eco", SpeedLimitPreset.defaultPresets[3].id)
+        assertEquals(2_097_152L, SpeedLimitPreset.defaultPresets[3].downloadLimitBytes)
+        assertEquals(1_048_576L, SpeedLimitPreset.defaultPresets[3].uploadLimitBytes)
+
+        // Legacy GlobalSettings JSON without Phase-2 fields decodes with defaults
+        val legacySettings = TorrDeckJson.compact.decodeFromString(
+            GlobalSettings.serializer(),
+            """{"pollingIntervalSeconds":5.0,"savedFilter":{"onlyTrackerIssues":false}}"""
+        )
+        assertEquals(5.0, legacySettings.pollingIntervalSeconds, 0.001)
+        assertTrue(legacySettings.savedFilterPresets.isEmpty())
+        assertEquals(SpeedLimitPreset.defaultPresets, legacySettings.speedLimitPresets)
+        assertTrue(legacySettings.addTorrentPresets.isEmpty())
+        assertTrue(legacySettings.siteHRRules.isEmpty())
+        assertTrue(legacySettings.showHRBadgesInList)
+        assertTrue(legacySettings.showSavedViewBar)
+        assertTrue(legacySettings.savedFilter.isEmpty)
+        assertTrue(legacySettings.savedFilter.numeric.isEmpty)
+        assertEquals(0, legacySettings.savedFilter.numeric.activeCount)
+        assertNull(legacySettings.savedFilter.activePresetId)
+
+        // Full round-trip with exact cross-platform JSON keys & @SerialName enum raw values
+        val filterPreset = SavedFilterPreset(
+            id = "view_1",
+            name = "未过 H&R",
+            statusKey = "seeding",
+            category = "movies",
+            tag = "pt",
+            trackerDomain = "tracker.example.org",
+            sortField = "ratio",
+            sortAscending = true,
+            minRatio = 0.0,
+            maxRatio = 1.0,
+            minSizeBytes = 10_737_418_240L,
+            maxSizeBytes = 107_374_182_400L,
+            inactiveDaysMin = 30,
+            maxSeeders = 3,
+            hrFilterMode = HRFilterMode.AT_RISK
+        )
+        val numeric = filterPreset.toNumericCriteria()
+        assertFalse(numeric.isEmpty)
+        assertEquals(7, numeric.activeCount)
+
+        val addPreset = AddTorrentPreset(
+            id = "add_1",
+            name = "PT 保种模板",
+            savePath = "/data/pt",
+            category = "pt",
+            tags = listOf("4k", "hdr"),
+            paused = true,
+            skipHashCheck = false,
+            autoTmm = false,
+            sequentialDownload = true,
+            firstLastPiecePrio = true,
+            downloadLimitBytes = 10_485_760L,
+            uploadLimitBytes = 5_242_880L,
+            serverId = "srv-1"
+        )
+        val hrRule = SiteHRRule(
+            id = "hr_1",
+            trackerDomain = "tracker.example.org",
+            displayName = "Example Tracker",
+            minSeedingHours = 72.0,
+            minRatio = 1.0,
+            satisfyMode = HRSatisfyMode.ALL,
+            enabled = true
+        )
+        val populated = GlobalSettings(
+            savedFilter = TorrentFilterState(numeric = numeric, activePresetId = "view_1"),
+            savedFilterPresets = listOf(filterPreset),
+            addTorrentPresets = listOf(addPreset),
+            siteHRRules = listOf(hrRule),
+            showHRBadgesInList = false,
+            showSavedViewBar = false
+        )
+        assertFalse(populated.savedFilter.isEmpty)
+
+        val encoded = TorrDeckJson.compact.encodeToString(GlobalSettings.serializer(), populated)
+        assertTrue(encoded.contains(""""hrFilterMode":"atRisk""""))
+        assertTrue(encoded.contains(""""satisfyMode":"all""""))
+        assertTrue(encoded.contains(""""activePresetId":"view_1""""))
+        assertTrue(encoded.contains(""""showHRBadgesInList":false"""))
+        assertTrue(encoded.contains(""""showSavedViewBar":false"""))
+
+        val decoded = TorrDeckJson.compact.decodeFromString(GlobalSettings.serializer(), encoded)
+        assertEquals(populated, decoded)
+
+        // Verify HRFilterMode.SATISFIED & HRSatisfyMode.ANY JSON wire values
+        val satisfiedJson = TorrDeckJson.compact.encodeToString(
+            NumericFilterCriteria.serializer(),
+            NumericFilterCriteria(hrFilterMode = HRFilterMode.SATISFIED)
+        )
+        assertTrue(satisfiedJson.contains(""""hrFilterMode":"satisfied""""))
+        val anyRuleJson = TorrDeckJson.compact.encodeToString(
+            SiteHRRule.serializer(),
+            hrRule.copy(satisfyMode = HRSatisfyMode.ANY)
+        )
+        assertTrue(anyRuleJson.contains(""""satisfyMode":"any""""))
+    }
+
+    @Test
+    fun testQBittorrentGlobalSpeedLimitsPortConnectivityAndPreferencesRoundTrip() = runTest {
+        // Verify all 10 scheduler_days <-> bitmask bidirectional mappings
+        val expectedPairs = listOf(
+            0 to 127,
+            1 to 62,
+            2 to 65,
+            3 to 2,
+            4 to 4,
+            5 to 8,
+            6 to 16,
+            7 to 32,
+            8 to 64,
+            9 to 1
+        )
+        for ((qbDay, mask) in expectedPairs) {
+            assertEquals(mask, QBittorrentClient.qbSchedulerDaysToMask(qbDay))
+            assertEquals(qbDay, QBittorrentClient.maskToQbSchedulerDays(mask))
+        }
+
+        val dlLimitsSent = mutableListOf<String>()
+        val upLimitsSent = mutableListOf<String>()
+        val setPrefsBody = AtomicReference<String>("")
+        val connectionStatus = AtomicReference("connected")
+        val speedLimitsMode = AtomicReference("1")
+
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath ?: ""
+                return when (path) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=prefs-sid; path=/")
+                        .setBody("Ok.")
+
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.1.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.4")
+
+                    "/api/v2/transfer/setDownloadLimit" -> {
+                        synchronized(dlLimitsSent) { dlLimitsSent.add(request.body.readUtf8()) }
+                        MockResponse().setResponseCode(200)
+                    }
+
+                    "/api/v2/transfer/setUploadLimit" -> {
+                        synchronized(upLimitsSent) { upLimitsSent.add(request.body.readUtf8()) }
+                        MockResponse().setResponseCode(200)
+                    }
+
+                    "/api/v2/transfer/info" -> MockResponse().setResponseCode(200).setBody(
+                        """{"dl_info_speed":0,"up_info_speed":0,"connection_status":"${connectionStatus.get()}"}"""
+                    )
+
+                    "/api/v2/transfer/speedLimitsMode" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(speedLimitsMode.get())
+
+                    "/api/v2/app/preferences" -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "dl_limit": 10485760,
+                          "up_limit": 5242880,
+                          "alt_dl_limit": 2097152,
+                          "alt_up_limit": 1048576,
+                          "save_path": "/downloads",
+                          "scheduler_enabled": true,
+                          "schedule_from_hour": 9,
+                          "schedule_from_min": 30,
+                          "schedule_to_hour": 23,
+                          "schedule_to_min": 45,
+                          "scheduler_days": 1,
+                          "listen_port": 51413,
+                          "upnp": true
+                        }
+                        """.trimIndent()
+                    )
+
+                    "/api/v2/app/setPreferences" -> {
+                        setPrefsBody.set(request.body.readUtf8())
+                        MockResponse().setResponseCode(200)
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "QBPrefs",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+
+            // setGlobalSpeedLimits
+            client.setGlobalSpeedLimits(10_485_760L, 5_242_880L)
+            client.setGlobalSpeedLimits(0L, 0L)
+            assertEquals(listOf("limit=10485760", "limit=0"), dlLimitsSent)
+            assertEquals(listOf("limit=5242880", "limit=0"), upLimitsSent)
+
+            // testPortConnectivity
+            assertTrue(client.testPortConnectivity())
+            connectionStatus.set("firewalled")
+            assertFalse(client.testPortConnectivity())
+
+            // fetchPreferences (including altSpeedEnabled fix + scheduler + listenPort + upnp)
+            val prefs = client.fetchPreferences()
+            assertTrue(prefs.altSpeedEnabled)
+            assertTrue(prefs.schedulerEnabled)
+            assertEquals(9, prefs.scheduleFromHour)
+            assertEquals(30, prefs.scheduleFromMinute)
+            assertEquals(23, prefs.scheduleToHour)
+            assertEquals(45, prefs.scheduleToMinute)
+            assertEquals(62, prefs.scheduleDaysMask)
+            assertEquals(51413, prefs.listenPort)
+            assertTrue(prefs.upnpEnabled)
+
+            speedLimitsMode.set("0")
+            assertFalse(client.fetchPreferences().altSpeedEnabled)
+
+            // updatePreferences sends mapped scheduler_days, listen_port, upnp
+            client.updatePreferences(
+                prefs.copy(
+                    schedulerEnabled = true,
+                    scheduleFromHour = 8,
+                    scheduleFromMinute = 15,
+                    scheduleToHour = 21,
+                    scheduleToMinute = 0,
+                    scheduleDaysMask = 65,
+                    listenPort = 61234,
+                    upnpEnabled = false
+                )
+            )
+            val formValue = setPrefsBody.get().removePrefix("json=")
+            val decodedJson = URLDecoder.decode(formValue, "UTF-8")
+            val sentObj = TorrDeckJson.compact.parseToJsonElement(decodedJson) as JsonObject
+            assertEquals(true, (sentObj["scheduler_enabled"] as JsonPrimitive).booleanOrNull)
+            assertEquals(8, (sentObj["schedule_from_hour"] as JsonPrimitive).intOrNull)
+            assertEquals(15, (sentObj["schedule_from_min"] as JsonPrimitive).intOrNull)
+            assertEquals(21, (sentObj["schedule_to_hour"] as JsonPrimitive).intOrNull)
+            assertEquals(0, (sentObj["schedule_to_min"] as JsonPrimitive).intOrNull)
+            assertEquals(2, (sentObj["scheduler_days"] as JsonPrimitive).intOrNull)
+            assertEquals(61234, (sentObj["listen_port"] as JsonPrimitive).intOrNull)
+            assertEquals(false, (sentObj["upnp"] as JsonPrimitive).booleanOrNull)
+            client.close()
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testQBittorrentMaindataHealthFieldsAndIsPrivateParsing() = runTest {
+        val qbMock = MockWebServer()
+        qbMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
+                return when (url.encodedPath) {
+                    "/api/v2/auth/login" -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Set-Cookie", "SID=health-sid; path=/")
+                        .setBody("Ok.")
+
+                    "/api/v2/app/version" -> MockResponse().setResponseCode(200).setBody("v5.2.0")
+                    "/api/v2/app/webapiVersion" -> MockResponse().setResponseCode(200).setBody("2.11.7")
+
+                    "/api/v2/sync/maindata" -> {
+                        if (url.queryParameter("rid") == "0") {
+                            MockResponse().setResponseCode(200).setBody(
+                                """
+                                {
+                                  "rid": 1,
+                                  "full_update": true,
+                                  "torrents": {
+                                    "h_priv": {"name": "PrivatePT", "size": 1000, "state": "uploading", "added_on": 100, "private": true},
+                                    "h_pub": {"name": "PublicBT", "size": 1000, "state": "uploading", "added_on": 101, "private": false},
+                                    "h_old": {"name": "OldQb4", "size": 1000, "state": "uploading", "added_on": 102}
+                                  },
+                                  "server_state": {
+                                    "dl_info_speed": 100,
+                                    "up_info_speed": 200,
+                                    "connection_status": "connected",
+                                    "dht_nodes": 312,
+                                    "total_peer_connections": 47,
+                                    "queued_io_jobs": 2,
+                                    "read_cache_hits": "96.5",
+                                    "last_external_address_v4": "203.0.113.10"
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """
+                                {
+                                  "rid": 2,
+                                  "full_update": false,
+                                  "torrents": {
+                                    "h_priv": {"private": false}
+                                  },
+                                  "server_state": {
+                                    "connection_status": "firewalled",
+                                    "dht_nodes": 120,
+                                    "read_cache_hits": 82.25
+                                  }
+                                }
+                                """.trimIndent()
+                            )
+                        }
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        qbMock.start()
+        try {
+            val server = ServerConfig(
+                name = "HealthQB",
+                url = qbMock.url("/").toString().trimEnd('/'),
+                username = "admin",
+                password = "secret",
+                type = ServerType.QBITTORRENT
+            )
+            val client = QBittorrentClient(server, FixedNetworkPathProvider())
+
+            val full = client.syncMaindata(reset = true)
+            assertEquals(true, full.updatedTorrents["h_priv"]?.isPrivate)
+            assertEquals(false, full.updatedTorrents["h_pub"]?.isPrivate)
+            assertNull(full.updatedTorrents["h_old"]?.isPrivate)
+            assertEquals(312, full.transferState.dhtNodes)
+            assertEquals(47, full.transferState.totalPeerConnections)
+            assertEquals(2, full.transferState.queuedIoJobs)
+            assertEquals(96.5, full.transferState.readCacheHits, 0.001)
+            assertEquals("203.0.113.10", full.transferState.lastExternalAddressV4)
+            assertEquals(true, full.transferState.portOpen)
+
+            val delta = client.syncMaindata(reset = false)
+            assertEquals(false, delta.updatedTorrents["h_priv"]?.isPrivate)
+            assertNull(delta.updatedTorrents["h_old"]?.isPrivate)
+            assertEquals("firewalled", delta.transferState.connectionStatus)
+            assertEquals(false, delta.transferState.portOpen)
+            assertEquals(120, delta.transferState.dhtNodes)
+            assertEquals(47, delta.transferState.totalPeerConnections)
+            assertEquals(82.25, delta.transferState.readCacheHits, 0.001)
+            assertEquals("203.0.113.10", delta.transferState.lastExternalAddressV4)
+
+            // Companion DOM parser parity check
+            val domState = QBittorrentClient.parseServerState(
+                TorrDeckJson.compact.parseToJsonElement(
+                    """{"connection_status":"connected","dht_nodes":88,"total_peer_connections":12,"queued_io_jobs":1,"read_cache_hits":"91.2","last_external_address_v4":"198.51.100.5"}"""
+                ) as JsonObject
+            )
+            assertEquals(88, domState.dhtNodes)
+            assertEquals(12, domState.totalPeerConnections)
+            assertEquals(1, domState.queuedIoJobs)
+            assertEquals(91.2, domState.readCacheHits, 0.001)
+            assertEquals("198.51.100.5", domState.lastExternalAddressV4)
+            assertEquals(true, domState.portOpen)
+            client.close()
+        } finally {
+            qbMock.shutdown()
+        }
+    }
+
+    @Test
+    fun testTransmissionGlobalSpeedLimitsPortTestPreferencesAndFieldFixes() = runTest {
+        val sessionSetPayloads = mutableListOf<JsonObject>()
+        val torrentGetFields = AtomicReference<List<String>>(emptyList())
+        val portIsOpen = AtomicBoolean(true)
+
+        val trMock = MockWebServer()
+        trMock.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val reqObj = TorrDeckJson.compact.parseToJsonElement(request.body.readUtf8()) as JsonObject
+                val method = (reqObj["method"] as? JsonPrimitive)?.content ?: ""
+                val args = reqObj["arguments"] as? JsonObject
+                return when (method) {
+                    "session-set" -> {
+                        if (args != null) {
+                            synchronized(sessionSetPayloads) { sessionSetPayloads.add(args) }
+                        }
+                        MockResponse().setResponseCode(200).setBody("""{"result":"success","arguments":{}}""")
+                    }
+
+                    "port-test" -> MockResponse().setResponseCode(200).setBody(
+                        """{"result":"success","arguments":{"port-is-open":${portIsOpen.get()}}}"""
+                    )
+
+                    "session-get" -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "result": "success",
+                          "arguments": {
+                            "version": "4.0.6",
+                            "download-dir": "/downloads",
+                            "download-dir-free-space": 50000000000,
+                            "speed-limit-down-enabled": false,
+                            "speed-limit-down": 500,
+                            "speed-limit-up-enabled": true,
+                            "speed-limit-up": 200,
+                            "alt-speed-down": 100,
+                            "alt-speed-up": 50,
+                            "alt-speed-enabled": false,
+                            "alt-speed-time-enabled": true,
+                            "alt-speed-time-begin": 510,
+                            "alt-speed-time-end": 1350,
+                            "alt-speed-time-day": 62,
+                            "peer-port": 51413,
+                            "port-forwarding-enabled": true
+                          }
+                        }
+                        """.trimIndent()
+                    )
+
+                    "session-stats" -> MockResponse().setResponseCode(200).setBody(
+                        """{"result":"success","arguments":{"downloadSpeed":0,"uploadSpeed":1024}}"""
+                    )
+
+                    "torrent-get" -> {
+                        val fieldsArr = args?.get("fields") as? JsonArray
+                        if (fieldsArr != null) {
+                            torrentGetFields.set(fieldsArr.mapNotNull { (it as? JsonPrimitive)?.content })
+                        }
+                        MockResponse().setResponseCode(200).setBody(
+                            """
+                            {
+                              "result": "success",
+                              "arguments": {
+                                "torrents": [
+                                  {
+                                    "id": 42,
+                                    "hashString": "trpriv42",
+                                    "name": "PrivateRelease",
+                                    "totalSize": 1048576,
+                                    "percentDone": 1.0,
+                                    "status": 6,
+                                    "isFinished": true,
+                                    "downloadDir": "/downloads",
+                                    "magnetLink": "magnet:?xt=urn:btih:trpriv42",
+                                    "comment": "PT release comment",
+                                    "sequentialDownload": true,
+                                    "isPrivate": true
+                                  },
+                                  {
+                                    "id": 43,
+                                    "hashString": "trplain43",
+                                    "name": "NoPrivateField",
+                                    "totalSize": 2048,
+                                    "percentDone": 1.0,
+                                    "status": 6,
+                                    "isFinished": true,
+                                    "downloadDir": "/downloads"
+                                  }
+                                ]
+                              }
+                            }
+                            """.trimIndent()
+                        )
+                    }
+
+                    else -> MockResponse().setResponseCode(200).setBody("""{"result":"success","arguments":{}}""")
+                }
+            }
+        }
+        trMock.start()
+        try {
+            val server = ServerConfig(
+                name = "TRPhase2",
+                url = trMock.url("/").toString().trimEnd('/'),
+                type = ServerType.TRANSMISSION
+            )
+            val client = TransmissionClient(server, FixedNetworkPathProvider())
+
+            // setGlobalSpeedLimits
+            client.setGlobalSpeedLimits(10_485_760L, 5_242_880L)
+            client.setGlobalSpeedLimits(0L, 0L)
+            assertEquals(2, sessionSetPayloads.size)
+            val setLimited = sessionSetPayloads[0]
+            assertEquals(true, (setLimited["speed-limit-down-enabled"] as JsonPrimitive).booleanOrNull)
+            assertEquals(10240L, (setLimited["speed-limit-down"] as JsonPrimitive).longOrNull)
+            assertEquals(true, (setLimited["speed-limit-up-enabled"] as JsonPrimitive).booleanOrNull)
+            assertEquals(5120L, (setLimited["speed-limit-up"] as JsonPrimitive).longOrNull)
+            val setUnlimited = sessionSetPayloads[1]
+            assertEquals(false, (setUnlimited["speed-limit-down-enabled"] as JsonPrimitive).booleanOrNull)
+            assertEquals(0L, (setUnlimited["speed-limit-down"] as JsonPrimitive).longOrNull)
+            assertEquals(false, (setUnlimited["speed-limit-up-enabled"] as JsonPrimitive).booleanOrNull)
+            assertEquals(0L, (setUnlimited["speed-limit-up"] as JsonPrimitive).longOrNull)
+
+            // testPortConnectivity
+            assertTrue(client.testPortConnectivity())
+            portIsOpen.set(false)
+            assertFalse(client.testPortConnectivity())
+
+            // syncMaindata: disabled download limit must be 0L, enabled upload limit is 200 KiB/s
+            val sync = client.syncMaindata(reset = true)
+            assertEquals(0L, sync.transferState.dlRateLimit)
+            assertEquals(200L * 1024L, sync.transferState.upRateLimit)
+
+            // TORRENT_FIELDS includes newly added fields & parseTrTorrent parses them
+            val requestedFields = torrentGetFields.get()
+            assertTrue(requestedFields.contains("magnetLink"))
+            assertTrue(requestedFields.contains("comment"))
+            assertTrue(requestedFields.contains("sequentialDownload"))
+            assertTrue(requestedFields.contains("isPrivate"))
+
+            val privItem = sync.updatedTorrents["trpriv42"]!!
+            assertEquals("magnet:?xt=urn:btih:trpriv42", privItem.magnetUri)
+            assertEquals("PT release comment", privItem.comment)
+            assertTrue(privItem.sequentialDownload)
+            assertEquals(true, privItem.isPrivate)
+
+            val plainItem = sync.updatedTorrents["trplain43"]!!
+            assertFalse(plainItem.sequentialDownload)
+            assertNull(plainItem.isPrivate)
+
+            // fetchPreferences & updatePreferences schedule/network round-trip
+            val prefs = client.fetchPreferences()
+            assertEquals(0L, prefs.dlLimit)
+            assertEquals(200L * 1024L, prefs.upLimit)
+            assertTrue(prefs.schedulerEnabled)
+            assertEquals(8, prefs.scheduleFromHour)
+            assertEquals(30, prefs.scheduleFromMinute)
+            assertEquals(22, prefs.scheduleToHour)
+            assertEquals(30, prefs.scheduleToMinute)
+            assertEquals(62, prefs.scheduleDaysMask)
+            assertEquals(51413, prefs.listenPort)
+            assertTrue(prefs.upnpEnabled)
+
+            client.updatePreferences(
+                prefs.copy(
+                    schedulerEnabled = false,
+                    scheduleFromHour = 7,
+                    scheduleFromMinute = 45,
+                    scheduleToHour = 19,
+                    scheduleToMinute = 15,
+                    scheduleDaysMask = 65,
+                    listenPort = 59999,
+                    upnpEnabled = false
+                )
+            )
+            val updatedArgs = sessionSetPayloads.last()
+            assertEquals(false, (updatedArgs["alt-speed-time-enabled"] as JsonPrimitive).booleanOrNull)
+            assertEquals(7 * 60 + 45, (updatedArgs["alt-speed-time-begin"] as JsonPrimitive).intOrNull)
+            assertEquals(19 * 60 + 15, (updatedArgs["alt-speed-time-end"] as JsonPrimitive).intOrNull)
+            assertEquals(65, (updatedArgs["alt-speed-time-day"] as JsonPrimitive).intOrNull)
+            assertEquals(59999, (updatedArgs["peer-port"] as JsonPrimitive).intOrNull)
+            assertEquals(false, (updatedArgs["port-forwarding-enabled"] as JsonPrimitive).booleanOrNull)
+        } finally {
+            trMock.shutdown()
         }
     }
 

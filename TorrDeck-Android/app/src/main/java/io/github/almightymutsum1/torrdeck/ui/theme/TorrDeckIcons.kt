@@ -456,6 +456,73 @@ object TorrDeckIcons {
             }
         }.also { _bolt = it }
 
+    private var _bookmark: ImageVector? = null
+    val Bookmark: ImageVector
+        get() = _bookmark ?: icon("Bookmark") {
+            p() {
+                moveTo(17f, 3f)
+                horizontalLineTo(7f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(16f)
+                lineToRelative(7f, -3f)
+                lineToRelative(7f, 3f)
+                verticalLineTo(5f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                close()
+            }
+        }.also { _bookmark = it }
+
+    private var _bookmarkBorder: ImageVector? = null
+    val BookmarkBorder: ImageVector
+        get() = _bookmarkBorder ?: icon("BookmarkBorder") {
+            p() {
+                moveTo(17f, 3f)
+                horizontalLineTo(7f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(16f)
+                lineToRelative(7f, -3f)
+                lineToRelative(7f, 3f)
+                verticalLineTo(5f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                close()
+                moveTo(17f, 18f)
+                lineToRelative(-5f, -2.18f)
+                lineTo(7f, 18f)
+                verticalLineTo(6f)
+                curveToRelative(0f, -0.55f, 0.45f, -1f, 1f, -1f)
+                horizontalLineToRelative(8f)
+                curveToRelative(0.55f, 0f, 1f, 0.45f, 1f, 1f)
+                verticalLineToRelative(12f)
+                close()
+            }
+        }.also { _bookmarkBorder = it }
+
+    private var _bookmarks: ImageVector? = null
+    val Bookmarks: ImageVector
+        get() = _bookmarks ?: icon("Bookmarks") {
+            p() {
+                moveTo(19f, 18f)
+                lineToRelative(2f, 1f)
+                verticalLineTo(3f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                horizontalLineTo(8.99f)
+                curveTo(7.89f, 1f, 7f, 1.9f, 7f, 3f)
+                horizontalLineToRelative(10f)
+                curveToRelative(1.1f, 0f, 2f, 0.9f, 2f, 2f)
+                verticalLineToRelative(13f)
+                close()
+                moveTo(15f, 5f)
+                horizontalLineTo(5f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(16f)
+                lineToRelative(7f, -3f)
+                lineToRelative(7f, 3f)
+                verticalLineTo(7f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                close()
+            }
+        }.also { _bookmarks = it }
+
     private var _build: ImageVector? = null
     val Build: ImageVector
         get() = _build ?: icon("Build") {
@@ -1769,6 +1836,53 @@ object TorrDeckIcons {
             }
         }.also { _label = it }
 
+    private var _lan: ImageVector? = null
+    val Lan: ImageVector
+        get() = _lan ?: icon("Lan") {
+            p() {
+                moveTo(14f, 2f)
+                horizontalLineToRelative(-4f)
+                curveTo(8.9f, 2f, 8f, 2.9f, 8f, 4f)
+                verticalLineToRelative(3f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f)
+                horizontalLineToRelative(1f)
+                verticalLineToRelative(2f)
+                horizontalLineTo(8f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(2f)
+                horizontalLineTo(5f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(3f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f)
+                horizontalLineToRelative(4f)
+                curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineToRelative(-3f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                horizontalLineTo(8f)
+                verticalLineToRelative(-2f)
+                horizontalLineToRelative(8f)
+                verticalLineToRelative(2f)
+                horizontalLineToRelative(-1f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(3f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f)
+                horizontalLineToRelative(4f)
+                curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineToRelative(-3f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                horizontalLineToRelative(-1f)
+                verticalLineToRelative(-2f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                horizontalLineToRelative(-3f)
+                verticalLineTo(9f)
+                horizontalLineToRelative(1f)
+                curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineTo(4f)
+                curveTo(16f, 2.9f, 15.1f, 2f, 14f, 2f)
+                close()
+            }
+        }.also { _lan = it }
+
     private var _language: ImageVector? = null
     val Language: ImageVector
         get() = _language ?: icon("Language") {
@@ -2367,6 +2481,62 @@ object TorrDeckIcons {
             }
         }.also { _restore = it }
 
+    private var _router: ImageVector? = null
+    val Router: ImageVector
+        get() = _router ?: icon("Router") {
+            p() {
+                moveTo(13.10f, 7.10f)
+                arcTo(4.1f, 4.1f, 0f, false, true, 18.90f, 7.10f)
+                arcTo(0.8f, 0.8f, 0f, false, true, 17.77f, 8.23f)
+                arcTo(2.5f, 2.5f, 0f, false, false, 14.23f, 8.23f)
+                arcTo(0.8f, 0.8f, 0f, false, true, 13.10f, 7.10f)
+                close()
+            }
+            p() {
+                moveTo(10.98f, 4.98f)
+                arcTo(7.1f, 7.1f, 0f, false, true, 21.02f, 4.98f)
+                arcTo(0.8f, 0.8f, 0f, false, true, 19.89f, 6.11f)
+                arcTo(5.5f, 5.5f, 0f, false, false, 12.11f, 6.11f)
+                arcTo(0.8f, 0.8f, 0f, false, true, 10.98f, 4.98f)
+                close()
+            }
+            p() {
+                moveTo(19f, 13f)
+                horizontalLineToRelative(-2f)
+                verticalLineToRelative(-3f)
+                curveToRelative(0f, -0.55f, -0.45f, -1f, -1f, -1f)
+                reflectiveCurveToRelative(-1f, 0.45f, -1f, 1f)
+                verticalLineToRelative(3f)
+                horizontalLineTo(5f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(4f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f)
+                horizontalLineToRelative(14f)
+                curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineToRelative(-4f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                close()
+                moveTo(8f, 18f)
+                horizontalLineTo(6f)
+                verticalLineToRelative(-2f)
+                horizontalLineToRelative(2f)
+                verticalLineToRelative(2f)
+                close()
+                moveTo(11.5f, 18f)
+                horizontalLineToRelative(-2f)
+                verticalLineToRelative(-2f)
+                horizontalLineToRelative(2f)
+                verticalLineToRelative(2f)
+                close()
+                moveTo(15f, 18f)
+                horizontalLineToRelative(-2f)
+                verticalLineToRelative(-2f)
+                horizontalLineToRelative(2f)
+                verticalLineToRelative(2f)
+                close()
+            }
+        }.also { _router = it }
+
     private var _schedule: ImageVector? = null
     val Schedule: ImageVector
         get() = _schedule ?: icon("Schedule") {
@@ -2853,6 +3023,50 @@ object TorrDeckIcons {
             }
         }.also { _timeline = it }
 
+    private var _timer: ImageVector? = null
+    val Timer: ImageVector
+        get() = _timer ?: icon("Timer") {
+            p() {
+                moveTo(10f, 3f)
+                horizontalLineToRelative(4f)
+                curveToRelative(0.55f, 0f, 1f, -0.45f, 1f, -1f)
+                reflectiveCurveToRelative(-0.45f, -1f, -1f, -1f)
+                horizontalLineToRelative(-4f)
+                curveToRelative(-0.55f, 0f, -1f, 0.45f, -1f, 1f)
+                reflectiveCurveToRelative(0.45f, 1f, 1f, 1f)
+                close()
+            }
+            p() {
+                moveTo(12f, 14f)
+                curveToRelative(0.55f, 0f, 1f, -0.45f, 1f, -1f)
+                verticalLineTo(9f)
+                curveToRelative(0f, -0.55f, -0.45f, -1f, -1f, -1f)
+                reflectiveCurveToRelative(-1f, 0.45f, -1f, 1f)
+                verticalLineToRelative(4f)
+                curveToRelative(0f, 0.55f, 0.45f, 1f, 1f, 1f)
+                close()
+            }
+            p() {
+                moveTo(19.03f, 7.39f)
+                lineToRelative(0.75f, -0.75f)
+                curveToRelative(0.38f, -0.38f, 0.39f, -1.01f, 0f, -1.4f)
+                curveToRelative(-0.39f, -0.39f, -1.01f, -0.38f, -1.4f, 0f)
+                lineToRelative(-0.75f, 0.75f)
+                curveTo(16.07f, 4.74f, 14.12f, 4f, 12f, 4f)
+                curveToRelative(-4.97f, 0f, -9f, 4.03f, -9f, 9f)
+                reflectiveCurveToRelative(4.03f, 9f, 9f, 9f)
+                reflectiveCurveToRelative(9f, -4.03f, 9f, -9f)
+                curveToRelative(0f, -2.12f, -0.74f, -4.07f, -1.97f, -5.61f)
+                close()
+                moveTo(12f, 20f)
+                curveToRelative(-3.87f, 0f, -7f, -3.13f, -7f, -7f)
+                reflectiveCurveToRelative(3.13f, -7f, 7f, -7f)
+                reflectiveCurveToRelative(7f, 3.13f, 7f, 7f)
+                reflectiveCurveToRelative(-3.13f, 7f, -7f, 7f)
+                close()
+            }
+        }.also { _timer = it }
+
     private var _tune: ImageVector? = null
     val Tune: ImageVector
         get() = _tune ?: icon("Tune") {
@@ -3204,6 +3418,37 @@ object TorrDeckIcons {
                 close()
             }
         }.also { _widgets = it }
+
+    private var _wifi: ImageVector? = null
+    val Wifi: ImageVector
+        get() = _wifi ?: icon("Wifi") {
+            p() {
+                moveTo(2.06f, 10.05f)
+                curveToRelative(0.51f, 0.51f, 1.32f, 0.56f, 1.87f, 0.1f)
+                curveToRelative(4.71f, -3.86f, 11.43f, -3.86f, 16.14f, 0f)
+                curveToRelative(0.56f, 0.46f, 1.38f, 0.42f, 1.89f, -0.09f)
+                curveToRelative(0.59f, -0.59f, 0.55f, -1.57f, -0.1f, -2.1f)
+                curveToRelative(-5.73f, -4.7f, -13.99f, -4.7f, -19.72f, 0f)
+                curveToRelative(-0.65f, 0.53f, -0.69f, 1.51f, -0.08f, 2.09f)
+                close()
+                moveTo(6.08f, 11.97f)
+                curveToRelative(-0.69f, 0.5f, -0.73f, 1.51f, -0.13f, 2.11f)
+                curveToRelative(0.49f, 0.49f, 1.26f, 0.54f, 1.83f, 0.13f)
+                curveToRelative(2.47f, -1.76f, 5.97f, -1.76f, 8.44f, 0f)
+                curveToRelative(0.57f, 0.41f, 1.34f, 0.36f, 1.83f, -0.13f)
+                curveToRelative(0.6f, -0.6f, 0.56f, -1.61f, -0.13f, -2.11f)
+                curveToRelative(-3.52f, -2.59f, -8.32f, -2.59f, -11.84f, 0f)
+                close()
+                moveTo(13.95f, 16.23f)
+                curveToRelative(-1.22f, -0.63f, -2.68f, -0.63f, -3.91f, 0f)
+                curveToRelative(-0.59f, 0.31f, -0.7f, 1.12f, -0.23f, 1.59f)
+                lineToRelative(1.47f, 1.47f)
+                curveToRelative(0.39f, 0.39f, 1.02f, 0.39f, 1.41f, 0f)
+                lineToRelative(1.47f, -1.47f)
+                curveToRelative(0.49f, -0.47f, 0.39f, -1.28f, -0.21f, -1.59f)
+                close()
+            }
+        }.also { _wifi = it }
 
     private var _wifiOff: ImageVector? = null
     val WifiOff: ImageVector

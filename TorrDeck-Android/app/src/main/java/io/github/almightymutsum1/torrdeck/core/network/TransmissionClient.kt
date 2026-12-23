@@ -279,6 +279,9 @@ class TransmissionClient(
         val curStats = statsArgs.obj("current-stats")
         val cumStats = statsArgs.obj("cumulative-stats")
 
+        val dlLimitEnabled = sessionArgs.boolVal("speed-limit-down-enabled")
+        val upLimitEnabled = sessionArgs.boolVal("speed-limit-up-enabled")
+
         val transfer = ServerTransferState(
             dlInfoSpeed = dlSpeed,
             upInfoSpeed = upSpeed,
@@ -287,8 +290,8 @@ class TransmissionClient(
             alltimeDl = cumStats?.longVal("downloadedBytes") ?: 0L,
             alltimeUl = cumStats?.longVal("uploadedBytes") ?: 0L,
             freeSpaceOnDisk = freeSpace,
-            dlRateLimit = sessionArgs.longVal("speed-limit-down") * 1024L,
-            upRateLimit = sessionArgs.longVal("speed-limit-up") * 1024L,
+            dlRateLimit = if (dlLimitEnabled) sessionArgs.longVal("speed-limit-down") * 1024L else 0L,
+            upRateLimit = if (upLimitEnabled) sessionArgs.longVal("speed-limit-up") * 1024L else 0L,
             useAltSpeedLimits = sessionArgs.boolVal("alt-speed-enabled"),
             connectionStatus = "connected"
         )
@@ -754,6 +757,27 @@ class TransmissionClient(
         rpcCall("session-set", buildJsonObject { put("alt-speed-enabled", !enabled) })
     }
 
+    override suspend fun setGlobalSpeedLimits(downloadLimit: Long, uploadLimit: Long) {
+        val dlEnabled = downloadLimit > 0L
+        val upEnabled = uploadLimit > 0L
+        val dlKbps = if (dlEnabled) max(1L, downloadLimit / 1024L) else 0L
+        val upKbps = if (upEnabled) max(1L, uploadLimit / 1024L) else 0L
+        rpcCall(
+            "session-set",
+            buildJsonObject {
+                put("speed-limit-down-enabled", dlEnabled)
+                put("speed-limit-down", dlKbps)
+                put("speed-limit-up-enabled", upEnabled)
+                put("speed-limit-up", upKbps)
+            }
+        )
+    }
+
+    override suspend fun testPortConnectivity(): Boolean {
+        val args = rpcCall("port-test")
+        return args.boolOpt("port-is-open") ?: args.boolVal("port_is_open")
+    }
+
     override suspend fun fetchPreferences(): ServerPreferences {
         val d = rpcCall("session-get")
         val dlEnabled = d.boolVal("speed-limit-down-enabled")
@@ -762,6 +786,8 @@ class TransmissionClient(
         val upKb = d.longVal("speed-limit-up")
         val altDlKb = d.longVal("alt-speed-down")
         val altUpKb = d.longVal("alt-speed-up")
+        val beginMinutes = d.intVal("alt-speed-time-begin", 480).coerceIn(0, 1439)
+        val endMinutes = d.intVal("alt-speed-time-end", 1200).coerceIn(0, 1439)
 
         return ServerPreferences(
             dlLimit = if (dlEnabled) dlKb * 1024L else 0L,
@@ -785,11 +811,21 @@ class TransmissionClient(
             maxRatioEnabled = d.boolVal("seedRatioLimited"),
             maxRatio = d.doubleVal("seedRatioLimit", 2.0),
             maxSeedingTimeEnabled = d.boolVal("idle-seeding-limit-enabled"),
-            maxSeedingTime = d.intVal("idle-seeding-limit", 30)
+            maxSeedingTime = d.intVal("idle-seeding-limit", 30),
+            schedulerEnabled = d.boolVal("alt-speed-time-enabled"),
+            scheduleFromHour = beginMinutes / 60,
+            scheduleFromMinute = beginMinutes % 60,
+            scheduleToHour = endMinutes / 60,
+            scheduleToMinute = endMinutes % 60,
+            scheduleDaysMask = d.intVal("alt-speed-time-day", 127) and 127,
+            listenPort = d.intVal("peer-port", 0),
+            upnpEnabled = d.boolVal("port-forwarding-enabled")
         )
     }
 
     override suspend fun updatePreferences(prefs: ServerPreferences) {
+        val beginMinutes = prefs.scheduleFromHour.coerceIn(0, 23) * 60 + prefs.scheduleFromMinute.coerceIn(0, 59)
+        val endMinutes = prefs.scheduleToHour.coerceIn(0, 23) * 60 + prefs.scheduleToMinute.coerceIn(0, 59)
         val args = buildJsonObject {
             put("speed-limit-down-enabled", prefs.dlLimit > 0L)
             put("speed-limit-down", max(0L, prefs.dlLimit / 1024L))
@@ -811,6 +847,14 @@ class TransmissionClient(
             put("seedRatioLimit", max(0.0, prefs.maxRatio))
             put("idle-seeding-limit-enabled", prefs.maxSeedingTimeEnabled)
             put("idle-seeding-limit", max(0, prefs.maxSeedingTime))
+            put("alt-speed-time-enabled", prefs.schedulerEnabled)
+            put("alt-speed-time-begin", beginMinutes)
+            put("alt-speed-time-end", endMinutes)
+            put("alt-speed-time-day", prefs.scheduleDaysMask and 127)
+            if (prefs.listenPort in 1..65535) {
+                put("peer-port", prefs.listenPort)
+            }
+            put("port-forwarding-enabled", prefs.upnpEnabled)
         }
         rpcCall("session-set", args)
     }
@@ -832,7 +876,8 @@ class TransmissionClient(
             "downloadLimit", "downloadLimited", "uploadLimit", "uploadLimited",
             "seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode",
             "queuePosition", "error", "errorString",
-            "isFinished", "isStalled", "bandwidthPriority"
+            "isFinished", "isStalled", "bandwidthPriority",
+            "magnetLink", "comment", "sequentialDownload", "isPrivate"
         )
 
         private fun parseTrackerStatsItem(ts: JsonObject): TorrentTracker {
@@ -1036,7 +1081,7 @@ class TransmissionClient(
                 autoTmm = false,
                 forceStart = false,
                 superSeeding = false,
-                sequentialDownload = false,
+                sequentialDownload = dict.boolVal("sequentialDownload"),
                 firstLastPiecePrio = false,
                 dlLimit = if (dlLimited) dict.longVal("downloadLimit") * 1024L else 0L,
                 upLimit = if (upLimited) dict.longVal("uploadLimit") * 1024L else 0L,
@@ -1056,7 +1101,8 @@ class TransmissionClient(
                 inlineTrackers = trackers,
                 inlinePeers = peers,
                 inlineFiles = files,
-                trackerDomain = TorrentItem.extractTrackerDomain(primaryTracker)
+                trackerDomain = TorrentItem.extractTrackerDomain(primaryTracker),
+                isPrivate = dict.boolOpt("isPrivate")
             )
         }
     }

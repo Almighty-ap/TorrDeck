@@ -520,6 +520,14 @@ enum QBittorrentMaindataParser {
         return list
     }
 
+    static func inferPortOpen(from connectionStatus: String) -> Bool? {
+        switch connectionStatus.lowercased() {
+        case "connected": return true
+        case "firewalled", "disconnected": return false
+        default: return nil
+        }
+    }
+
     private static func parseServerStateObject(
         reader: UTF8JsonReader,
         base: ServerTransferState
@@ -548,7 +556,20 @@ enum QBittorrentMaindataParser {
             case "use_alt_speed_limits":
                 if let v = try reader.readBooleanOrNull() { next.useAltSpeedLimits = v }
             case "connection_status":
-                if let v = try reader.readStringOrNull() { next.connectionStatus = v }
+                if let v = try reader.readStringOrNull() {
+                    next.connectionStatus = v
+                    next.portOpen = Self.inferPortOpen(from: v)
+                }
+            case "dht_nodes":
+                if let v = try reader.readIntOrNull() { next.dhtNodes = v }
+            case "total_peer_connections":
+                if let v = try reader.readIntOrNull() { next.totalPeerConnections = v }
+            case "queued_io_jobs":
+                if let v = try reader.readIntOrNull() { next.queuedIoJobs = v }
+            case "read_cache_hits":
+                if let v = try reader.readDoubleOrStringOrNull() { next.readCacheHits = v }
+            case "last_external_address_v4":
+                if let v = try reader.readStringOrNull() { next.lastExternalAddressV4 = v }
             default:
                 try reader.skipValue()
             }
@@ -605,6 +626,7 @@ enum QBittorrentMaindataParser {
         var hasTrackerWarning = false
         var hasTrackerError = false
         var hasOtherAnnounceError = false
+        var isPrivate: Bool? = nil
 
         try reader.forEachObjectField { key in
             switch key {
@@ -697,6 +719,8 @@ enum QBittorrentMaindataParser {
                 if let v = try reader.readBooleanOrNull() { hasTrackerError = v }
             case "has_other_announce_error":
                 if let v = try reader.readBooleanOrNull() { hasOtherAnnounceError = v }
+            case "private":
+                if let v = try reader.readBooleanOrNull() { isPrivate = v }
             default:
                 try reader.skipValue()
             }
@@ -753,7 +777,8 @@ enum QBittorrentMaindataParser {
             trackerDomain: TorrentItem.extractTrackerDomain(from: tracker),
             hasTrackerWarning: hasTrackerWarning,
             hasTrackerError: hasTrackerError,
-            hasOtherAnnounceError: hasOtherAnnounceError
+            hasOtherAnnounceError: hasOtherAnnounceError,
+            isPrivate: isPrivate
         )
         return (item, sawAddedOn)
     }
@@ -992,6 +1017,11 @@ enum QBittorrentMaindataParser {
             case "has_other_announce_error":
                 if let v = try reader.readBooleanOrNull(), v != next.hasOtherAnnounceError {
                     next.hasOtherAnnounceError = v
+                    changed = true
+                }
+            case "private":
+                if let v = try reader.readBooleanOrNull(), v != next.isPrivate {
+                    next.isPrivate = v
                     changed = true
                 }
             default:
@@ -1381,6 +1411,20 @@ enum QBittorrentMaindataParser {
                 return Int64(d)
             }
             throw malformed("Invalid JSON number: \(raw)")
+        }
+
+        func readDoubleOrStringOrNull() throws -> Double? {
+            let b = skipWhitespace()
+            if b == 0x22 { // '"'
+                let str = try readString()
+                let cleaned = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "%", with: "")
+                guard let parsed = Double(cleaned), parsed.isFinite else {
+                    return nil
+                }
+                return parsed
+            }
+            return try readDoubleOrNull()
         }
 
         func readDoubleOrNull() throws -> Double? {

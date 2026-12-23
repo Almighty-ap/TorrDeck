@@ -28,6 +28,7 @@ import io.github.almightymutsum1.torrdeck.ui.screens.settings.ServerSettingScree
 import io.github.almightymutsum1.torrdeck.ui.screens.settings.SettingsHubScreen
 import io.github.almightymutsum1.torrdeck.ui.screens.settings.SettingsScreen
 import io.github.almightymutsum1.torrdeck.ui.screens.settings.ThemeSettingsScreen
+import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRGuardScreen
 import io.github.almightymutsum1.torrdeck.ui.screens.tools.ToolsHubScreen
 import io.github.almightymutsum1.torrdeck.ui.screens.torrents.TorrentAddSheet
 import io.github.almightymutsum1.torrdeck.ui.screens.torrents.TorrentDetailScreen
@@ -57,6 +58,15 @@ class MainActivity : ComponentActivity() {
             toolsHub = { ToolsHubScreen(it) },
             settingsHub = { SettingsHubScreen(it) },
             trackerDiagnostics = { TrackerDiagnosticsScreen(it) },
+            hrGuard = { state ->
+                HRGuardScreen(
+                    torrents = state.allTorrents,
+                    rules = state.settings.siteHRRules,
+                    onUpdateRules = { state.updateSiteHRRules(it) },
+                    onSelectTorrent = { state.openTorrentDetail(it.id) },
+                    onSyncShareLimits = { torrent, rule -> state.syncShareLimitsForHR(torrent, rule) }
+                )
+            },
             servers = { ServersScreen(it) },
             serverSettings = { ServerSettingScreen(it) },
             qbLogs = { QbLogsScreen(it) },

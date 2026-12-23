@@ -246,7 +246,9 @@ data class TorrentFilterState(
     val selectedSavePaths: Set<String> = emptySet(),
     val minSizeMB: Double = 0.0,
     val maxSizeMB: Double = 0.0,
-    val onlyTrackerIssues: Boolean = false
+    val onlyTrackerIssues: Boolean = false,
+    val numeric: NumericFilterCriteria = NumericFilterCriteria(),
+    val activePresetId: String? = null
 ) {
     val isEmpty: Boolean
         get() = selectedStates.isEmpty() &&
@@ -256,7 +258,8 @@ data class TorrentFilterState(
             selectedSavePaths.isEmpty() &&
             minSizeMB <= 0.0 &&
             maxSizeMB <= 0.0 &&
-            !onlyTrackerIssues
+            !onlyTrackerIssues &&
+            numeric.isEmpty
 }
 
 @Serializable
@@ -449,7 +452,14 @@ data class GlobalSettings(
     val ignoreMultiTrackerWarnings: Boolean = true,
     val redTorrentBadgeMode: RedTorrentBadgeMode = RedTorrentBadgeMode.OFF,
     val acknowledgedRedTorrentCount: Int = 0,
-    val enablePeerGeoLookup: Boolean = true
+    val enablePeerGeoLookup: Boolean = true,
+
+    val savedFilterPresets: List<SavedFilterPreset> = emptyList(),
+    val speedLimitPresets: List<SpeedLimitPreset> = SpeedLimitPreset.defaultPresets,
+    val addTorrentPresets: List<AddTorrentPreset> = emptyList(),
+    val siteHRRules: List<SiteHRRule> = emptyList(),
+    val showHRBadgesInList: Boolean = true,
+    val showSavedViewBar: Boolean = true
 ) {
     val themeMode: AppThemeMode
         get() = AppThemeMode.fromRaw(customThemeModeIndex)

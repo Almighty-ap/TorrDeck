@@ -51,6 +51,7 @@ struct TorrentDetailView: View {
     @State private var seedingTimeMode: ShareLimitMode = .global
     @State private var customSeedingMinutesText: String = "1440"
     @State private var isSavingShareLimit: Bool = false
+    @State private var isSyncingHRShareLimits: Bool = false
     @State private var syncedShareLimitKey: String = ""
 
     private var torrent: TorrentItem? {
@@ -362,6 +363,27 @@ struct TorrentDetailView: View {
                                 }
                             }
                         }
+                    }
+                }
+
+                // 2.5 H&R Guard Progress Card
+                if appState.hrRuleIndex.hasRules {
+                    let hrEvaluation = appState.evaluateHR(for: t)
+                    if hrEvaluation.state != .untracked {
+                        HRDetailProgressCard(
+                            evaluation: hrEvaluation,
+                            isSyncing: isSyncingHRShareLimits,
+                            onSyncShareLimits: hrEvaluation.matchedRule.map { rule in
+                                {
+                                    guard !isSyncingHRShareLimits else { return }
+                                    isSyncingHRShareLimits = true
+                                    Task {
+                                        await appState.syncShareLimitsForHR(torrent: t, rule: rule)
+                                        isSyncingHRShareLimits = false
+                                    }
+                                }
+                            }
+                        )
                     }
                 }
 

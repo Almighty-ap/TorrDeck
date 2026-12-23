@@ -38,6 +38,7 @@ data class TorrDeckScreenSlots(
     val toolsHub: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.TOOLS_HUB) },
     val settingsHub: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.SETTINGS_HUB) },
     val trackerDiagnostics: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.TRACKER_DIAGNOSTICS) },
+    val hrGuard: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.HR_GUARD) },
     val servers: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.SERVERS) },
     val serverSettings: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.SERVER_SETTINGS) },
     val qbLogs: @Composable (AppState) -> Unit = { DefaultDestinationPlaceholder(RootDestination.QB_LOGS) },
@@ -60,6 +61,7 @@ data class TorrDeckScreenSlots(
             RootDestination.TOOLS_HUB -> toolsHub(appState)
             RootDestination.SETTINGS_HUB -> settingsHub(appState)
             RootDestination.TRACKER_DIAGNOSTICS -> trackerDiagnostics(appState)
+            RootDestination.HR_GUARD -> hrGuard(appState)
             RootDestination.SERVERS -> servers(appState)
             RootDestination.SERVER_SETTINGS -> serverSettings(appState)
             RootDestination.QB_LOGS -> qbLogs(appState)

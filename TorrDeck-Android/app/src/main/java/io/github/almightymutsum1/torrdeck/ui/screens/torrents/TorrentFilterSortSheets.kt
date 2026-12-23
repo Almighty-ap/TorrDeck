@@ -125,6 +125,10 @@ fun TorrentFilterSheetContent(
     val scopedTorrents = appState.scopedTorrents
     val crossCalculation = appState.settings.crossCalculation
     val diagnosedIssueIDs = appState.diagnosedIssueIDs
+    val hrRuleIndex = appState.hrRuleIndex
+    val nowEpochSeconds = remember(scopedTorrents, draft) {
+        System.currentTimeMillis() / 1000L
+    }
 
     val facets by produceState(
         initialValue = remember {
@@ -133,7 +137,9 @@ fun TorrentFilterSheetContent(
                     torrents = scopedTorrents,
                     filterState = draft,
                     crossCalculation = crossCalculation,
-                    diagnosedIssueIDs = diagnosedIssueIDs
+                    diagnosedIssueIDs = diagnosedIssueIDs,
+                    hrIndex = hrRuleIndex,
+                    nowEpochSeconds = nowEpochSeconds
                 )
             } else {
                 FilterSheetFacets()
@@ -141,14 +147,16 @@ fun TorrentFilterSheetContent(
         },
         key1 = scopedTorrents,
         key2 = draft,
-        key3 = Pair(crossCalculation, diagnosedIssueIDs)
+        key3 = Triple(crossCalculation, diagnosedIssueIDs, hrRuleIndex)
     ) {
         value = withContext(appState.computeDispatcher) {
             TorrentEngine.computeFilterFacets(
                 torrents = scopedTorrents,
                 filterState = draft,
                 crossCalculation = crossCalculation,
-                diagnosedIssueIDs = diagnosedIssueIDs
+                diagnosedIssueIDs = diagnosedIssueIDs,
+                hrIndex = hrRuleIndex,
+                nowEpochSeconds = nowEpochSeconds
             )
         }
     }
@@ -159,6 +167,22 @@ fun TorrentFilterSheetContent(
     val categoryFacets = facets.categoryFacets
     val tagFacets = facets.tagFacets
     val savePathFacets = facets.savePathFacets
+    val hasHRRules = remember(appState.settings.siteHRRules) {
+        appState.settings.siteHRRules.any { it.enabled }
+    }
+    val activeFilterCount = remember(draft, minMBText, maxMBText) {
+        var count = 0
+        if (draft.onlyTrackerIssues) count++
+        if ((minMBText.trim().toDoubleOrNull() ?: 0.0) > 0.0) count++
+        if ((maxMBText.trim().toDoubleOrNull() ?: 0.0) > 0.0) count++
+        count += draft.selectedStates.size
+        count += draft.selectedTrackers.size
+        count += draft.selectedCategories.size
+        count += draft.selectedTags.size
+        count += draft.selectedSavePaths.size
+        count += draft.numeric.activeCount
+        count
+    }
 
     Column(
         modifier = modifier
@@ -182,7 +206,7 @@ fun TorrentFilterSheetContent(
                 Text("重置")
             }
             Text(
-                text = "筛选种子",
+                text = if (activeFilterCount > 0) "筛选种子 ($activeFilterCount)" else "筛选种子",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = tokens.textPrimary,
                 textAlign = TextAlign.Center,
@@ -190,10 +214,16 @@ fun TorrentFilterSheetContent(
             )
             TextButton(
                 onClick = {
-                    val applied = draft.copy(
+                    val rawApplied = draft.copy(
                         minSizeMB = minMBText.trim().toDoubleOrNull() ?: 0.0,
                         maxSizeMB = maxMBText.trim().toDoubleOrNull() ?: 0.0
                     )
+                    val prev = appState.settings.savedFilter
+                    val applied = if (rawApplied.copy(activePresetId = prev.activePresetId) != prev) {
+                        rawApplied.copy(activePresetId = null)
+                    } else {
+                        rawApplied
+                    }
                     appState.updateSettings { it.copy(savedFilter = applied) }
                     appState.showToast(if (applied.isEmpty) "已清除筛选条件" else "已应用筛选条件")
                     onDismiss()
@@ -295,6 +325,14 @@ fun TorrentFilterSheetContent(
                     )
                 }
             }
+
+            NumericFilterEditorSection(
+                criteria = draft.numeric,
+                hasHRRules = hasHRRules,
+                onChange = { nextNumeric ->
+                    draft = draft.copy(numeric = nextNumeric, activePresetId = null)
+                }
+            )
 
             FacetSection(
                 title = "状态",

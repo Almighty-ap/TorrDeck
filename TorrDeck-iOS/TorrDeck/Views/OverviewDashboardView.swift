@@ -5,6 +5,8 @@ struct OverviewDashboardView: View {
 
     @State private var editingServer: ServerConfig? = nil
     @State private var serverToDelete: ServerConfig? = nil
+    @State private var healthSheetServer: ServerConfig? = nil
+    @State private var quickSpeedServer: ServerConfig? = nil
 
     private let metricColumns: [GridItem] = Array(
         repeating: GridItem(.flexible(), spacing: 10),
@@ -68,6 +70,63 @@ struct OverviewDashboardView: View {
         }
         .sheet(item: $editingServer) { srv in
             ServerEditorSheet(initial: srv)
+        }
+        .sheet(item: $healthSheetServer) { server in
+            ServerHealthSheet(
+                server: server,
+                connectionState: appState.connectionStates[server.id] ?? .idle,
+                transferState: appState.transferStateByServer[server.id] ?? ServerTransferState(),
+                preferences: nil,
+                isLoadingPreferences: false,
+                hideServerAddress: appState.settings.isHideAddress,
+                accentColor: appState.settings.accentColor,
+                onLoadPreferences: {
+                    await appState.fetchServerPreferences(serverId: server.id.uuidString)
+                },
+                onTestPort: {
+                    await appState.testPortConnectivity(serverId: server.id.uuidString)
+                },
+                onOpenQuickSpeed: {
+                    let target = appState.servers.first(where: { $0.id == server.id }) ?? server
+                    healthSheetServer = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        quickSpeedServer = target
+                    }
+                }
+            )
+        }
+        .sheet(item: $quickSpeedServer) { server in
+            QuickSpeedSheet(
+                server: server,
+                transferState: appState.transferStateByServer[server.id] ?? ServerTransferState(),
+                preferences: nil,
+                isLoadingPreferences: false,
+                presets: appState.settings.speedLimitPresets,
+                accentColor: appState.settings.accentColor,
+                onLoadPreferences: {
+                    await appState.fetchServerPreferences(serverId: server.id.uuidString)
+                },
+                onApplyLimits: { dl, ul in
+                    await appState.applyGlobalSpeedLimits(
+                        serverId: server.id.uuidString,
+                        downloadLimit: dl,
+                        uploadLimit: ul
+                    )
+                },
+                onToggleAltSpeed: {
+                    await appState.toggleAltSpeedLimits(serverId: server.id.uuidString)
+                },
+                onSaveSchedule: { updatedPrefs in
+                    await appState.saveSpeedSchedule(
+                        serverId: server.id.uuidString,
+                        preferences: updatedPrefs
+                    )
+                },
+                onUpdatePresets: { updatedPresets in
+                    appState.updateSpeedLimitPresets(updatedPresets)
+                }
+            )
         }
         .alert("确认删除该服务器？", isPresented: Binding(
             get: { serverToDelete != nil },
@@ -198,6 +257,8 @@ struct OverviewDashboardView: View {
         let torrentCount = counts.total
         let activeCount = counts.activeTransfer
         let errCount = counts.errored
+        let health = effectiveHealthStatus(connectionState: conn, transferState: stats)
+        let serverID = server.id
 
         return GlassContentCard(cornerRadius: 22) {
             VStack(alignment: .leading, spacing: 10) {
@@ -299,6 +360,23 @@ struct OverviewDashboardView: View {
                 }
                 .buttonStyle(.plain)
 
+                Divider().opacity(0.22)
+
+                HStack(spacing: 8) {
+                    ServerHealthStatusPill(
+                        connectionStatus: health.connectionStatus,
+                        portOpen: health.portOpen,
+                        onTap: {
+                            healthSheetServer = appState.servers.first(where: { $0.id == serverID }) ?? server
+                        }
+                    )
+                    .equatable()
+
+                    Spacer(minLength: 4)
+
+                    quickSpeedPillButton(for: server, stats: stats)
+                }
+
                 if case .error(let msg) = conn {
                     Divider().opacity(0.25)
                     HStack(spacing: 8) {
@@ -325,6 +403,18 @@ struct OverviewDashboardView: View {
                 editingServer = server
             } label: {
                 Label("编辑服务器", systemImage: "pencil")
+            }
+
+            Button {
+                quickSpeedServer = server
+            } label: {
+                Label("快捷限速与定时计划", systemImage: "speedometer")
+            }
+
+            Button {
+                healthSheetServer = server
+            } label: {
+                Label("连接健康与网络", systemImage: "network.badge.shield.half.filled")
             }
 
             Button {
@@ -376,6 +466,67 @@ struct OverviewDashboardView: View {
                 Label("删除服务器", systemImage: "trash")
             }
         }
+    }
+
+    private func effectiveHealthStatus(
+        connectionState: ServerConnectionState,
+        transferState: ServerTransferState
+    ) -> (connectionStatus: String, portOpen: Bool?) {
+        switch connectionState {
+        case .connected:
+            return (transferState.connectionStatus, transferState.portOpen)
+        case .error:
+            return ("disconnected", nil)
+        case .idle, .connecting:
+            return ("unknown", nil)
+        }
+    }
+
+    private func quickSpeedPillButton(for server: ServerConfig, stats: ServerTransferState) -> some View {
+        let isAlt = stats.useAltSpeedLimits
+        let isLimited = stats.dlRateLimit > 0 || stats.upRateLimit > 0
+        let tint: Color = isAlt ? .orange : (isLimited ? appState.settings.accentColor : .secondary)
+        let icon: String = isAlt ? "tortoise.fill" : (isLimited ? "gauge.with.dots.needle.67percent" : "speedometer")
+        let label: String = {
+            if isAlt { return "龟速模式" }
+            if isLimited {
+                var parts: [String] = []
+                if stats.dlRateLimit > 0 { parts.append("↓\(compactLimitRate(stats.dlRateLimit))") }
+                if stats.upRateLimit > 0 { parts.append("↑\(compactLimitRate(stats.upRateLimit))") }
+                return parts.joined(separator: " ")
+            }
+            return "快捷限速"
+        }()
+
+        return Button {
+            quickSpeedServer = server
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                Text(label)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(tint.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("快捷限速：\(label)")
+    }
+
+    private func compactLimitRate(_ bytesPerSec: Int64) -> String {
+        let mb = Double(bytesPerSec) / 1_048_576.0
+        if mb >= 1.0 {
+            if abs(mb - mb.rounded()) < 0.05 {
+                return "\(Int(mb.rounded()))M"
+            }
+            return String(format: "%.1fM", mb)
+        }
+        let kb = max(1.0, (Double(bytesPerSec) / 1024.0).rounded())
+        return "\(Int(kb))K"
     }
 
     private func connectionBadge(_ state: ServerConnectionState) -> some View {

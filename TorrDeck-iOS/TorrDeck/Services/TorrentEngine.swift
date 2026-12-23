@@ -298,7 +298,10 @@ enum TorrentEngine {
         searchText: String,
         statusTab: StatusTabKey,
         filterState: TorrentFilterState,
-        diagnosedIssueIDs: Set<String> = []
+        diagnosedIssueIDs: Set<String> = [],
+        hrIndex: HRGuardEngine.HRRuleIndex = .empty,
+        nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
+        isTransmission: Bool = false
     ) -> [TorrentItem] {
         guard !torrents.isEmpty else { return [] }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -317,6 +320,7 @@ enum TorrentEngine {
         let hasSavePaths = !selectedSavePaths.isEmpty
         let hasMinSize = filterState.minSizeMB > 0
         let hasMaxSize = filterState.maxSizeMB > 0
+        let hasNumeric = !filterState.numeric.isEmpty
 
         // Fast path: no status tab, no search query, and no active filters -> return original array CoW
         if statusTab == .all &&
@@ -328,7 +332,8 @@ enum TorrentEngine {
             !hasTags &&
             !hasSavePaths &&
             !hasMinSize &&
-            !hasMaxSize {
+            !hasMaxSize &&
+            !hasNumeric {
             return torrents
         }
 
@@ -373,6 +378,18 @@ enum TorrentEngine {
                     continue
                 }
                 if hasMaxSize && sizeMB > filterState.maxSizeMB {
+                    continue
+                }
+            }
+            if hasNumeric {
+                let effectiveIsTransmission = isTransmission || torrent.serverType == .transmission
+                if !SavedViewEngine.matchesNumericCriteria(
+                    torrent: torrent,
+                    criteria: filterState.numeric,
+                    hrIndex: hrIndex,
+                    nowEpochSeconds: nowEpochSeconds,
+                    isTransmission: effectiveIsTransmission
+                ) {
                     continue
                 }
             }
@@ -446,7 +463,10 @@ enum TorrentEngine {
         allTorrents: [TorrentItem],
         filterState: TorrentFilterState,
         crossCalculation: Bool,
-        diagnosedIssueIDs: Set<String> = []
+        diagnosedIssueIDs: Set<String> = [],
+        hrIndex: HRGuardEngine.HRRuleIndex = .empty,
+        nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
+        isTransmission: Bool = false
     ) -> ComputedFilterFacets {
         guard !allTorrents.isEmpty else { return ComputedFilterFacets() }
 
@@ -475,6 +495,7 @@ enum TorrentEngine {
         let hasSavePaths = !selectedSavePaths.isEmpty
         let hasMinSize = filterState.minSizeMB > 0
         let hasMaxSize = filterState.maxSizeMB > 0
+        let hasNumeric = !filterState.numeric.isEmpty
 
         var issueMatchCount = 0
 
@@ -504,6 +525,18 @@ enum TorrentEngine {
                     let sizeMB = Double(t.size) / (1024.0 * 1024.0)
                     if hasMinSize && sizeMB < filterState.minSizeMB { continue }
                     if hasMaxSize && sizeMB > filterState.maxSizeMB { continue }
+                }
+                if hasNumeric {
+                    let effectiveIsTransmission = isTransmission || t.serverType == .transmission
+                    if !SavedViewEngine.matchesNumericCriteria(
+                        torrent: t,
+                        criteria: filterState.numeric,
+                        hrIndex: hrIndex,
+                        nowEpochSeconds: nowEpochSeconds,
+                        isTransmission: effectiveIsTransmission
+                    ) {
+                        continue
+                    }
                 }
 
                 let okState = !hasStates || selectedStates.contains(t.state)
@@ -581,7 +614,10 @@ enum TorrentEngine {
         excluding facet: FacetKind,
         filterState: TorrentFilterState,
         crossCalculation: Bool,
-        diagnosedIssueIDs: Set<String> = []
+        diagnosedIssueIDs: Set<String> = [],
+        hrIndex: HRGuardEngine.HRRuleIndex = .empty,
+        nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
+        isTransmission: Bool = false
     ) -> [TorrentItem] {
         guard crossCalculation else { return allTorrents }
         var partial = filterState
@@ -597,7 +633,10 @@ enum TorrentEngine {
             searchText: "",
             statusTab: .all,
             filterState: partial,
-            diagnosedIssueIDs: diagnosedIssueIDs
+            diagnosedIssueIDs: diagnosedIssueIDs,
+            hrIndex: hrIndex,
+            nowEpochSeconds: nowEpochSeconds,
+            isTransmission: isTransmission
         )
     }
 

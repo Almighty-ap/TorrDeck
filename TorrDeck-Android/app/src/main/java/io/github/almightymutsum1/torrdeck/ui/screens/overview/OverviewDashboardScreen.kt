@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,13 +75,16 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.almightymutsum1.torrdeck.R
+import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerConnectionState
 import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
+import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
 import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
+import io.github.almightymutsum1.torrdeck.ui.screens.tools.QuickSpeedSheet
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassIconButton
 import io.github.almightymutsum1.torrdeck.ui.theme.LiquidGlassSurface
@@ -89,6 +93,7 @@ import io.github.almightymutsum1.torrdeck.ui.theme.withTabularDigits
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.RootDestination
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.ServerTorrentCounts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -189,6 +194,69 @@ fun OverviewDashboardScreen(
     var isRefreshing by remember { mutableStateOf(false) }
     var serverToDelete by remember { mutableStateOf<ServerConfig?>(null) }
     var editingServer by remember { mutableStateOf<ServerConfig?>(null) }
+    var healthSheetServer by remember { mutableStateOf<ServerConfig?>(null) }
+    var healthPrefs by remember { mutableStateOf<ServerPreferences?>(null) }
+    var isLoadingHealthPrefs by remember { mutableStateOf(false) }
+    var isTestingPort by remember { mutableStateOf(false) }
+    var lastPortTestResult by remember { mutableStateOf<Boolean?>(null) }
+    var portTestError by remember { mutableStateOf<String?>(null) }
+    var quickSpeedServer by remember { mutableStateOf<ServerConfig?>(null) }
+    var quickSpeedPrefs by remember { mutableStateOf<ServerPreferences?>(null) }
+    var isLoadingQuickSpeedPrefs by remember { mutableStateOf(false) }
+
+    LaunchedEffect(healthSheetServer?.id) {
+        val srv = healthSheetServer
+        lastPortTestResult = null
+        portTestError = null
+        if (srv == null) {
+            healthPrefs = null
+            isLoadingHealthPrefs = false
+            return@LaunchedEffect
+        }
+        val cli = appState.client(srv.id)
+        if (cli == null) {
+            healthPrefs = null
+            isLoadingHealthPrefs = false
+            return@LaunchedEffect
+        }
+        isLoadingHealthPrefs = true
+        try {
+            healthPrefs = cli.fetchPreferences()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.shared.error("ServerHealth[${srv.name}]", "获取服务器设置失败: ${e.message ?: "未知错误"}")
+            healthPrefs = null
+        } finally {
+            isLoadingHealthPrefs = false
+        }
+    }
+
+    LaunchedEffect(quickSpeedServer?.id) {
+        val srv = quickSpeedServer
+        if (srv == null) {
+            quickSpeedPrefs = null
+            isLoadingQuickSpeedPrefs = false
+            return@LaunchedEffect
+        }
+        val cli = appState.client(srv.id)
+        if (cli == null) {
+            quickSpeedPrefs = null
+            isLoadingQuickSpeedPrefs = false
+            return@LaunchedEffect
+        }
+        isLoadingQuickSpeedPrefs = true
+        try {
+            quickSpeedPrefs = cli.fetchPreferences()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.shared.error("QuickSpeed[${srv.name}]", "获取服务器设置失败: ${e.message ?: "未知错误"}")
+            quickSpeedPrefs = null
+        } finally {
+            isLoadingQuickSpeedPrefs = false
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -265,6 +333,8 @@ fun OverviewDashboardScreen(
                             serverIndex = index,
                             totalServers = appState.servers.size,
                             onOpenTorrents = { appState.openServerTorrents(srv) },
+                            onOpenHealth = { healthSheetServer = srv },
+                            onOpenQuickSpeed = { quickSpeedServer = srv },
                             onOpenSettings = {
                                 appState.openServerSettings(forServer = srv)
                             },
@@ -314,6 +384,81 @@ fun OverviewDashboardScreen(
                 appState.saveServer(updated)
                 editingServer = null
             }
+        )
+    }
+
+    healthSheetServer?.let { srv ->
+        val rawStats = appState.transferStateByServer[srv.id] ?: ServerTransferState()
+        val conn = appState.connectionStates[srv.id]
+        val effectiveStats = if (conn is ServerConnectionState.Error && rawStats.connectionStatus.isBlank()) {
+            rawStats.copy(connectionStatus = "disconnected")
+        } else {
+            rawStats
+        }
+        ServerHealthSheet(
+            serverName = srv.name,
+            serverType = srv.type,
+            transferState = effectiveStats,
+            preferences = healthPrefs,
+            hideServerAddress = appState.settings.isHideAddress,
+            isTestingPort = isTestingPort,
+            lastPortTestResult = lastPortTestResult,
+            portTestError = portTestError,
+            isLoadingPreferences = isLoadingHealthPrefs,
+            onTestPort = {
+                if (!isTestingPort) {
+                    scope.launch {
+                        isTestingPort = true
+                        portTestError = null
+                        try {
+                            val open = appState.testPortConnectivity(srv.id)
+                            if (open != null) {
+                                lastPortTestResult = open
+                            } else {
+                                lastPortTestResult = null
+                                portTestError = "端口检测失败，请检查服务器连接或稍后重试"
+                            }
+                        } finally {
+                            isTestingPort = false
+                        }
+                    }
+                }
+            },
+            onOpenQuickSpeed = {
+                val target = srv
+                healthSheetServer = null
+                quickSpeedServer = target
+            },
+            onDismiss = { healthSheetServer = null }
+        )
+    }
+
+    quickSpeedServer?.let { srv ->
+        val stats = appState.transferStateByServer[srv.id] ?: ServerTransferState()
+        QuickSpeedSheet(
+            serverName = srv.name,
+            serverType = srv.type,
+            transferState = stats,
+            preferences = quickSpeedPrefs,
+            presets = appState.settings.speedLimitPresets,
+            isLoadingPreferences = isLoadingQuickSpeedPrefs,
+            onApplyLimits = { dl, ul ->
+                appState.applyGlobalSpeedLimits(srv.id, dl, ul)
+            },
+            onToggleAltSpeed = { enabled ->
+                val currentAlt = appState.transferStateByServer[srv.id]?.useAltSpeedLimits == true
+                if (enabled != currentAlt) {
+                    scope.launch { appState.toggleAltSpeedLimits(srv) }
+                }
+            },
+            onSaveSchedule = { updated ->
+                quickSpeedPrefs = updated
+                appState.saveSpeedSchedule(srv.id, updated)
+            },
+            onUpdatePresets = { presets ->
+                appState.updateSpeedLimitPresets(presets)
+            },
+            onDismiss = { quickSpeedServer = null }
         )
     }
 }
@@ -656,6 +801,8 @@ private fun ServerOverviewCard(
     serverIndex: Int,
     totalServers: Int,
     onOpenTorrents: () -> Unit,
+    onOpenHealth: () -> Unit,
+    onOpenQuickSpeed: () -> Unit,
     onOpenSettings: () -> Unit,
     onEdit: () -> Unit,
     onRefresh: () -> Unit,
@@ -798,6 +945,26 @@ private fun ServerOverviewCard(
                                 }
                             )
                             DropdownMenuItem(
+                                text = { Text("快捷限速与定时计划") },
+                                leadingIcon = {
+                                    Icon(TorrDeckIcons.Timer, contentDescription = null)
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onOpenQuickSpeed()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("节点健康与端口检测") },
+                                leadingIcon = {
+                                    Icon(TorrDeckIcons.Router, contentDescription = null)
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onOpenHealth()
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("服务器设置") },
                                 leadingIcon = {
                                     Icon(TorrDeckIcons.Tune, contentDescription = null)
@@ -897,6 +1064,47 @@ private fun ServerOverviewCard(
                         )
                     }
 
+                    val hasLimitActive = stats.useAltSpeedLimits || stats.dlRateLimit > 0L || stats.upRateLimit > 0L
+                    val speedActionTint = when {
+                        stats.useAltSpeedLimits -> tokens.orange
+                        hasLimitActive -> tokens.accent
+                        else -> tokens.textSecondary
+                    }
+                    val speedActionLabel = when {
+                        stats.useAltSpeedLimits -> "龟速中"
+                        hasLimitActive -> "限速中"
+                        else -> "快捷限速"
+                    }
+                    LiquidGlassSurface(
+                        shape = CircleShape,
+                        tint = if (hasLimitActive) speedActionTint.copy(alpha = 0.16f) else null,
+                        modifier = Modifier
+                            .clickable(onClick = onOpenQuickSpeed)
+                            .testTag("overview_server_quick_speed_${server.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (stats.useAltSpeedLimits) TortoiseIcon else TorrDeckIcons.Speed,
+                                contentDescription = "快捷限速",
+                                tint = speedActionTint,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = speedActionLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = speedActionTint,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
                     Column(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -978,13 +1186,15 @@ private fun ServerOverviewCard(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "累计分享率: ${formatRatio(stats.alltimeUl, stats.alltimeDl)}",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp).withTabularDigits(),
-                        color = tokens.textSecondary
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (errCount > 0) {
                         Text(
@@ -993,10 +1203,23 @@ private fun ServerOverviewCard(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             ).withTabularDigits(),
-                            color = tokens.red
+                            color = tokens.red,
+                            maxLines = 1
                         )
                     }
                     Spacer(modifier = Modifier.weight(1f))
+                    val effectiveConnectionStatus = if (conn is ServerConnectionState.Error) {
+                        "disconnected"
+                    } else {
+                        stats.connectionStatus
+                    }
+                    Box(modifier = Modifier.testTag("overview_server_health_${server.id}")) {
+                        ServerHealthStatusPill(
+                            connectionStatus = effectiveConnectionStatus,
+                            portOpen = stats.portOpen,
+                            onClick = onOpenHealth
+                        )
+                    }
                 }
             }
 

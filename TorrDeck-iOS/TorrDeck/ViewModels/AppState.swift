@@ -43,6 +43,7 @@ enum DataRoute: Hashable, Sendable {
 
 enum ToolsRoute: Hashable, Sendable {
     case trackerDiagnostics
+    case hrGuard
     case qbLogs
     case appLogs
     case servers
@@ -154,6 +155,14 @@ struct AppNavigationState: Equatable, Sendable {
         }
     }
 
+    mutating func openHRGuard() {
+        selectedTab = .tools
+        searchPath.removeAll()
+        if toolsPath != [.hrGuard] {
+            toolsPath = [.hrGuard]
+        }
+    }
+
     mutating func openServersManagement() {
         switch selectedTab {
         case .data:
@@ -229,12 +238,32 @@ final class AppState {
     nonisolated static let defaultSearchDebounceDuration: Duration = .milliseconds(100)
 
     var servers: [ServerConfig] = []
+    private(set) var hrRuleIndex: HRGuardEngine.HRRuleIndex = .empty
     var settings: GlobalSettings = GlobalSettings() {
         didSet {
+            let hrRulesChanged = oldValue.siteHRRules != settings.siteHRRules
+            if hrRulesChanged {
+                hrRuleIndex = HRGuardEngine.buildIndex(rules: settings.siteHRRules)
+            }
             guard isInitialized else { return }
+
+            if !isApplyingFilterPreset,
+               let activeId = settings.savedFilter.activePresetId,
+               activeId == oldValue.savedFilter.activePresetId {
+                var prevCriteria = oldValue.savedFilter
+                prevCriteria.activePresetId = nil
+                var nextCriteria = settings.savedFilter
+                nextCriteria.activePresetId = nil
+                if prevCriteria != nextCriteria {
+                    settings.savedFilter.activePresetId = nil
+                    return
+                }
+            }
+
             if oldValue.savedFilter != settings.savedFilter ||
                oldValue.sortField != settings.sortField ||
-               oldValue.sortDescending != settings.sortDescending {
+               oldValue.sortDescending != settings.sortDescending ||
+               (hrRulesChanged && settings.savedFilter.numeric.hrFilterMode != .all) {
                 scheduleFilterSort(isSearchChange: false)
             }
         }
@@ -255,7 +284,12 @@ final class AppState {
     var selectedStatusTab: StatusTabKey = .all {
         didSet {
             guard oldValue != selectedStatusTab, isInitialized else { return }
-            scheduleFilterSort(isSearchChange: false)
+            if !isApplyingFilterPreset, settings.savedFilter.activePresetId != nil {
+                settings.savedFilter.activePresetId = nil
+                saveSettings()
+            } else {
+                scheduleFilterSort(isSearchChange: false)
+            }
         }
     }
     var searchText: String = "" {
@@ -327,6 +361,7 @@ final class AppState {
 
     @ObservationIgnored private var isInitialized: Bool = false
     @ObservationIgnored private var isInstallingServerTorrents: Bool = false
+    @ObservationIgnored var isApplyingFilterPreset: Bool = false
     @ObservationIgnored private var loggedColdStartCacheHit: Bool = false
     @ObservationIgnored private var loggedColdStartNetworkFirstSync: Bool = false
 
@@ -476,6 +511,7 @@ final class AppState {
 
         self.servers = PersistenceService.loadServers(defaults: defaults, credentialStore: credentialStore)
         self.settings = PersistenceService.loadGlobalSettings(defaults: defaults)
+        self.hrRuleIndex = HRGuardEngine.buildIndex(rules: self.settings.siteHRRules)
         self.speedHistoryByServer = {
             let loaded = PersistenceService.loadSpeedHistory(defaults: defaults)
             let now = Date(timeIntervalSince1970: Double(nowEpochMsProvider()) / 1000.0)
@@ -701,6 +737,13 @@ final class AppState {
         let sortField = settings.sortField
         let sortDescending = settings.sortDescending
         let diagnosedIDs = diagnosedIssueIDs
+        let hrIndexSnap = hrRuleIndex
+        let nowEpochSec = nowEpochMsProvider() / 1000
+        let isSelectedTransmission: Bool = if let selectedID {
+            servers.first(where: { $0.id == selectedID })?.type == .transmission
+        } else {
+            false
+        }
         let debounce = searchDebounceDuration
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldDebounce = isSearchChange && debounce > .zero && !trimmedQuery.isEmpty
@@ -755,7 +798,10 @@ final class AppState {
                     searchText: query,
                     statusTab: statusTab,
                     filterState: filterState,
-                    diagnosedIssueIDs: diagnosedIDs
+                    diagnosedIssueIDs: diagnosedIDs,
+                    hrIndex: hrIndexSnap,
+                    nowEpochSeconds: nowEpochSec,
+                    isTransmission: isSelectedTransmission
                 )
                 let sortedResult = TorrentEngine.sort(filtered, by: sortField, descending: sortDescending)
                 return (input.count, sortedResult)
@@ -1428,6 +1474,9 @@ final class AppState {
                 let sortFieldSnap = settings.sortField
                 let sortDescSnap = settings.sortDescending
                 let diagnosedSnap = diagnosedIssueIDs
+                let hrIndexSnap = hrRuleIndex
+                let nowEpochSec = nowEpochMsProvider() / 1000
+                let isServerTransmission = server.type == .transmission
 
                 let (meta, precomputedFiltered) = await Task.detached(priority: .userInitiated) { () -> (ServerTorrentMeta, [TorrentItem]?) in
                     let computedMeta = Self.computeServerTorrentMeta(incomingTorrents)
@@ -1442,7 +1491,10 @@ final class AppState {
                         searchText: "",
                         statusTab: statusTabSnap,
                         filterState: filterSnap,
-                        diagnosedIssueIDs: diagnosedSnap
+                        diagnosedIssueIDs: diagnosedSnap,
+                        hrIndex: hrIndexSnap,
+                        nowEpochSeconds: nowEpochSec,
+                        isTransmission: isServerTransmission
                     )
                     let sorted = TorrentEngine.sort(filtered, by: sortFieldSnap, descending: sortDescSnap)
                     return (computedMeta, sorted)

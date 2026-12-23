@@ -825,8 +825,14 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertTrue(first.fullUpdate)
         XCTAssertEqual(first.torrents.count, 2)
         let fields = (torrentGetArgsHistory.first?["fields"] as? [String]) ?? []
-        XCTAssertFalse(fields.contains("comment"))
-        XCTAssertFalse(fields.contains("magnetLink"))
+        XCTAssertTrue(fields.contains("comment"))
+        XCTAssertTrue(fields.contains("magnetLink"))
+        XCTAssertTrue(fields.contains("sequentialDownload"))
+        XCTAssertTrue(fields.contains("isPrivate"))
+        XCTAssertFalse(fields.contains("peers"))
+        XCTAssertFalse(fields.contains("files"))
+        XCTAssertFalse(fields.contains("fileStats"))
+        XCTAssertFalse(fields.contains("trackerStats"))
         XCTAssertNil(torrentGetArgsHistory.first?["ids"])
 
         let second = try await client.syncMaindata(reset: false)
@@ -1519,5 +1525,399 @@ final class ProtocolClientTests: XCTestCase {
         let afterFailure = try await client.syncMaindata(reset: false)
         XCTAssertEqual(afterFailure.torrents.count, 2)
         XCTAssertEqual(Set(afterFailure.torrents.map(\.hash)), Set(["h1", "h2"]))
+    }
+
+    func testPTWorkflowModelsCodableRoundTripAndLegacyGlobalSettingsDecode() throws {
+        // 1. Legacy GlobalSettings JSON missing all Phase-2 keys must decode cleanly with defaults
+        let legacyGlobalJSON = #"{"pollingIntervalSeconds":5.0,"enablePeerGeoLookup":false}"#
+        let decodedSettings = try JSONDecoder().decode(GlobalSettings.self, from: Data(legacyGlobalJSON.utf8))
+        XCTAssertEqual(decodedSettings.pollingIntervalSeconds, 5.0, accuracy: 0.001)
+        XCTAssertFalse(decodedSettings.enablePeerGeoLookup)
+        XCTAssertTrue(decodedSettings.savedFilterPresets.isEmpty)
+        XCTAssertEqual(decodedSettings.speedLimitPresets, SpeedLimitPreset.defaultPresets)
+        XCTAssertEqual(decodedSettings.speedLimitPresets.count, 4)
+        XCTAssertEqual(decodedSettings.speedLimitPresets.map(\.id), ["preset_unlimited", "preset_light", "preset_seed_cap", "preset_eco"])
+        XCTAssertTrue(decodedSettings.addTorrentPresets.isEmpty)
+        XCTAssertTrue(decodedSettings.siteHRRules.isEmpty)
+        XCTAssertTrue(decodedSettings.showHRBadgesInList)
+        XCTAssertTrue(decodedSettings.showSavedViewBar)
+
+        // 2. Legacy TorrentFilterState JSON missing numeric & activePresetId
+        let legacyFilterJSON = #"{"onlyTrackerIssues":false}"#
+        let decodedFilter = try JSONDecoder().decode(TorrentFilterState.self, from: Data(legacyFilterJSON.utf8))
+        XCTAssertTrue(decodedFilter.numeric.isEmpty)
+        XCTAssertEqual(decodedFilter.numeric.activeCount, 0)
+        XCTAssertNil(decodedFilter.activePresetId)
+        XCTAssertTrue(decodedFilter.isEmpty)
+
+        // 3. NumericFilterCriteria activeCount & isEmpty (including maxSeeders = 0)
+        let numeric = NumericFilterCriteria(minRatio: 0.5, maxSeeders: 0, hrFilterMode: .atRisk)
+        XCTAssertEqual(numeric.activeCount, 3)
+        XCTAssertFalse(numeric.isEmpty)
+        let filterWithNumeric = TorrentFilterState(numeric: numeric, activePresetId: "builtin_hr_risk")
+        XCTAssertFalse(filterWithNumeric.isEmpty)
+
+        // 4. Cross-platform JSON interop: exact keys & partial payload defaults
+        let preset = SavedFilterPreset(
+            id: "view_1",
+            name: "高危保种",
+            statusKey: "seeding",
+            trackerDomain: "pt.example.org",
+            sortField: "ratio",
+            sortAscending: true,
+            maxRatio: 1.0,
+            minSizeBytes: 53_687_091_200,
+            inactiveDaysMin: 30,
+            maxSeeders: 3,
+            hrFilterMode: .atRisk
+        )
+        let encodedPreset = try JSONEncoder().encode(preset)
+        let presetDict = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedPreset) as? [String: Any])
+        XCTAssertEqual(presetDict["id"] as? String, "view_1")
+        XCTAssertEqual(presetDict["hrFilterMode"] as? String, "atRisk")
+        XCTAssertEqual(presetDict["inactiveDaysMin"] as? Int, 30)
+        let roundTrippedPreset = try JSONDecoder().decode(SavedFilterPreset.self, from: encodedPreset)
+        XCTAssertEqual(roundTrippedPreset, preset)
+        XCTAssertEqual(roundTrippedPreset.toNumericCriteria().hrFilterMode, .atRisk)
+        XCTAssertEqual(roundTrippedPreset.toNumericCriteria().maxSeeders, 3)
+
+        let partialRuleJSON = #"{"id":"r1","trackerDomain":"*","displayName":"默认规则","minSeedingHours":72,"minRatio":1.0}"#
+        let decodedRule = try JSONDecoder().decode(SiteHRRule.self, from: Data(partialRuleJSON.utf8))
+        XCTAssertEqual(decodedRule.satisfyMode, .any)
+        XCTAssertTrue(decodedRule.enabled)
+
+        let partialAddPresetJSON = #"{"id":"a1","name":"4K电影","savePath":"/data/movies"}"#
+        let decodedAddPreset = try JSONDecoder().decode(AddTorrentPreset.self, from: Data(partialAddPresetJSON.utf8))
+        XCTAssertEqual(decodedAddPreset.savePath, "/data/movies")
+        XCTAssertEqual(decodedAddPreset.tags, [])
+        XCTAssertFalse(decodedAddPreset.paused)
+        XCTAssertNil(decodedAddPreset.autoTmm)
+        XCTAssertNil(decodedAddPreset.serverId)
+    }
+
+    func testQBittorrentGlobalSpeedLimitsPortConnectivityHealthAndSchedulerPreferences() async throws {
+        // 1. Bidirectional scheduler_days <-> bitmask mapping
+        let expectedMap: [(Int, Int)] = [
+            (0, 127), (1, 62), (2, 65),
+            (3, 2), (4, 4), (5, 8), (6, 16), (7, 32), (8, 64), (9, 1)
+        ]
+        for (qbDays, mask) in expectedMap {
+            XCTAssertEqual(QBittorrentClient.qbSchedulerDaysToMask(qbDays), mask)
+            XCTAssertEqual(QBittorrentClient.maskToQbSchedulerDays(mask), qbDays)
+        }
+        XCTAssertEqual(QBittorrentClient.maskToQbSchedulerDays(6), 0) // non-standard multi-day falls back to every day
+
+        struct QBProtoState: Sendable {
+            var dlLimitPosted: String? = nil
+            var ulLimitPosted: String? = nil
+            var connectionStatus = "connected"
+            var altModeResponse = "1"
+            var setPrefsJson: String? = nil
+        }
+        let state = OSAllocatedUnfairLock(initialState: QBProtoState())
+        let server = ServerConfig(name: "QBProto", url: "http://localhost:8080", username: "admin", password: "secret", type: .qbittorrent)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            let bodyStr = String(data: Self.readRequestBody(req), encoding: .utf8) ?? ""
+            switch url.path {
+            case "/api/v2/auth/login":
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": "SID=qb-proto; path=/"])!
+                return (resp, Data("Ok.".utf8))
+            case "/api/v2/app/version":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("v5.1.0".utf8))
+            case "/api/v2/app/webapiVersion":
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("2.11.4".utf8))
+            case "/api/v2/sync/maindata":
+                let isFirst = url.query?.contains("rid=0") == true
+                let payload: String
+                if isFirst {
+                    payload = #"""
+                    {
+                      "rid": 1,
+                      "full_update": true,
+                      "torrents": {
+                        "h1": {"name": "PrivatePT", "size": 1000, "state": "uploading", "added_on": 1700000000, "private": true},
+                        "h2": {"name": "PublicBT", "size": 2000, "state": "downloading", "added_on": 1700000001, "private": false}
+                      },
+                      "server_state": {
+                        "dl_info_speed": 1024,
+                        "up_info_speed": 2048,
+                        "connection_status": "connected",
+                        "dht_nodes": 312,
+                        "total_peer_connections": 48,
+                        "queued_io_jobs": 3,
+                        "read_cache_hits": "94.5",
+                        "last_external_address_v4": "203.0.113.10"
+                      }
+                    }
+                    """#
+                } else {
+                    payload = #"""
+                    {
+                      "rid": 2,
+                      "full_update": false,
+                      "torrents": {
+                        "h2": {"private": true}
+                      },
+                      "server_state": {
+                        "connection_status": "firewalled",
+                        "read_cache_hits": 88.25
+                      }
+                    }
+                    """#
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            case "/api/v2/transfer/setDownloadLimit":
+                state.withLock { $0.dlLimitPosted = bodyStr }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            case "/api/v2/transfer/setUploadLimit":
+                state.withLock { $0.ulLimitPosted = bodyStr }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            case "/api/v2/transfer/info":
+                let status = state.withLock { $0.connectionStatus }
+                let json = "{\"connection_status\":\"\(status)\",\"dl_info_speed\":0,\"up_info_speed\":0}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            case "/api/v2/transfer/speedLimitsMode":
+                let mode = state.withLock { $0.altModeResponse }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(mode.utf8))
+            case "/api/v2/app/preferences":
+                let json = #"""
+                {
+                  "dl_limit": 10485760,
+                  "up_limit": 5242880,
+                  "alt_dl_limit": 2097152,
+                  "alt_up_limit": 1048576,
+                  "scheduler_enabled": true,
+                  "schedule_from_hour": 9,
+                  "schedule_from_min": 30,
+                  "schedule_to_hour": 23,
+                  "schedule_to_min": 15,
+                  "scheduler_days": 1,
+                  "listen_port": 51413,
+                  "upnp": true
+                }
+                """#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            case "/api/v2/app/setPreferences":
+                state.withLock { $0.setPrefsJson = bodyStr }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = QBittorrentClient(server: server, session: session)
+
+        // 2. Maindata full + delta health fields & isPrivate
+        let first = try await client.syncMaindata(reset: true)
+        let h1 = try XCTUnwrap(first.torrents.first(where: { $0.hash == "h1" }))
+        let h2 = try XCTUnwrap(first.torrents.first(where: { $0.hash == "h2" }))
+        XCTAssertEqual(h1.isPrivate, true)
+        XCTAssertEqual(h2.isPrivate, false)
+        XCTAssertEqual(first.transferState.dhtNodes, 312)
+        XCTAssertEqual(first.transferState.totalPeerConnections, 48)
+        XCTAssertEqual(first.transferState.queuedIoJobs, 3)
+        XCTAssertEqual(first.transferState.readCacheHits, 94.5, accuracy: 0.001)
+        XCTAssertEqual(first.transferState.lastExternalAddressV4, "203.0.113.10")
+        XCTAssertEqual(first.transferState.portOpen, true)
+
+        let delta = try await client.syncMaindata(reset: false)
+        let h2Updated = try XCTUnwrap(delta.torrents.first(where: { $0.hash == "h2" }))
+        XCTAssertEqual(h2Updated.isPrivate, true)
+        XCTAssertEqual(delta.transferState.connectionStatus, "firewalled")
+        XCTAssertEqual(delta.transferState.portOpen, false)
+        XCTAssertEqual(delta.transferState.readCacheHits, 88.25, accuracy: 0.001)
+
+        // 3. Global speed limits
+        try await client.setGlobalSpeedLimits(downloadLimit: 10_485_760, uploadLimit: 0)
+        let snap1 = state.withLock { $0 }
+        XCTAssertEqual(snap1.dlLimitPosted, "limit=10485760")
+        XCTAssertEqual(snap1.ulLimitPosted, "limit=0")
+
+        // 4. Port connectivity
+        let openTrue = try await client.testPortConnectivity()
+        XCTAssertTrue(openTrue)
+        state.withLock { $0.connectionStatus = "firewalled" }
+        let openFalse = try await client.testPortConnectivity()
+        XCTAssertFalse(openFalse)
+
+        // 5. Preferences fetch + update (altSpeedEnabled fix + scheduler + port/UPnP)
+        var prefs = try await client.fetchPreferences()
+        XCTAssertTrue(prefs.altSpeedEnabled)
+        XCTAssertTrue(prefs.schedulerEnabled)
+        XCTAssertEqual(prefs.scheduleFromHour, 9)
+        XCTAssertEqual(prefs.scheduleFromMinute, 30)
+        XCTAssertEqual(prefs.scheduleToHour, 23)
+        XCTAssertEqual(prefs.scheduleToMinute, 15)
+        XCTAssertEqual(prefs.scheduleDaysMask, 62)
+        XCTAssertEqual(prefs.listenPort, 51413)
+        XCTAssertTrue(prefs.upnpEnabled)
+
+        prefs.scheduleDaysMask = 65
+        prefs.listenPort = 61234
+        prefs.upnpEnabled = false
+        try await client.updatePreferences(prefs)
+        let postedForm = try XCTUnwrap(state.withLock { $0.setPrefsJson })
+        let decodedJsonStr = try XCTUnwrap(postedForm.split(separator: "=", maxSplits: 1).last.map(String.init)?.removingPercentEncoding)
+        let postedDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(decodedJsonStr.utf8)) as? [String: Any])
+        XCTAssertEqual(postedDict["scheduler_enabled"] as? Bool, true)
+        XCTAssertEqual(postedDict["schedule_from_hour"] as? Int, 9)
+        XCTAssertEqual(postedDict["schedule_from_min"] as? Int, 30)
+        XCTAssertEqual(postedDict["scheduler_to_hour"] as? Int, 23)
+        XCTAssertEqual(postedDict["scheduler_to_min"] as? Int, 15)
+        XCTAssertEqual(postedDict["scheduler_days"] as? Int, 2)
+        XCTAssertEqual(postedDict["listen_port"] as? Int, 61234)
+        XCTAssertEqual(postedDict["upnp"] as? Bool, false)
+    }
+
+    func testTransmissionGlobalSpeedLimitsPortTestSchedulerAndBugFixes() async throws {
+        struct TRProtoState: Sendable {
+            var lastSessionSetJson: Data? = nil
+            var portIsOpen = true
+            var portTestCalls = 0
+        }
+        let state = OSAllocatedUnfairLock(initialState: TRProtoState())
+        let server = ServerConfig(name: "TRProto", url: "http://localhost:9091", username: "u", password: "p", type: .transmission)
+
+        let (session, token) = IsolatedMockURLProtocol.register { req in
+            let url = req.url!
+            let rawBody = Self.readRequestBody(req)
+            let json = (try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+            let method = (json["method"] as? String) ?? ""
+
+            let payload: [String: Any]
+            switch method {
+            case "session-get":
+                payload = [
+                    "result": "success",
+                    "arguments": [
+                        "version": "4.0.6",
+                        "download-dir": "/downloads",
+                        "download-dir-free-space": 1_000_000,
+                        "speed-limit-down-enabled": false,
+                        "speed-limit-down": 5000,
+                        "speed-limit-up-enabled": true,
+                        "speed-limit-up": 2048,
+                        "alt-speed-enabled": false,
+                        "alt-speed-down": 512,
+                        "alt-speed-up": 256,
+                        "alt-speed-time-enabled": true,
+                        "alt-speed-time-begin": 510,
+                        "alt-speed-time-end": 1350,
+                        "alt-speed-time-day": 62,
+                        "peer-port": 51413,
+                        "port-forwarding-enabled": true
+                    ]
+                ]
+            case "session-stats":
+                payload = ["result": "success", "arguments": ["downloadSpeed": 100, "uploadSpeed": 200]]
+            case "torrent-get":
+                payload = [
+                    "result": "success",
+                    "arguments": [
+                        "torrents": [
+                            [
+                                "id": 1,
+                                "hashString": "tr_pt_1",
+                                "name": "PTRelease",
+                                "totalSize": 10_000,
+                                "percentDone": 1.0,
+                                "status": 6,
+                                "magnetLink": "magnet:?xt=urn:btih:tr_pt_1",
+                                "comment": "PT release comment",
+                                "sequentialDownload": true,
+                                "isPrivate": true
+                            ]
+                        ]
+                    ]
+                ]
+            case "session-set":
+                state.withLock { $0.lastSessionSetJson = rawBody }
+                payload = ["result": "success", "arguments": [:]]
+            case "port-test":
+                let isOpen = state.withLock { s -> Bool in
+                    s.portTestCalls += 1
+                    return s.portIsOpen
+                }
+                payload = ["result": "success", "arguments": ["port-is-open": isOpen]]
+            default:
+                payload = ["result": "success", "arguments": [:]]
+            }
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        defer {
+            session.invalidateAndCancel()
+            IsolatedMockURLProtocol.unregister(token: token)
+        }
+
+        let client = TransmissionClient(server: server, session: session)
+
+        // 1. syncMaindata: speed-limit-*-enabled fix + magnetLink/comment/sequentialDownload/isPrivate
+        let sync1 = try await client.syncMaindata(reset: true)
+        XCTAssertEqual(sync1.transferState.dlRateLimit, 0, "Disabled download speed limit must report 0")
+        XCTAssertEqual(sync1.transferState.upRateLimit, 2048 * 1024)
+        let item = try XCTUnwrap(sync1.torrents.first)
+        XCTAssertEqual(item.magnetUri, "magnet:?xt=urn:btih:tr_pt_1")
+        XCTAssertEqual(item.comment, "PT release comment")
+        XCTAssertTrue(item.sequentialDownload)
+        XCTAssertEqual(item.isPrivate, true)
+
+        // 2. setGlobalSpeedLimits
+        try await client.setGlobalSpeedLimits(downloadLimit: 10_485_760, uploadLimit: 0)
+        let speedBody = try XCTUnwrap(state.withLock { $0.lastSessionSetJson })
+        let speedJson = try XCTUnwrap(JSONSerialization.jsonObject(with: speedBody) as? [String: Any])
+        let speedArgs = try XCTUnwrap(speedJson["arguments"] as? [String: Any])
+        XCTAssertEqual(speedArgs["speed-limit-down-enabled"] as? Bool, true)
+        XCTAssertEqual(speedArgs["speed-limit-down"] as? Int, 10240)
+        XCTAssertEqual(speedArgs["speed-limit-up-enabled"] as? Bool, false)
+        XCTAssertEqual(speedArgs["speed-limit-up"] as? Int, 0)
+
+        // 3. testPortConnectivity + reflection in subsequent sync
+        let portOpen1 = try await client.testPortConnectivity()
+        XCTAssertTrue(portOpen1)
+        state.withLock { $0.portIsOpen = false }
+        let portOpen2 = try await client.testPortConnectivity()
+        XCTAssertFalse(portOpen2)
+        XCTAssertEqual(state.withLock { $0.portTestCalls }, 2)
+        let sync2 = try await client.syncMaindata(reset: false)
+        XCTAssertEqual(sync2.transferState.portOpen, false)
+        XCTAssertEqual(sync2.transferState.connectionStatus, "firewalled")
+
+        // 4. fetchPreferences + updatePreferences (scheduler & port/UPnP)
+        var prefs = try await client.fetchPreferences()
+        XCTAssertEqual(prefs.dlLimit, 0)
+        XCTAssertEqual(prefs.upLimit, 2048 * 1024)
+        XCTAssertTrue(prefs.schedulerEnabled)
+        XCTAssertEqual(prefs.scheduleFromHour, 8)
+        XCTAssertEqual(prefs.scheduleFromMinute, 30)
+        XCTAssertEqual(prefs.scheduleToHour, 22)
+        XCTAssertEqual(prefs.scheduleToMinute, 30)
+        XCTAssertEqual(prefs.scheduleDaysMask, 62)
+        XCTAssertEqual(prefs.listenPort, 51413)
+        XCTAssertTrue(prefs.upnpEnabled)
+
+        prefs.scheduleFromHour = 7
+        prefs.scheduleFromMinute = 15
+        prefs.scheduleToHour = 21
+        prefs.scheduleToMinute = 45
+        prefs.scheduleDaysMask = 65
+        prefs.listenPort = 60000
+        prefs.upnpEnabled = false
+        try await client.updatePreferences(prefs)
+        let prefsBody = try XCTUnwrap(state.withLock { $0.lastSessionSetJson })
+        let prefsJson = try XCTUnwrap(JSONSerialization.jsonObject(with: prefsBody) as? [String: Any])
+        let prefsArgs = try XCTUnwrap(prefsJson["arguments"] as? [String: Any])
+        XCTAssertEqual(prefsArgs["alt-speed-time-enabled"] as? Bool, true)
+        XCTAssertEqual(prefsArgs["alt-speed-time-begin"] as? Int, 435)
+        XCTAssertEqual(prefsArgs["alt-speed-time-end"] as? Int, 1305)
+        XCTAssertEqual(prefsArgs["alt-speed-time-day"] as? Int, 65)
+        XCTAssertEqual(prefsArgs["peer-port"] as? Int, 60000)
+        XCTAssertEqual(prefsArgs["port-forwarding-enabled"] as? Bool, false)
     }
 }

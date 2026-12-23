@@ -198,7 +198,8 @@ data class TorrentItem(
     val trackerDomain: String = extractTrackerDomain(tracker),
     val hasTrackerWarning: Boolean = false,
     val hasTrackerError: Boolean = false,
-    val hasOtherAnnounceError: Boolean = false
+    val hasOtherAnnounceError: Boolean = false,
+    val isPrivate: Boolean? = null
 ) {
     /**
      * Pre-lowercased concatenated search key computed lazily once per immutable instance.
@@ -309,7 +310,13 @@ data class ServerTransferState(
     val dlRateLimit: Long = 0,
     val upRateLimit: Long = 0,
     val useAltSpeedLimits: Boolean = false,
-    val connectionStatus: String = "connected"
+    val connectionStatus: String = "connected",
+    val dhtNodes: Int = 0,
+    val totalPeerConnections: Int = 0,
+    val queuedIoJobs: Int = 0,
+    val readCacheHits: Double = 0.0,
+    val lastExternalAddressV4: String = "",
+    val portOpen: Boolean? = null
 )
 
 @Serializable
@@ -613,7 +620,15 @@ data class ServerPreferences(
     val maxRatioEnabled: Boolean = false,
     val maxRatio: Double = -1.0,
     val maxSeedingTimeEnabled: Boolean = false,
-    val maxSeedingTime: Int = -1
+    val maxSeedingTime: Int = -1,
+    val schedulerEnabled: Boolean = false,
+    val scheduleFromHour: Int = 8,
+    val scheduleFromMinute: Int = 0,
+    val scheduleToHour: Int = 20,
+    val scheduleToMinute: Int = 0,
+    val scheduleDaysMask: Int = 127,
+    val listenPort: Int = 0,
+    val upnpEnabled: Boolean = false
 )
 
 @Serializable

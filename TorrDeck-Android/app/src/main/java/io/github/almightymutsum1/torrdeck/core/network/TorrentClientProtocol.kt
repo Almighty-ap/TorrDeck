@@ -160,6 +160,8 @@ interface TorrentClientProtocol {
 
     suspend fun exportTorrent(torrent: TorrentItem): ByteArray
     suspend fun toggleAltSpeedLimits()
+    suspend fun setGlobalSpeedLimits(downloadLimit: Long, uploadLimit: Long) {}
+    suspend fun testPortConnectivity(): Boolean = false
     suspend fun fetchPreferences(): ServerPreferences
     suspend fun updatePreferences(prefs: ServerPreferences)
     suspend fun fetchServerLogs(lastKnownId: Int = -1): List<QbLogEntry>

@@ -3,6 +3,7 @@ package io.github.almightymutsum1.torrdeck.core.engine
 import io.github.almightymutsum1.torrdeck.core.model.BarChartSortField
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
+import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.core.model.SpeedSample
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
@@ -350,7 +351,10 @@ object TorrentEngine {
         searchText: String,
         statusTab: StatusTabKey,
         filterState: TorrentFilterState,
-        diagnosedIssueIDs: Set<String> = emptySet()
+        diagnosedIssueIDs: Set<String> = emptySet(),
+        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
+        nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
+        isTransmission: Boolean? = null
     ): List<TorrentItem> {
         if (torrents.isEmpty()) return emptyList()
         val query = searchText.trim().lowercase()
@@ -371,6 +375,8 @@ object TorrentEngine {
         val minSizeBytes = if (hasMinSize) filterState.minSizeMB * (1024.0 * 1024.0) else 0.0
         val hasMaxSize = filterState.maxSizeMB > 0.0
         val maxSizeBytes = if (hasMaxSize) filterState.maxSizeMB * (1024.0 * 1024.0) else 0.0
+        val numeric = filterState.numeric
+        val hasNumeric = !numeric.isEmpty
 
         // Fast path: no filters active at all
         if (statusTab == StatusTabKey.ALL &&
@@ -382,7 +388,8 @@ object TorrentEngine {
             !hasTags &&
             !hasSavePaths &&
             !hasMinSize &&
-            !hasMaxSize
+            !hasMaxSize &&
+            !hasNumeric
         ) {
             return torrents
         }
@@ -435,6 +442,19 @@ object TorrentEngine {
             if (hasMaxSize && torrent.size.toDouble() > maxSizeBytes) {
                 continue
             }
+            if (hasNumeric) {
+                val torrentIsTr = isTransmission ?: (torrent.serverType == ServerType.TRANSMISSION)
+                if (!SavedViewEngine.matchesNumericCriteria(
+                        torrent = torrent,
+                        criteria = numeric,
+                        hrIndex = hrIndex,
+                        nowEpochSeconds = nowEpochSeconds,
+                        isTransmission = torrentIsTr
+                    )
+                ) {
+                    continue
+                }
+            }
             out.add(torrent)
         }
         return out
@@ -485,7 +505,10 @@ object TorrentEngine {
         torrents: List<TorrentItem>,
         filterState: TorrentFilterState,
         crossCalculation: Boolean,
-        diagnosedIssueIDs: Set<String> = emptySet()
+        diagnosedIssueIDs: Set<String> = emptySet(),
+        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
+        nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
+        isTransmission: Boolean? = null
     ): FilterSheetFacets {
         if (torrents.isEmpty()) return FilterSheetFacets()
 
@@ -511,6 +534,8 @@ object TorrentEngine {
         val minSizeBytes = if (hasMinSize) filterState.minSizeMB * (1024.0 * 1024.0) else 0.0
         val hasMaxSize = filterState.maxSizeMB > 0.0
         val maxSizeBytes = if (hasMaxSize) filterState.maxSizeMB * (1024.0 * 1024.0) else 0.0
+        val numeric = filterState.numeric
+        val hasNumeric = !numeric.isEmpty
 
         var issueMatchCount = 0
 
@@ -534,6 +559,19 @@ object TorrentEngine {
                 if (onlyIssues && !isIssue) continue
                 if (hasMinSize && t.size.toDouble() < minSizeBytes) continue
                 if (hasMaxSize && t.size.toDouble() > maxSizeBytes) continue
+                if (hasNumeric) {
+                    val torrentIsTr = isTransmission ?: (t.serverType == ServerType.TRANSMISSION)
+                    if (!SavedViewEngine.matchesNumericCriteria(
+                            torrent = t,
+                            criteria = numeric,
+                            hrIndex = hrIndex,
+                            nowEpochSeconds = nowEpochSeconds,
+                            isTransmission = torrentIsTr
+                        )
+                    ) {
+                        continue
+                    }
+                }
 
                 val okState = !hasStates || t.state in selectedStates
                 val okTracker = !hasTrackers || t.trackerDomain in selectedTrackers
@@ -600,7 +638,10 @@ object TorrentEngine {
         excluding: FacetKind,
         filterState: TorrentFilterState,
         crossCalculation: Boolean,
-        diagnosedIssueIDs: Set<String> = emptySet()
+        diagnosedIssueIDs: Set<String> = emptySet(),
+        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
+        nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
+        isTransmission: Boolean? = null
     ): List<TorrentItem> {
         if (!crossCalculation) return allTorrents
         val partial = when (excluding) {
@@ -615,7 +656,10 @@ object TorrentEngine {
             searchText = "",
             statusTab = StatusTabKey.ALL,
             filterState = partial,
-            diagnosedIssueIDs = diagnosedIssueIDs
+            diagnosedIssueIDs = diagnosedIssueIDs,
+            hrIndex = hrIndex,
+            nowEpochSeconds = nowEpochSeconds,
+            isTransmission = isTransmission
         )
     }
 

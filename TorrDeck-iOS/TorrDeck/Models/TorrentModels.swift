@@ -181,6 +181,7 @@ struct TorrentItem: Identifiable, Hashable, Sendable {
     var hasTrackerWarning: Bool = false
     var hasTrackerError: Bool = false
     var hasOtherAnnounceError: Bool = false
+    var isPrivate: Bool? = nil
 
     /// qBittorrent 5.2+ 内联 Tracker 异常汇总信号
     var hasInlineTrackerIssue: Bool {
@@ -485,6 +486,12 @@ struct ServerTransferState: Hashable, Sendable {
     var upRateLimit: Int64 = 0
     var useAltSpeedLimits: Bool = false
     var connectionStatus: String = "connected"
+    var dhtNodes: Int = 0
+    var totalPeerConnections: Int = 0
+    var queuedIoJobs: Int = 0
+    var readCacheHits: Double = 0.0
+    var lastExternalAddressV4: String = ""
+    var portOpen: Bool? = nil
 }
 
 struct SpeedSample: Identifiable, Codable, Sendable {
@@ -717,6 +724,14 @@ struct ServerPreferences: Hashable, Codable, Sendable {
     var maxRatio: Double = -1
     var maxSeedingTimeEnabled: Bool = false
     var maxSeedingTime: Int = -1
+    var schedulerEnabled: Bool = false
+    var scheduleFromHour: Int = 8
+    var scheduleFromMinute: Int = 0
+    var scheduleToHour: Int = 20
+    var scheduleToMinute: Int = 0
+    var scheduleDaysMask: Int = 127
+    var listenPort: Int = 0
+    var upnpEnabled: Bool = false
 }
 
 struct QbLogEntry: Identifiable, Hashable, Codable, Sendable {

@@ -65,8 +65,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.almightymutsum1.torrdeck.R
+import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
+import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
+import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
+import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
@@ -75,6 +79,8 @@ import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBackButton
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
 import io.github.almightymutsum1.torrdeck.ui.screens.overview.HareIcon
 import io.github.almightymutsum1.torrdeck.ui.screens.overview.TortoiseIcon
+import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRDeleteWarningBanner
+import io.github.almightymutsum1.torrdeck.ui.screens.tools.QuickSpeedSheet
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassChip
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassIconButton
@@ -83,6 +89,7 @@ import io.github.almightymutsum1.torrdeck.ui.theme.LiquidGlassSurface
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
 import io.github.almightymutsum1.torrdeck.ui.theme.withTabularDigits
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -98,11 +105,35 @@ fun TorrentsDashboardScreen(
     var showSortSheet by remember { mutableStateOf(false) }
     var showChartPanel by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showManagePresetsSheet by remember { mutableStateOf(false) }
+    var quickSpeedServer by remember { mutableStateOf<ServerConfig?>(null) }
+    var quickSpeedPrefs by remember { mutableStateOf<ServerPreferences?>(null) }
+    var isLoadingQuickSpeedPrefs by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     var torrentPendingSingleDelete by remember { mutableStateOf<TorrentItem?>(null) }
     var openedSwipeTorrentID by remember { mutableStateOf<String?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(quickSpeedServer?.id) {
+        val srv = quickSpeedServer
+        if (srv == null) {
+            quickSpeedPrefs = null
+            isLoadingQuickSpeedPrefs = false
+            return@LaunchedEffect
+        }
+        isLoadingQuickSpeedPrefs = true
+        quickSpeedPrefs = try {
+            appState.client(srv.id)?.fetchPreferences()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            isLoadingQuickSpeedPrefs = false
+        }
+    }
 
     LaunchedEffect(appState.isTorrentSearchExpanded) {
         if (appState.isTorrentSearchExpanded) {
@@ -180,6 +211,9 @@ fun TorrentsDashboardScreen(
                     openedSwipeTorrentID = openedSwipeTorrentID,
                     onOpenedSwipeTorrentIDChange = { openedSwipeTorrentID = it },
                     onToggleAltSpeed = { srv -> scope.launch { appState.toggleAltSpeedLimits(srv) } },
+                    onOpenQuickSpeed = { srv -> quickSpeedServer = srv },
+                    onRequestSaveCurrentView = { showSavePresetDialog = true },
+                    onOpenManagePresets = { showManagePresetsSheet = true },
                     onRequestSingleDelete = { torrentPendingSingleDelete = it }
                 )
             }
@@ -211,10 +245,63 @@ fun TorrentsDashboardScreen(
         )
     }
 
+    if (showSavePresetDialog) {
+        SaveFilterPresetDialog(
+            onDismiss = { showSavePresetDialog = false },
+            onConfirm = { name ->
+                showSavePresetDialog = false
+                appState.saveCurrentFilterAsPreset(name)
+            }
+        )
+    }
+
+    if (showManagePresetsSheet) {
+        ManageSavedPresetsSheet(
+            presets = appState.settings.savedFilterPresets,
+            onApply = { preset -> appState.applySavedFilterPreset(preset) },
+            onDelete = { preset -> appState.deleteSavedFilterPreset(preset.id) },
+            onDismiss = { showManagePresetsSheet = false }
+        )
+    }
+
+    quickSpeedServer?.let { srv ->
+        QuickSpeedSheet(
+            serverName = srv.name,
+            serverType = srv.type,
+            transferState = appState.transferStateByServer[srv.id] ?: ServerTransferState(),
+            preferences = quickSpeedPrefs,
+            presets = appState.settings.speedLimitPresets,
+            isLoadingPreferences = isLoadingQuickSpeedPrefs,
+            onApplyLimits = { dl, ul ->
+                appState.applyGlobalSpeedLimits(srv.id, dl, ul)
+            },
+            onToggleAltSpeed = { _ ->
+                scope.launch { appState.toggleAltSpeedLimits(srv) }
+            },
+            onSaveSchedule = { prefs ->
+                quickSpeedPrefs = prefs
+                appState.saveSpeedSchedule(srv.id, prefs)
+            },
+            onUpdatePresets = { presets ->
+                appState.updateSpeedLimitPresets(presets)
+            },
+            onDismiss = { quickSpeedServer = null }
+        )
+    }
+
     torrentPendingSingleDelete?.let { target ->
         val serverPool = appState.torrentsByServer[target.serverID] ?: appState.allTorrents
         val crossCount = remember(target.id, serverPool) {
             TorrentEngine.findCrossSeeds(listOf(target), serverPool).size
+        }
+        val hrDeleteRisk = remember(
+            target.id,
+            target.seedingTime,
+            target.ratio,
+            target.trackerDomain,
+            appState.hrRuleIndex
+        ) {
+            appState.summarizeDeleteRisk(listOf(target))
         }
 
         AlertDialog(
@@ -228,6 +315,8 @@ fun TorrentsDashboardScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HRDeleteWarningBanner(summary = hrDeleteRisk)
+
                     Text(
                         text = if (crossCount > 0) {
                             "检测到同服务器另有 $crossCount 个辅种任务，请选择删除方式："
@@ -478,11 +567,16 @@ private fun TorrentsListContent(
     showChartPanel: Boolean,
     openedSwipeTorrentID: String?,
     onOpenedSwipeTorrentIDChange: (String?) -> Unit,
-    onToggleAltSpeed: (io.github.almightymutsum1.torrdeck.core.model.ServerConfig) -> Unit,
+    onToggleAltSpeed: (ServerConfig) -> Unit,
+    onOpenQuickSpeed: (ServerConfig) -> Unit,
+    onRequestSaveCurrentView: () -> Unit,
+    onOpenManagePresets: () -> Unit,
     onRequestSingleDelete: (TorrentItem) -> Unit
 ) {
     val filteredItems = appState.filteredTorrents
     val bottomPadding = if (appState.isMultiSelectMode) 156.dp else 20.dp
+    val showHrBadges = appState.settings.showHRBadgesInList
+    val hrRuleIndex = appState.hrRuleIndex
 
     LazyColumn(
         state = listState,
@@ -511,7 +605,8 @@ private fun TorrentsListContent(
                 item(key = "stats_summary", contentType = "stats_summary") {
                     TorrentsStatsSummaryCard(
                         appState = appState,
-                        onToggleAltSpeed = onToggleAltSpeed
+                        onToggleAltSpeed = onToggleAltSpeed,
+                        onOpenQuickSpeed = onOpenQuickSpeed
                     )
                 }
             }
@@ -532,6 +627,19 @@ private fun TorrentsListContent(
 
             item(key = "status_tabs", contentType = "status_tabs") {
                 StatusTabsStrip(appState = appState)
+            }
+
+            if (appState.settings.showSavedViewBar) {
+                item(key = "saved_view_bar", contentType = "saved_view_bar") {
+                    SavedViewChipBar(
+                        savedPresets = appState.settings.savedFilterPresets,
+                        activePresetId = appState.settings.savedFilter.activePresetId,
+                        onApplyPreset = { preset -> appState.applySavedFilterPreset(preset) },
+                        onClearPreset = { appState.clearSavedFilterPreset() },
+                        onRequestSaveCurrent = onRequestSaveCurrentView,
+                        onOpenManageSheet = onOpenManagePresets
+                    )
+                }
             }
 
             val activeQuery = appState.searchText.trim()
@@ -571,6 +679,20 @@ private fun TorrentsListContent(
                     val isMultiSelect = appState.isMultiSelectMode
                     val isSelected = isMultiSelect && torrent.id in appState.selectedTorrentIDs
                     val diagnostic = appState.diagnosedIssueByTorrentID[torrent.id]
+                    val hrEvaluation = remember(
+                        torrent.id,
+                        torrent.seedingTime,
+                        torrent.ratio,
+                        torrent.trackerDomain,
+                        hrRuleIndex,
+                        showHrBadges
+                    ) {
+                        if (showHrBadges && hrRuleIndex.hasRules) {
+                            HRGuardEngine.evaluate(torrent, hrRuleIndex)
+                        } else {
+                            null
+                        }
+                    }
 
                     SwipeToDeleteRow(
                         itemId = torrent.id,
@@ -590,7 +712,8 @@ private fun TorrentsListContent(
                             torrent = torrent,
                             isMultiSelectMode = isMultiSelect,
                             isSelected = isSelected,
-                            diagnostic = diagnostic
+                            diagnostic = diagnostic,
+                            hrEvaluation = hrEvaluation
                         )
                     }
                 }
@@ -676,7 +799,8 @@ private fun ServerSwitcherStrip(
 @Composable
 private fun TorrentsStatsSummaryCard(
     appState: AppState,
-    onToggleAltSpeed: (io.github.almightymutsum1.torrdeck.core.model.ServerConfig) -> Unit
+    onToggleAltSpeed: (ServerConfig) -> Unit,
+    onOpenQuickSpeed: (ServerConfig) -> Unit
 ) {
     val tokens = LocalTorrDeckTheme.current
     val stats = appState.aggregatedTransferState
@@ -781,6 +905,20 @@ private fun TorrentsStatsSummaryCard(
                         modifier = Modifier.weight(1f)
                     )
                     if (activeSrv != null) {
+                        val hasCustomSpeedLimit = stats.dlRateLimit > 0L || stats.upRateLimit > 0L
+                        GlassIconButton(
+                            onClick = { onOpenQuickSpeed(activeSrv) },
+                            contentDescription = "快捷限速与定时计划",
+                            size = 36.dp,
+                            modifier = Modifier.testTag("torrents_quick_speed_button")
+                        ) {
+                            Icon(
+                                imageVector = TorrDeckIcons.Speed,
+                                contentDescription = "快捷限速与定时计划",
+                                tint = if (hasCustomSpeedLimit) tokens.accent else tokens.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                         GlassIconButton(
                             onClick = { onToggleAltSpeed(activeSrv) },
                             contentDescription = "切换备用限速",

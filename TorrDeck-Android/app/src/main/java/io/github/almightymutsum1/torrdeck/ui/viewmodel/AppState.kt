@@ -11,6 +11,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
 import io.github.almightymutsum1.torrdeck.core.engine.ClipboardDetectionResult
+import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
+import io.github.almightymutsum1.torrdeck.core.engine.PathSuggestionEngine
+import io.github.almightymutsum1.torrdeck.core.engine.SavedViewEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentLinkDetector
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentTrackerDiagnostic
@@ -19,15 +22,22 @@ import io.github.almightymutsum1.torrdeck.core.engine.TrackerDiagnosticsEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TrackerRewriteRule
 import io.github.almightymutsum1.torrdeck.core.engine.TrackerScanMode
 import io.github.almightymutsum1.torrdeck.core.engine.WidgetSnapshotBuilder
+import io.github.almightymutsum1.torrdeck.core.model.AddTorrentPreset
 import io.github.almightymutsum1.torrdeck.core.model.ClipboardSniffMode
 import io.github.almightymutsum1.torrdeck.core.model.GlobalSettings
+import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
+import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
 import io.github.almightymutsum1.torrdeck.core.model.PeerGeoInfo
 import io.github.almightymutsum1.torrdeck.core.model.RedTorrentBadgeMode
+import io.github.almightymutsum1.torrdeck.core.model.SavedFilterPreset
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
 import io.github.almightymutsum1.torrdeck.core.model.ServerConnectionState
 import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
+import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
 import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
+import io.github.almightymutsum1.torrdeck.core.model.SiteHRRule
+import io.github.almightymutsum1.torrdeck.core.model.SpeedLimitPreset
 import io.github.almightymutsum1.torrdeck.core.model.SpeedSample
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckPerfLog
@@ -76,6 +86,7 @@ import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -103,6 +114,7 @@ sealed interface DataRoute {
 
 sealed interface ToolsRoute {
     data object TrackerDiagnostics : ToolsRoute
+    data object HRGuard : ToolsRoute
     data object QbLogs : ToolsRoute
     data object AppLogs : ToolsRoute
     data object Servers : ToolsRoute
@@ -123,6 +135,7 @@ enum class RootDestination(val rawValue: String, val title: String) {
     TOOLS_HUB("toolsHub", "工具"),
     SETTINGS_HUB("settingsHub", "设置"),
     TRACKER_DIAGNOSTICS("trackerDiagnostics", "红种诊断"),
+    HR_GUARD("hrGuard", "H&R 护航"),
     SERVERS("servers", "服务器管理"),
     SERVER_SETTINGS("serverSettings", "服务器设置"),
     QB_LOGS("qbLogs", "QB 实时日志"),
@@ -140,6 +153,7 @@ enum class RootDestination(val rawValue: String, val title: String) {
             TOOLS_HUB -> TorrDeckIcons.Build
             SETTINGS_HUB -> TorrDeckIcons.Settings
             TRACKER_DIAGNOSTICS -> StethoscopeIcon
+            HR_GUARD -> TorrDeckIcons.Shield
             SERVERS -> TorrDeckIcons.Dns
             SERVER_SETTINGS -> TorrDeckIcons.Tune
             QB_LOGS -> TorrDeckIcons.Terminal
@@ -187,6 +201,7 @@ data class AppNavigationState(
             AppTab.TOOLS -> when (toolsPath.lastOrNull()) {
                 null -> RootDestination.TOOLS_HUB
                 ToolsRoute.TrackerDiagnostics -> RootDestination.TRACKER_DIAGNOSTICS
+                ToolsRoute.HRGuard -> RootDestination.HR_GUARD
                 ToolsRoute.QbLogs -> RootDestination.QB_LOGS
                 ToolsRoute.AppLogs -> RootDestination.APP_LOGS
                 ToolsRoute.Servers -> RootDestination.SERVERS
@@ -251,6 +266,11 @@ data class AppNavigationState(
     fun openTrackerDiagnostics(): AppNavigationState = copy(
         selectedTab = AppTab.TOOLS,
         toolsPath = listOf(ToolsRoute.TrackerDiagnostics)
+    )
+
+    fun openHRGuard(): AppNavigationState = copy(
+        selectedTab = AppTab.TOOLS,
+        toolsPath = listOf(ToolsRoute.HRGuard)
     )
 
     fun openQbLogs(): AppNavigationState = copy(
@@ -386,6 +406,8 @@ class AppState(
         val sortField: TorrentSortField,
         val sortDescending: Boolean,
         val diagnosedIssueIDs: Set<String>,
+        val hrRuleIndex: HRGuardEngine.HRRuleIndex,
+        val nowEpochSeconds: Long,
         val isSearchChange: Boolean,
         val generation: Long
     )
@@ -450,17 +472,38 @@ class AppState(
             }
         }
 
+    private var isApplyingSavedPreset: Boolean = false
+
+    private val _hrRuleIndexState = mutableStateOf(HRGuardEngine.HRRuleIndex.EMPTY)
+    val hrRuleIndex: HRGuardEngine.HRRuleIndex
+        get() = _hrRuleIndexState.value
+
     private val _settingsState = mutableStateOf(GlobalSettings())
     var settings: GlobalSettings
         get() = _settingsState.value
         set(value) {
             val prev = _settingsState.value
-            if (prev == value) return
-            _settingsState.value = value
+            val normalizedValue = if (
+                !isApplyingSavedPreset &&
+                prev.savedFilter != value.savedFilter &&
+                prev.savedFilter.activePresetId != null &&
+                prev.savedFilter.activePresetId == value.savedFilter.activePresetId
+            ) {
+                value.copy(savedFilter = value.savedFilter.copy(activePresetId = null))
+            } else {
+                value
+            }
+            if (prev == normalizedValue) return
+            _settingsState.value = normalizedValue
+            val hrRulesChanged = prev.siteHRRules != normalizedValue.siteHRRules
+            if (hrRulesChanged) {
+                _hrRuleIndexState.value = HRGuardEngine.buildIndex(normalizedValue.siteHRRules)
+            }
             if (isInitialized && (
-                    prev.savedFilter != value.savedFilter ||
-                        prev.sortField != value.sortField ||
-                        prev.sortDescending != value.sortDescending
+                    prev.savedFilter != normalizedValue.savedFilter ||
+                        prev.sortField != normalizedValue.sortField ||
+                        prev.sortDescending != normalizedValue.sortDescending ||
+                        (hrRulesChanged && normalizedValue.savedFilter.numeric.hrFilterMode != HRFilterMode.ALL)
                     )
             ) {
                 scheduleFilterSort(isSearchChange = false)
@@ -487,7 +530,9 @@ class AppState(
         set(value) {
             if (_selectedStatusTabState.value == value) return
             _selectedStatusTabState.value = value
-            if (isInitialized) {
+            if (isInitialized && !isApplyingSavedPreset && _settingsState.value.savedFilter.activePresetId != null) {
+                updateSettings { it.copy(savedFilter = it.savedFilter.copy(activePresetId = null)) }
+            } else if (isInitialized) {
                 scheduleFilterSort(isSearchChange = false)
             }
         }
@@ -808,6 +853,8 @@ class AppState(
             sortField = _settingsState.value.sortField,
             sortDescending = _settingsState.value.sortDescending,
             diagnosedIssueIDs = _diagnosedIssueIDsState.value,
+            hrRuleIndex = _hrRuleIndexState.value,
+            nowEpochSeconds = clock().epochSecond,
             isSearchChange = isSearchChange,
             generation = gen
         )
@@ -838,7 +885,10 @@ class AppState(
                         searchText = req.searchText,
                         statusTab = req.statusTab,
                         filterState = req.filterState,
-                        diagnosedIssueIDs = req.diagnosedIssueIDs
+                        diagnosedIssueIDs = req.diagnosedIssueIDs,
+                        hrIndex = req.hrRuleIndex,
+                        nowEpochSeconds = req.nowEpochSeconds,
+                        isTransmission = null
                     )
                     val sorted = TorrentEngine.sort(
                         torrents = filtered,
@@ -1090,6 +1140,11 @@ class AppState(
         updateNavigation { it.openAbout() }
     }
 
+    fun navigateToHRGuard() {
+        updateNavigation { it.openHRGuard() }
+        navigationResetToken += 1
+    }
+
     fun selectDestination(destination: RootDestination) {
         when (destination) {
             RootDestination.OVERVIEW -> openOverview()
@@ -1106,6 +1161,7 @@ class AppState(
                 updateNavigation { it.openTrackerDiagnostics() }
                 navigationResetToken += 1
             }
+            RootDestination.HR_GUARD -> navigateToHRGuard()
             RootDestination.SERVERS -> openServersManagement()
             RootDestination.SERVER_SETTINGS -> openServerSettings()
             RootDestination.QB_LOGS -> openQbLogs()
@@ -2460,8 +2516,266 @@ class AppState(
 
     fun applyQuickTrackerIssueFilter() {
         selectedStatusTab = StatusTabKey.ALL
-        updateSettings { it.copy(savedFilter = it.savedFilter.copy(onlyTrackerIssues = true)) }
+        updateSettings { it.copy(savedFilter = it.savedFilter.copy(onlyTrackerIssues = true, activePresetId = null)) }
         showToast("已筛选红种 / Tracker 异常任务")
+    }
+
+    // MARK: - PT Daily Seeding Workflow (Saved Views, H&R Guard, Speed Limits, Port Health, Add Presets)
+
+    fun applySavedFilterPreset(preset: SavedFilterPreset) {
+        val applied = SavedViewEngine.applyPresetFull(preset, settings.savedFilter)
+        isApplyingSavedPreset = true
+        try {
+            selectedStatusTab = applied.statusTab ?: StatusTabKey.ALL
+            updateSettings { cur ->
+                cur.copy(
+                    savedFilter = applied.filter,
+                    sortField = applied.sortField ?: cur.sortField,
+                    sortDescending = applied.sortDescending ?: cur.sortDescending
+                )
+            }
+        } finally {
+            isApplyingSavedPreset = false
+        }
+        showToast("已应用视图: ${preset.name}")
+    }
+
+    fun clearSavedFilterPreset() {
+        isApplyingSavedPreset = true
+        try {
+            selectedStatusTab = StatusTabKey.ALL
+            updateSettings { it.copy(savedFilter = TorrentFilterState()) }
+        } finally {
+            isApplyingSavedPreset = false
+        }
+    }
+
+    fun saveCurrentFilterAsPreset(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            showToast("请输入视图名称", isError = true)
+            return
+        }
+        val preset = SavedViewEngine.createPresetFromFilter(
+            name = trimmed,
+            filter = settings.savedFilter,
+            statusTab = selectedStatusTab,
+            sortField = settings.sortField,
+            sortDescending = settings.sortDescending
+        )
+        isApplyingSavedPreset = true
+        try {
+            updateSettings { cur ->
+                cur.copy(
+                    savedFilterPresets = cur.savedFilterPresets + preset,
+                    savedFilter = cur.savedFilter.copy(activePresetId = preset.id)
+                )
+            }
+        } finally {
+            isApplyingSavedPreset = false
+        }
+        showToast("已保存视图: ${preset.name}")
+    }
+
+    fun deleteSavedFilterPreset(id: String) {
+        updateSettings { cur ->
+            val remaining = cur.savedFilterPresets.filterNot { it.id == id }
+            val nextFilter = if (cur.savedFilter.activePresetId == id) {
+                cur.savedFilter.copy(activePresetId = null)
+            } else {
+                cur.savedFilter
+            }
+            cur.copy(
+                savedFilterPresets = remaining,
+                savedFilter = nextFilter
+            )
+        }
+    }
+
+    fun updateNumericFilter(criteria: NumericFilterCriteria) {
+        updateSettings { cur ->
+            cur.copy(
+                savedFilter = cur.savedFilter.copy(
+                    numeric = criteria,
+                    activePresetId = null
+                )
+            )
+        }
+    }
+
+    fun evaluateHR(torrent: TorrentItem): HRGuardEngine.HREvaluation =
+        HRGuardEngine.evaluate(torrent, hrRuleIndex)
+
+    fun summarizeDeleteRisk(torrents: List<TorrentItem>): HRGuardEngine.HRDeleteWarningSummary =
+        HRGuardEngine.summarizeDeleteRisk(torrents, hrRuleIndex)
+
+    fun updateSiteHRRules(rules: List<SiteHRRule>) {
+        updateSettings { it.copy(siteHRRules = rules) }
+    }
+
+    fun syncShareLimitsForHR(torrent: TorrentItem, rule: SiteHRRule) {
+        val ratioLimit = if (rule.minRatio.isFinite() && rule.minRatio > 0.0) rule.minRatio else -1.0
+        val seedingTimeMinutes = if (rule.minSeedingHours.isFinite() && rule.minSeedingHours > 0.0) {
+            ceil(rule.minSeedingHours * 60.0).toLong().coerceAtLeast(1L)
+        } else {
+            -1L
+        }
+        scope.launch {
+            performAction(listOf(torrent), "下发 H&R 分享限制") { cli, items ->
+                cli.setShareLimits(
+                    torrents = items,
+                    ratioLimit = ratioLimit,
+                    seedingTimeMinutes = seedingTimeMinutes
+                )
+            }
+        }
+    }
+
+    fun applyGlobalSpeedLimits(serverId: String, downloadLimit: Long, uploadLimit: Long) {
+        val dl = max(0L, downloadLimit)
+        val ul = max(0L, uploadLimit)
+        scope.launch {
+            val cli = client(serverId)
+            val srv = servers.firstOrNull { it.id == serverId }
+            if (cli == null) {
+                showToast("未找到对应服务器客户端", isError = true)
+                return@launch
+            }
+            try {
+                cli.setGlobalSpeedLimits(downloadLimit = dl, uploadLimit = ul)
+                nextMutationGeneration(serverId)
+                cli.invalidateInFlightSync()
+                val current = transferStateByServer[serverId] ?: ServerTransferState()
+                transferStateByServer = transferStateByServer + (
+                    serverId to current.copy(dlRateLimit = dl, upRateLimit = ul)
+                )
+                if (srv != null) {
+                    refreshServer(srv, reset = false)
+                }
+                val serverLabel = srv?.name ?: serverId
+                AppLogger.shared.info("SpeedLimit[$serverLabel]", "已更新全局限速: dl=$dl, ul=$ul")
+                showToast(
+                    if (dl == 0L && ul == 0L) "$serverLabel: 已取消全局限速"
+                    else "$serverLabel: 已应用全局限速"
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.message ?: "未知错误"
+                AppLogger.shared.error("SpeedLimit", "设置全局限速失败: $msg")
+                showToast("设置全局限速失败: $msg", isError = true)
+            }
+        }
+    }
+
+    fun saveSpeedSchedule(serverId: String, prefs: ServerPreferences) {
+        scope.launch {
+            val cli = client(serverId)
+            val srv = servers.firstOrNull { it.id == serverId }
+            if (cli == null) {
+                showToast("未找到对应服务器客户端", isError = true)
+                return@launch
+            }
+            try {
+                cli.updatePreferences(prefs)
+                nextMutationGeneration(serverId)
+                cli.invalidateInFlightSync()
+                if (srv != null) {
+                    refreshServer(srv, reset = false)
+                }
+                val serverLabel = srv?.name ?: serverId
+                AppLogger.shared.info(
+                    "SpeedSchedule[$serverLabel]",
+                    "已保存定时备用限速计划 (enabled=${prefs.schedulerEnabled})"
+                )
+                showToast("$serverLabel: 已保存定时限速计划")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.message ?: "未知错误"
+                AppLogger.shared.error("SpeedSchedule", "保存定时限速计划失败: $msg")
+                showToast("保存定时限速计划失败: $msg", isError = true)
+            }
+        }
+    }
+
+    fun updateSpeedLimitPresets(presets: List<SpeedLimitPreset>) {
+        updateSettings { it.copy(speedLimitPresets = presets) }
+    }
+
+    suspend fun testPortConnectivity(serverId: String): Boolean? {
+        val srv = servers.firstOrNull { it.id == serverId }
+        val serverLabel = srv?.name ?: serverId
+        val cli = client(serverId)
+        if (cli == null) {
+            AppLogger.shared.warn("PortTest[$serverLabel]", "未找到对应服务器客户端")
+            return null
+        }
+        return try {
+            val isOpen = cli.testPortConnectivity()
+            val current = transferStateByServer[serverId] ?: ServerTransferState()
+            val nextConnectionStatus = when {
+                srv?.type == ServerType.TRANSMISSION -> if (isOpen) "connected" else "firewalled"
+                isOpen -> "connected"
+                current.connectionStatus.isBlank() -> "firewalled"
+                else -> current.connectionStatus
+            }
+            transferStateByServer = transferStateByServer + (
+                serverId to current.copy(
+                    portOpen = isOpen,
+                    connectionStatus = nextConnectionStatus
+                )
+            )
+            AppLogger.shared.info(
+                "PortTest[$serverLabel]",
+                if (isOpen) "入站端口检测正常" else "入站端口可能受防火墙限制"
+            )
+            isOpen
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val msg = e.message ?: "未知错误"
+            AppLogger.shared.error("PortTest[$serverLabel]", "端口连通性测试失败: $msg")
+            null
+        }
+    }
+
+    fun pathSuggestions(serverId: String?): List<PathSuggestionEngine.PathSuggestion> {
+        val torrents = if (serverId != null) {
+            torrentsByServer[serverId].orEmpty()
+        } else {
+            allTorrents
+        }
+        val categories = if (serverId != null) {
+            categoriesByServer[serverId].orEmpty()
+        } else {
+            categoriesByServer.values.flatten()
+        }
+        return PathSuggestionEngine.computeSuggestions(
+            torrents = torrents,
+            categories = categories,
+            presets = settings.addTorrentPresets,
+            serverId = serverId
+        )
+    }
+
+    fun saveAddTorrentPreset(preset: AddTorrentPreset) {
+        updateSettings { cur ->
+            val idx = cur.addTorrentPresets.indexOfFirst { it.id == preset.id }
+            val updated = if (idx >= 0) {
+                cur.addTorrentPresets.toMutableList().apply { this[idx] = preset }
+            } else {
+                cur.addTorrentPresets + preset
+            }
+            cur.copy(addTorrentPresets = updated)
+        }
+        showToast("已保存添加预设: ${preset.name}")
+    }
+
+    fun deleteAddTorrentPreset(id: String) {
+        updateSettings { cur ->
+            cur.copy(addTorrentPresets = cur.addTorrentPresets.filterNot { it.id == id })
+        }
     }
 
     private fun recommendedTrackerScanConcurrency(server: ServerConfig): Int {

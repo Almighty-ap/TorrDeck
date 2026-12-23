@@ -9,10 +9,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
+import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
+import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
+import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
@@ -22,15 +31,52 @@ import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
 import io.github.almightymutsum1.torrdeck.ui.theme.StethoscopeIcon
 import io.github.almightymutsum1.torrdeck.ui.theme.TorrDeckIcons
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun ToolsHubScreen(
     appState: AppState
 ) {
     val tokens = LocalTorrDeckTheme.current
+    val scope = rememberCoroutineScope()
     val qbServers = appState.servers.filter { it.type == ServerType.QBITTORRENT }
     val diagnosticCount = appState.trackerDiagnosticBadgeCount
     val summary = appState.trackerDiagnosticSummary
+    val enabledHRRuleCount = appState.settings.siteHRRules.count { it.enabled }
+    val quickSpeedTargetServer = appState.activeServer
+        ?: appState.servers.firstOrNull { it.isDefault }
+        ?: appState.servers.firstOrNull()
+
+    var quickSpeedServer by remember { mutableStateOf<ServerConfig?>(null) }
+    var quickSpeedPrefs by remember { mutableStateOf<ServerPreferences?>(null) }
+    var isLoadingQuickSpeedPrefs by remember { mutableStateOf(false) }
+
+    LaunchedEffect(quickSpeedServer?.id) {
+        val srv = quickSpeedServer
+        if (srv == null) {
+            quickSpeedPrefs = null
+            isLoadingQuickSpeedPrefs = false
+            return@LaunchedEffect
+        }
+        val cli = appState.client(srv.id)
+        if (cli == null) {
+            quickSpeedPrefs = null
+            isLoadingQuickSpeedPrefs = false
+            return@LaunchedEffect
+        }
+        isLoadingQuickSpeedPrefs = true
+        try {
+            quickSpeedPrefs = cli.fetchPreferences()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.shared.error("QuickSpeed[${srv.name}]", "获取服务器设置失败: ${e.message ?: "未知错误"}")
+            quickSpeedPrefs = null
+        } finally {
+            isLoadingQuickSpeedPrefs = false
+        }
+    }
 
     val diagnosticsSubtitle = when {
         appState.isScanningTrackers -> {
@@ -83,16 +129,35 @@ fun ToolsHubScreen(
                         contentPadding = PaddingValues(0.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        HubRowLabel(
-                            icon = StethoscopeIcon,
-                            iconTint = tokens.red,
-                            title = "红种与 Tracker 诊断",
-                            subtitle = diagnosticsSubtitle,
-                            statusPillText = diagnosticsPillText,
-                            statusPillTint = diagnosticsPillTint,
-                            onClick = { appState.openTrackerDiagnostics(serverID = null, autoScan = true) },
-                            modifier = Modifier.testTag("tools_hub_diagnostics_row")
-                        )
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HubRowLabel(
+                                icon = StethoscopeIcon,
+                                iconTint = tokens.red,
+                                title = "红种与 Tracker 诊断",
+                                subtitle = diagnosticsSubtitle,
+                                statusPillText = diagnosticsPillText,
+                                statusPillTint = diagnosticsPillTint,
+                                onClick = { appState.openTrackerDiagnostics(serverID = null, autoScan = true) },
+                                modifier = Modifier.testTag("tools_hub_diagnostics_row")
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 62.dp),
+                                color = tokens.textPrimary.copy(alpha = 0.08f)
+                            )
+                            HubRowLabel(
+                                icon = TorrDeckIcons.Shield,
+                                iconTint = tokens.orange,
+                                title = "H&R 护航",
+                                subtitle = if (enabledHRRuleCount == 0) {
+                                    "配置站点保种规则，防止提前删种"
+                                } else {
+                                    "已启用 $enabledHRRuleCount 条站点保种规则"
+                                },
+                                trailingText = if (enabledHRRuleCount > 0) "$enabledHRRuleCount 条" else null,
+                                onClick = { appState.navigateToHRGuard() },
+                                modifier = Modifier.testTag("tools_hub_hr_guard_row")
+                            )
+                        }
                     }
                 }
             }
@@ -156,6 +221,29 @@ fun ToolsHubScreen(
                                 color = tokens.textPrimary.copy(alpha = 0.08f)
                             )
                             HubRowLabel(
+                                icon = TorrDeckIcons.Timer,
+                                iconTint = tokens.downloadBlue,
+                                title = "快捷限速与定时计划",
+                                subtitle = if (quickSpeedTargetServer == null) {
+                                    "请先添加下载服务器"
+                                } else {
+                                    "一键切换全局限速档位与定时备用限速"
+                                },
+                                trailingText = quickSpeedTargetServer?.name,
+                                onClick = {
+                                    if (quickSpeedTargetServer != null) {
+                                        quickSpeedServer = quickSpeedTargetServer
+                                    } else {
+                                        appState.showToast("请先添加下载服务器", isError = true)
+                                    }
+                                },
+                                modifier = Modifier.testTag("tools_hub_quick_speed_row")
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 62.dp),
+                                color = tokens.textPrimary.copy(alpha = 0.08f)
+                            )
+                            HubRowLabel(
                                 icon = TorrDeckIcons.Tune,
                                 iconTint = tokens.orange,
                                 title = "服务器设置",
@@ -169,5 +257,34 @@ fun ToolsHubScreen(
                 }
             }
         }
+    }
+
+    quickSpeedServer?.let { srv ->
+        val stats = appState.transferStateByServer[srv.id] ?: ServerTransferState()
+        QuickSpeedSheet(
+            serverName = srv.name,
+            serverType = srv.type,
+            transferState = stats,
+            preferences = quickSpeedPrefs,
+            presets = appState.settings.speedLimitPresets,
+            isLoadingPreferences = isLoadingQuickSpeedPrefs,
+            onApplyLimits = { dl, ul ->
+                appState.applyGlobalSpeedLimits(srv.id, dl, ul)
+            },
+            onToggleAltSpeed = { enabled ->
+                val currentAlt = appState.transferStateByServer[srv.id]?.useAltSpeedLimits == true
+                if (enabled != currentAlt) {
+                    scope.launch { appState.toggleAltSpeedLimits(srv) }
+                }
+            },
+            onSaveSchedule = { updated ->
+                quickSpeedPrefs = updated
+                appState.saveSpeedSchedule(srv.id, updated)
+            },
+            onUpdatePresets = { presets ->
+                appState.updateSpeedLimitPresets(presets)
+            },
+            onDismiss = { quickSpeedServer = null }
+        )
     }
 }

@@ -12,8 +12,11 @@ struct TorrentsDashboardView: View {
     @State private var showFilterSheet: Bool = false
     @State private var showSortSheet: Bool = false
     @State private var showChartPanel: Bool = false
+    @State private var showSavePresetSheet: Bool = false
+    @State private var showManagePresetsSheet: Bool = false
     @State private var torrentPendingSingleDelete: TorrentItem? = nil
     @State private var singleDeleteCrossSeedCount: Int = 0
+    @State private var singleDeleteHRWarning: HRGuardEngine.HRDeleteWarningSummary = .empty
     @State private var singleDeletePrepTask: Task<Void, Never>? = nil
     @State private var cachedChartBuckets: [ChartBarBucket] = []
     @State private var openedSwipeTorrentID: String? = nil
@@ -186,29 +189,55 @@ struct TorrentsDashboardView: View {
         .sheet(isPresented: $showSortSheet) {
             TorrentSortSheet()
         }
-        .confirmationDialog(
-            "删除种子：\(torrentPendingSingleDelete?.name ?? "")",
-            isPresented: Binding(
-                get: { torrentPendingSingleDelete != nil },
-                set: { if !$0 { torrentPendingSingleDelete = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let target = torrentPendingSingleDelete {
-                let crossCount = singleDeleteCrossSeedCount
-                Button("仅删除种子（保留文件）") {
+        .sheet(isPresented: $showSavePresetSheet) {
+            let previewPreset = SavedViewEngine.createPresetFromFilter(
+                name: "",
+                filter: appState.settings.savedFilter,
+                statusTab: appState.selectedStatusTab,
+                sortField: appState.settings.sortField,
+                sortAscending: !appState.settings.sortDescending
+            )
+            SaveFilterPresetSheet(
+                summaryTags: SavedFilterPresetSummary.tags(for: previewPreset),
+                onSave: { name in
+                    appState.saveCurrentFilterAsPreset(name: name)
+                }
+            )
+        }
+        .sheet(isPresented: $showManagePresetsSheet) {
+            ManageSavedPresetsSheet(
+                presets: appState.settings.savedFilterPresets,
+                activePresetId: appState.settings.savedFilter.activePresetId,
+                accentColor: appState.settings.accentColor,
+                onApply: { preset in
+                    appState.applySavedFilterPreset(preset)
+                },
+                onDelete: { preset in
+                    appState.deleteSavedFilterPreset(id: preset.id)
+                }
+            )
+        }
+        .sheet(item: $torrentPendingSingleDelete) { target in
+            SingleDeleteConfirmSheetView(
+                target: target,
+                crossSeedCount: singleDeleteCrossSeedCount,
+                hrSummary: singleDeleteHRWarning,
+                onCancel: {
+                    torrentPendingSingleDelete = nil
+                },
+                onDeleteTorrentOnly: {
+                    torrentPendingSingleDelete = nil
                     Task { await appState.deleteTorrentsSafely([target], deleteFiles: false, deleteCrossSeed: false) }
-                }
-                Button(crossCount > 0 ? "无辅种时删除文件 (另有辅种 \(crossCount))" : "删除种子并删除文件", role: .destructive) {
+                },
+                onDeleteWithFiles: {
+                    torrentPendingSingleDelete = nil
                     Task { await appState.deleteTorrentsSafely([target], deleteFiles: true, deleteCrossSeed: false) }
+                },
+                onDeleteWithCrossSeeds: {
+                    torrentPendingSingleDelete = nil
+                    Task { await appState.deleteTorrentsSafely([target], deleteFiles: true, deleteCrossSeed: true) }
                 }
-                if crossCount > 0 {
-                    Button("同时删除辅种与文件 (\(crossCount + 1))", role: .destructive) {
-                        Task { await appState.deleteTorrentsSafely([target], deleteFiles: true, deleteCrossSeed: true) }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            }
+            )
         }
         .task(id: chartCacheKey) {
             guard showChartPanel else { return }
@@ -262,6 +291,25 @@ struct TorrentsDashboardView: View {
             trackerBarChartCard
         }
         statusTabsStrip
+        if appState.settings.showSavedViewBar {
+            SavedViewChipBar(
+                savedPresets: appState.settings.savedFilterPresets,
+                activePresetId: appState.settings.savedFilter.activePresetId,
+                accentColor: appState.settings.accentColor,
+                onSelectPreset: { preset in
+                    appState.applySavedFilterPreset(preset)
+                },
+                onClearPreset: {
+                    appState.clearSavedFilterPreset()
+                },
+                onRequestSaveCurrent: {
+                    showSavePresetSheet = true
+                },
+                onOpenManageSheet: {
+                    showManagePresetsSheet = true
+                }
+            )
+        }
         if appState.navigation.selectedTab != .search,
            !appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             activeSearchFilterChip
@@ -689,6 +737,11 @@ struct TorrentsDashboardView: View {
         let isMultiSelect = appState.isMultiSelectMode
         let isSelected = isMultiSelect && appState.selectedTorrentIDs.contains(torrent.id)
         let diagnostic = appState.diagnosedIssueByTorrentID[torrent.id]
+        let hrEvaluation: HRGuardEngine.HREvaluation? = {
+            guard appState.settings.showHRBadgesInList, appState.hrRuleIndex.hasRules else { return nil }
+            let eval = appState.evaluateHR(for: torrent)
+            return eval.state == .untracked ? nil : eval
+        }()
         SwipeToDeleteRow(
             itemID: torrent.id,
             openedID: $openedSwipeTorrentID,
@@ -719,7 +772,8 @@ struct TorrentsDashboardView: View {
                 torrent: torrent,
                 isMultiSelectMode: isMultiSelect,
                 isSelected: isSelected,
-                diagnostic: diagnostic
+                diagnostic: diagnostic,
+                hrEvaluation: hrEvaluation
             )
             .equatable()
         }
@@ -727,6 +781,7 @@ struct TorrentsDashboardView: View {
 
     private func prepareSingleDeleteDialog(for torrent: TorrentItem) {
         singleDeletePrepTask?.cancel()
+        singleDeleteHRWarning = appState.summarizeDeleteRisk(for: [torrent])
         let serverPool = appState.torrentsByServer[torrent.serverID] ?? []
         if serverPool.count <= 200 {
             singleDeleteCrossSeedCount = TorrentEngine.findCrossSeeds(for: [torrent], within: serverPool).count
@@ -1327,28 +1382,116 @@ private struct StatMiniItem: View {
     }
 }
 
+private struct SingleDeleteConfirmSheetView: View {
+    let target: TorrentItem
+    let crossSeedCount: Int
+    let hrSummary: HRGuardEngine.HRDeleteWarningSummary
+    let onCancel: () -> Void
+    let onDeleteTorrentOnly: () -> Void
+    let onDeleteWithFiles: () -> Void
+    let onDeleteWithCrossSeeds: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if hrSummary.hasRisk {
+                    Section {
+                        HRDeleteWarningBanner(summary: hrSummary)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
+                }
+
+                Section("待删除种子") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(target.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(3)
+                        HStack(spacing: 8) {
+                            Text(Formatters.bytes(target.size))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            if !target.trackerDomain.isEmpty && target.trackerDomain != "无 Tracker" {
+                                Text("· \(target.trackerDomain)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+
+                    if crossSeedCount > 0 {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "link.circle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.subheadline)
+                                .padding(.top, 1)
+                            Text("检测到 \(crossSeedCount) 个关联辅种：选择“无辅种时删除文件”时，辅种保护会自动保留共享数据文件。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
+                Section("删除操作") {
+                    Button("仅删除种子（保留文件）", action: onDeleteTorrentOnly)
+
+                    Button(
+                        crossSeedCount > 0
+                            ? "无辅种时删除文件（另有辅种 \(crossSeedCount)）"
+                            : "删除种子并删除文件",
+                        role: .destructive,
+                        action: onDeleteWithFiles
+                    )
+
+                    if crossSeedCount > 0 {
+                        Button(
+                            "同时删除辅种与文件（共 \(crossSeedCount + 1) 个）",
+                            role: .destructive,
+                            action: onDeleteWithCrossSeeds
+                        )
+                    }
+                }
+            }
+            .navigationTitle("删除种子")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
 struct TorrentRowCard: View, Equatable {
     let torrent: TorrentItem
     let isMultiSelectMode: Bool
     let isSelected: Bool
     let diagnostic: TorrentTrackerDiagnostic?
+    let hrEvaluation: HRGuardEngine.HREvaluation?
 
     init(
         torrent: TorrentItem,
         isMultiSelectMode: Bool,
         isSelected: Bool,
-        diagnostic: TorrentTrackerDiagnostic? = nil
+        diagnostic: TorrentTrackerDiagnostic? = nil,
+        hrEvaluation: HRGuardEngine.HREvaluation? = nil
     ) {
         self.torrent = torrent
         self.isMultiSelectMode = isMultiSelectMode
         self.isSelected = isSelected
         self.diagnostic = diagnostic
+        self.hrEvaluation = hrEvaluation
     }
 
     nonisolated static func == (lhs: TorrentRowCard, rhs: TorrentRowCard) -> Bool {
         lhs.isMultiSelectMode == rhs.isMultiSelectMode
             && lhs.isSelected == rhs.isSelected
             && lhs.diagnostic == rhs.diagnostic
+            && lhs.hrEvaluation == rhs.hrEvaluation
             && lhs.torrent == rhs.torrent
     }
 
@@ -1418,8 +1561,19 @@ struct TorrentRowCard: View, Equatable {
                         }
                     }
 
-                    if diagnostic != nil || !torrent.trackerDomain.isEmpty || !torrent.category.isEmpty || !torrent.tags.isEmpty {
+                    let activeHREvaluation: HRGuardEngine.HREvaluation? = {
+                        guard let hrEvaluation, hrEvaluation.state != .untracked else { return nil }
+                        return hrEvaluation
+                    }()
+
+                    if activeHREvaluation != nil || diagnostic != nil || !torrent.trackerDomain.isEmpty || !torrent.category.isEmpty || !torrent.tags.isEmpty {
                         HStack(spacing: 6) {
+                            if let eval = activeHREvaluation {
+                                HRStatusBadge(evaluation: eval, compact: true)
+                                    .equatable()
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(2)
+                            }
                             if let diag = diagnostic {
                                 let badgeColor: Color = diag.isHardRed ? .red : .orange
                                 let badgePrefix = diag.isHardRed ? "红种" : "辅报错"
@@ -1430,6 +1584,7 @@ struct TorrentRowCard: View, Equatable {
                                     .background(badgeColor.opacity(0.16), in: Capsule())
                                     .foregroundStyle(badgeColor)
                                     .lineLimit(1)
+                                    .layoutPriority(1)
                             }
                             if !torrent.trackerDomain.isEmpty && torrent.trackerDomain != "无 Tracker" {
                                 Text(torrent.trackerDomain)
@@ -1446,6 +1601,7 @@ struct TorrentRowCard: View, Equatable {
                                     .padding(.vertical, 2)
                                     .background(.blue.opacity(0.14), in: Capsule())
                                     .foregroundStyle(.blue)
+                                    .lineLimit(1)
                             }
                             ForEach(torrent.tags.prefix(2), id: \.self) { tag in
                                 Text(tag)
@@ -1454,12 +1610,14 @@ struct TorrentRowCard: View, Equatable {
                                     .padding(.vertical, 2)
                                     .background(.purple.opacity(0.14), in: Capsule())
                                     .foregroundStyle(.purple)
+                                    .lineLimit(1)
                             }
-                            Spacer()
+                            Spacer(minLength: 4)
                             if torrent.eta > 0 && torrent.eta < 8_640_000 {
                                 Text("ETA \(Formatters.duration(torrent.eta))")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                     }

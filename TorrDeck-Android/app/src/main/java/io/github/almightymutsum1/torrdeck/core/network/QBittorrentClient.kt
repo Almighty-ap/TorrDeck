@@ -1710,6 +1710,22 @@ class QBittorrentClient(
         postForm("/api/v2/transfer/toggleSpeedLimitsMode", emptyList())
     }
 
+    override suspend fun setGlobalSpeedLimits(downloadLimit: Long, uploadLimit: Long) {
+        postForm("/api/v2/transfer/setDownloadLimit", listOf("limit" to max(0L, downloadLimit).toString()))
+        postForm("/api/v2/transfer/setUploadLimit", listOf("limit" to max(0L, uploadLimit).toString()))
+    }
+
+    override suspend fun testPortConnectivity(): Boolean {
+        val data = sendAuthorized(path = "/api/v2/transfer/info", method = "GET")
+        val dict = try {
+            TorrDeckJson.compact.parseToJsonElement(data.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Throwable) {
+            null
+        } ?: throw TorrentClientError.InvalidResponse("无法解析传输状态")
+        val status = dict.str("connection_status") ?: ""
+        return status == "connected"
+    }
+
     override suspend fun fetchPreferences(): ServerPreferences {
         val data = sendAuthorized(path = "/api/v2/app/preferences", method = "GET")
         val dict = try {
@@ -1718,12 +1734,25 @@ class QBittorrentClient(
             null
         } ?: throw TorrentClientError.InvalidResponse("无法解析服务器偏好设置")
 
+        val altSpeedEnabled = try {
+            val modeBytes = sendAuthorized(
+                path = "/api/v2/transfer/speedLimitsMode",
+                method = "GET",
+                allowFallback = false
+            )
+            modeBytes.toString(Charsets.UTF_8).trim() == "1"
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            synchronized(stateLock) { cachedTransferState.useAltSpeedLimits }
+        }
+
         return ServerPreferences(
             dlLimit = dict.longVal("dl_limit"),
             upLimit = dict.longVal("up_limit"),
             altDlLimit = dict.longVal("alt_dl_limit"),
             altUpLimit = dict.longVal("alt_up_limit"),
-            altSpeedEnabled = false,
+            altSpeedEnabled = altSpeedEnabled,
             savePath = dict.str("save_path") ?: "",
             tempPath = dict.str("temp_path") ?: "",
             tempPathEnabled = dict.boolVal("temp_path_enabled"),
@@ -1740,7 +1769,15 @@ class QBittorrentClient(
             maxRatioEnabled = dict.boolVal("max_ratio_enabled"),
             maxRatio = dict.doubleVal("max_ratio", -1.0),
             maxSeedingTimeEnabled = dict.boolVal("max_seeding_time_enabled"),
-            maxSeedingTime = dict.intVal("max_seeding_time", -1)
+            maxSeedingTime = dict.intVal("max_seeding_time", -1),
+            schedulerEnabled = dict.boolVal("scheduler_enabled"),
+            scheduleFromHour = dict.intVal("schedule_from_hour", 8).coerceIn(0, 23),
+            scheduleFromMinute = dict.intVal("schedule_from_min", 0).coerceIn(0, 59),
+            scheduleToHour = dict.intVal("schedule_to_hour", 20).coerceIn(0, 23),
+            scheduleToMinute = dict.intVal("schedule_to_min", 0).coerceIn(0, 59),
+            scheduleDaysMask = qbSchedulerDaysToMask(dict.intVal("scheduler_days", 0)),
+            listenPort = dict.intVal("listen_port", 0),
+            upnpEnabled = dict.boolVal("upnp")
         )
     }
 
@@ -1767,6 +1804,16 @@ class QBittorrentClient(
             put("max_ratio", prefs.maxRatio)
             put("max_seeding_time_enabled", prefs.maxSeedingTimeEnabled)
             put("max_seeding_time", prefs.maxSeedingTime)
+            put("scheduler_enabled", prefs.schedulerEnabled)
+            put("schedule_from_hour", prefs.scheduleFromHour.coerceIn(0, 23))
+            put("schedule_from_min", prefs.scheduleFromMinute.coerceIn(0, 59))
+            put("schedule_to_hour", prefs.scheduleToHour.coerceIn(0, 23))
+            put("schedule_to_min", prefs.scheduleToMinute.coerceIn(0, 59))
+            put("scheduler_days", maskToQbSchedulerDays(prefs.scheduleDaysMask))
+            if (prefs.listenPort in 1..65535) {
+                put("listen_port", prefs.listenPort)
+            }
+            put("upnp", prefs.upnpEnabled)
         }
         postForm(
             "/api/v2/app/setPreferences",
@@ -1851,8 +1898,45 @@ class QBittorrentClient(
             return null
         }
 
-        fun mergeServerState(current: ServerTransferState, dict: JsonObject): ServerTransferState =
-            current.copy(
+        fun qbSchedulerDaysToMask(qbDays: Int): Int = when (qbDays) {
+            0 -> 127
+            1 -> 62
+            2 -> 65
+            3 -> 2
+            4 -> 4
+            5 -> 8
+            6 -> 16
+            7 -> 32
+            8 -> 64
+            9 -> 1
+            else -> 127
+        }
+
+        fun maskToQbSchedulerDays(mask: Int): Int {
+            val normalized = mask and 127
+            return when (normalized) {
+                127 -> 0
+                62 -> 1
+                65 -> 2
+                2 -> 3
+                4 -> 4
+                8 -> 5
+                16 -> 6
+                32 -> 7
+                64 -> 8
+                1 -> 9
+                else -> when {
+                    normalized == 0 -> 0
+                    (normalized and 62) == normalized -> 1
+                    (normalized and 65) == normalized -> 2
+                    else -> 0
+                }
+            }
+        }
+
+        fun mergeServerState(current: ServerTransferState, dict: JsonObject): ServerTransferState {
+            val newStatus = dict.str("connection_status")
+            return current.copy(
                 dlInfoSpeed = dict.longOpt("dl_info_speed") ?: current.dlInfoSpeed,
                 upInfoSpeed = dict.longOpt("up_info_speed") ?: current.upInfoSpeed,
                 dlInfoData = dict.longOpt("dl_info_data") ?: current.dlInfoData,
@@ -1863,11 +1947,23 @@ class QBittorrentClient(
                 dlRateLimit = dict.longOpt("dl_rate_limit") ?: current.dlRateLimit,
                 upRateLimit = dict.longOpt("up_rate_limit") ?: current.upRateLimit,
                 useAltSpeedLimits = dict.boolOpt("use_alt_speed_limits") ?: current.useAltSpeedLimits,
-                connectionStatus = dict.str("connection_status") ?: current.connectionStatus
+                connectionStatus = newStatus ?: current.connectionStatus,
+                dhtNodes = dict.intOpt("dht_nodes") ?: current.dhtNodes,
+                totalPeerConnections = dict.intOpt("total_peer_connections") ?: current.totalPeerConnections,
+                queuedIoJobs = dict.intOpt("queued_io_jobs") ?: current.queuedIoJobs,
+                readCacheHits = dict.doubleOpt("read_cache_hits") ?: current.readCacheHits,
+                lastExternalAddressV4 = dict.str("last_external_address_v4") ?: current.lastExternalAddressV4,
+                portOpen = if (newStatus != null) {
+                    QBittorrentMaindataStreamParser.inferQbPortOpen(newStatus)
+                } else {
+                    current.portOpen
+                }
             )
+        }
 
-        fun parseServerState(dict: JsonObject): ServerTransferState =
-            ServerTransferState(
+        fun parseServerState(dict: JsonObject): ServerTransferState {
+            val rawStatus = dict.str("connection_status")
+            return ServerTransferState(
                 dlInfoSpeed = dict.longVal("dl_info_speed"),
                 upInfoSpeed = dict.longVal("up_info_speed"),
                 dlInfoData = dict.longVal("dl_info_data"),
@@ -1878,8 +1974,15 @@ class QBittorrentClient(
                 dlRateLimit = dict.longVal("dl_rate_limit"),
                 upRateLimit = dict.longVal("up_rate_limit"),
                 useAltSpeedLimits = dict.boolVal("use_alt_speed_limits"),
-                connectionStatus = dict.str("connection_status") ?: "connected"
+                connectionStatus = rawStatus ?: "connected",
+                dhtNodes = dict.intVal("dht_nodes"),
+                totalPeerConnections = dict.intVal("total_peer_connections"),
+                queuedIoJobs = dict.intVal("queued_io_jobs"),
+                readCacheHits = dict.doubleVal("read_cache_hits"),
+                lastExternalAddressV4 = dict.str("last_external_address_v4") ?: "",
+                portOpen = rawStatus?.let { QBittorrentMaindataStreamParser.inferQbPortOpen(it) }
             )
+        }
 
         fun mergeDeltaTorrent(
             existing: TorrentItem?,
@@ -1943,7 +2046,8 @@ class QBittorrentClient(
                 comment = rawDict.str("comment") ?: existing.comment,
                 hasTrackerWarning = rawDict.boolOpt("has_tracker_warning") ?: existing.hasTrackerWarning,
                 hasTrackerError = rawDict.boolOpt("has_tracker_error") ?: existing.hasTrackerError,
-                hasOtherAnnounceError = rawDict.boolOpt("has_other_announce_error") ?: existing.hasOtherAnnounceError
+                hasOtherAnnounceError = rawDict.boolOpt("has_other_announce_error") ?: existing.hasOtherAnnounceError,
+                isPrivate = rawDict.boolOpt("private") ?: existing.isPrivate
             )
         }
 
@@ -2010,7 +2114,8 @@ class QBittorrentClient(
                 trackerDomain = TorrentItem.extractTrackerDomain(trackerUrl),
                 hasTrackerWarning = dict.boolVal("has_tracker_warning"),
                 hasTrackerError = dict.boolVal("has_tracker_error"),
-                hasOtherAnnounceError = dict.boolVal("has_other_announce_error")
+                hasOtherAnnounceError = dict.boolVal("has_other_announce_error"),
+                isPrivate = dict.boolOpt("private")
             )
         }
 

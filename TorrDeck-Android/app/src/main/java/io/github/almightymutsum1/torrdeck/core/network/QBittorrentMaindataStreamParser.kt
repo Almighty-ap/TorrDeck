@@ -493,6 +493,12 @@ internal object QBittorrentMaindataStreamParser {
         return list
     }
 
+    internal fun inferQbPortOpen(connectionStatus: String): Boolean? = when (connectionStatus.lowercase()) {
+        "connected" -> true
+        "firewalled", "disconnected" -> false
+        else -> null
+    }
+
     private fun parseServerStateObject(
         reader: OkioJsonReader,
         base: ServerTransferState
@@ -508,6 +514,12 @@ internal object QBittorrentMaindataStreamParser {
         var upRateLimit = base.upRateLimit
         var useAltSpeedLimits = base.useAltSpeedLimits
         var connectionStatus = base.connectionStatus
+        var dhtNodes = base.dhtNodes
+        var totalPeerConnections = base.totalPeerConnections
+        var queuedIoJobs = base.queuedIoJobs
+        var readCacheHits = base.readCacheHits
+        var lastExternalAddressV4 = base.lastExternalAddressV4
+        var portOpen = base.portOpen
         var changed = false
 
         reader.forEachObjectField { key ->
@@ -522,7 +534,22 @@ internal object QBittorrentMaindataStreamParser {
                 "dl_rate_limit" -> reader.readLongOrNull()?.let { if (it != dlRateLimit) { dlRateLimit = it; changed = true } }
                 "up_rate_limit" -> reader.readLongOrNull()?.let { if (it != upRateLimit) { upRateLimit = it; changed = true } }
                 "use_alt_speed_limits" -> reader.readBooleanOrNull()?.let { if (it != useAltSpeedLimits) { useAltSpeedLimits = it; changed = true } }
-                "connection_status" -> reader.readStringOrNull()?.let { if (it != connectionStatus) { connectionStatus = it; changed = true } }
+                "connection_status" -> reader.readStringOrNull()?.let {
+                    if (it != connectionStatus) {
+                        connectionStatus = it
+                        changed = true
+                    }
+                    val inferred = inferQbPortOpen(it)
+                    if (inferred != portOpen) {
+                        portOpen = inferred
+                        changed = true
+                    }
+                }
+                "dht_nodes" -> reader.readIntOrNull()?.let { if (it != dhtNodes) { dhtNodes = it; changed = true } }
+                "total_peer_connections" -> reader.readIntOrNull()?.let { if (it != totalPeerConnections) { totalPeerConnections = it; changed = true } }
+                "queued_io_jobs" -> reader.readIntOrNull()?.let { if (it != queuedIoJobs) { queuedIoJobs = it; changed = true } }
+                "read_cache_hits" -> reader.readFlexibleDoubleOrNull()?.let { if (it != readCacheHits) { readCacheHits = it; changed = true } }
+                "last_external_address_v4" -> reader.readStringOrNull()?.let { if (it != lastExternalAddressV4) { lastExternalAddressV4 = it; changed = true } }
                 else -> reader.skipValue()
             }
         }
@@ -538,7 +565,13 @@ internal object QBittorrentMaindataStreamParser {
             dlRateLimit = dlRateLimit,
             upRateLimit = upRateLimit,
             useAltSpeedLimits = useAltSpeedLimits,
-            connectionStatus = connectionStatus
+            connectionStatus = connectionStatus,
+            dhtNodes = dhtNodes,
+            totalPeerConnections = totalPeerConnections,
+            queuedIoJobs = queuedIoJobs,
+            readCacheHits = readCacheHits,
+            lastExternalAddressV4 = lastExternalAddressV4,
+            portOpen = portOpen
         )
     }
 
@@ -563,6 +596,12 @@ internal object QBittorrentMaindataStreamParser {
         var fUpRateLimit = defaultBase.upRateLimit
         var fUseAltSpeedLimits = defaultBase.useAltSpeedLimits
         var fConnectionStatus = defaultBase.connectionStatus
+        var fDhtNodes = defaultBase.dhtNodes
+        var fTotalPeerConnections = defaultBase.totalPeerConnections
+        var fQueuedIoJobs = defaultBase.queuedIoJobs
+        var fReadCacheHits = defaultBase.readCacheHits
+        var fLastExternalAddressV4 = defaultBase.lastExternalAddressV4
+        var fPortOpen = defaultBase.portOpen
 
         var dDlInfoSpeed = existing.dlInfoSpeed
         var dUpInfoSpeed = existing.upInfoSpeed
@@ -575,6 +614,12 @@ internal object QBittorrentMaindataStreamParser {
         var dUpRateLimit = existing.upRateLimit
         var dUseAltSpeedLimits = existing.useAltSpeedLimits
         var dConnectionStatus = existing.connectionStatus
+        var dDhtNodes = existing.dhtNodes
+        var dTotalPeerConnections = existing.totalPeerConnections
+        var dQueuedIoJobs = existing.queuedIoJobs
+        var dReadCacheHits = existing.readCacheHits
+        var dLastExternalAddressV4 = existing.lastExternalAddressV4
+        var dPortOpen = existing.portOpen
         var deltaChanged = false
 
         reader.forEachObjectField { key ->
@@ -589,7 +634,24 @@ internal object QBittorrentMaindataStreamParser {
                 "dl_rate_limit" -> reader.readLongOrNull()?.let { fDlRateLimit = it; if (it != dDlRateLimit) { dDlRateLimit = it; deltaChanged = true } }
                 "up_rate_limit" -> reader.readLongOrNull()?.let { fUpRateLimit = it; if (it != dUpRateLimit) { dUpRateLimit = it; deltaChanged = true } }
                 "use_alt_speed_limits" -> reader.readBooleanOrNull()?.let { fUseAltSpeedLimits = it; if (it != dUseAltSpeedLimits) { dUseAltSpeedLimits = it; deltaChanged = true } }
-                "connection_status" -> reader.readStringOrNull()?.let { fConnectionStatus = it; if (it != dConnectionStatus) { dConnectionStatus = it; deltaChanged = true } }
+                "connection_status" -> reader.readStringOrNull()?.let {
+                    fConnectionStatus = it
+                    val inferred = inferQbPortOpen(it)
+                    fPortOpen = inferred
+                    if (it != dConnectionStatus) {
+                        dConnectionStatus = it
+                        deltaChanged = true
+                    }
+                    if (inferred != dPortOpen) {
+                        dPortOpen = inferred
+                        deltaChanged = true
+                    }
+                }
+                "dht_nodes" -> reader.readIntOrNull()?.let { fDhtNodes = it; if (it != dDhtNodes) { dDhtNodes = it; deltaChanged = true } }
+                "total_peer_connections" -> reader.readIntOrNull()?.let { fTotalPeerConnections = it; if (it != dTotalPeerConnections) { dTotalPeerConnections = it; deltaChanged = true } }
+                "queued_io_jobs" -> reader.readIntOrNull()?.let { fQueuedIoJobs = it; if (it != dQueuedIoJobs) { dQueuedIoJobs = it; deltaChanged = true } }
+                "read_cache_hits" -> reader.readFlexibleDoubleOrNull()?.let { fReadCacheHits = it; if (it != dReadCacheHits) { dReadCacheHits = it; deltaChanged = true } }
+                "last_external_address_v4" -> reader.readStringOrNull()?.let { fLastExternalAddressV4 = it; if (it != dLastExternalAddressV4) { dLastExternalAddressV4 = it; deltaChanged = true } }
                 else -> reader.skipValue()
             }
         }
@@ -605,7 +667,13 @@ internal object QBittorrentMaindataStreamParser {
             dlRateLimit = fDlRateLimit,
             upRateLimit = fUpRateLimit,
             useAltSpeedLimits = fUseAltSpeedLimits,
-            connectionStatus = fConnectionStatus
+            connectionStatus = fConnectionStatus,
+            dhtNodes = fDhtNodes,
+            totalPeerConnections = fTotalPeerConnections,
+            queuedIoJobs = fQueuedIoJobs,
+            readCacheHits = fReadCacheHits,
+            lastExternalAddressV4 = fLastExternalAddressV4,
+            portOpen = fPortOpen
         )
         val deltaState = if (!deltaChanged) {
             existing
@@ -621,7 +689,13 @@ internal object QBittorrentMaindataStreamParser {
                 dlRateLimit = dDlRateLimit,
                 upRateLimit = dUpRateLimit,
                 useAltSpeedLimits = dUseAltSpeedLimits,
-                connectionStatus = dConnectionStatus
+                connectionStatus = dConnectionStatus,
+                dhtNodes = dDhtNodes,
+                totalPeerConnections = dTotalPeerConnections,
+                queuedIoJobs = dQueuedIoJobs,
+                readCacheHits = dReadCacheHits,
+                lastExternalAddressV4 = dLastExternalAddressV4,
+                portOpen = dPortOpen
             )
         }
         return fullState to deltaState
@@ -688,6 +762,7 @@ internal object QBittorrentMaindataStreamParser {
         var fHasTrackerWarning = false
         var fHasTrackerError = false
         var fHasOtherAnnounceError = false
+        var fIsPrivate: Boolean? = null
 
         var dName = existing.name
         var dSize = existing.size
@@ -734,6 +809,7 @@ internal object QBittorrentMaindataStreamParser {
         var dHasTrackerWarning = existing.hasTrackerWarning
         var dHasTrackerError = existing.hasTrackerError
         var dHasOtherAnnounceError = existing.hasOtherAnnounceError
+        var dIsPrivate = existing.isPrivate
         var deltaChanged = false
 
         reader.forEachObjectField { key ->
@@ -802,6 +878,7 @@ internal object QBittorrentMaindataStreamParser {
                 "has_tracker_warning" -> reader.readBooleanOrNull()?.let { fHasTrackerWarning = it; if (it != dHasTrackerWarning) { dHasTrackerWarning = it; deltaChanged = true } }
                 "has_tracker_error" -> reader.readBooleanOrNull()?.let { fHasTrackerError = it; if (it != dHasTrackerError) { dHasTrackerError = it; deltaChanged = true } }
                 "has_other_announce_error" -> reader.readBooleanOrNull()?.let { fHasOtherAnnounceError = it; if (it != dHasOtherAnnounceError) { dHasOtherAnnounceError = it; deltaChanged = true } }
+                "private" -> reader.readBooleanOrNull()?.let { fIsPrivate = it; if (it != dIsPrivate) { dIsPrivate = it; deltaChanged = true } }
                 else -> reader.skipValue()
             }
         }
@@ -857,7 +934,8 @@ internal object QBittorrentMaindataStreamParser {
             trackerDomain = TorrentItem.extractTrackerDomain(fTracker),
             hasTrackerWarning = fHasTrackerWarning,
             hasTrackerError = fHasTrackerError,
-            hasOtherAnnounceError = fHasOtherAnnounceError
+            hasOtherAnnounceError = fHasOtherAnnounceError,
+            isPrivate = fIsPrivate
         )
         val deltaItem = if (!deltaChanged) {
             existing
@@ -907,7 +985,8 @@ internal object QBittorrentMaindataStreamParser {
                 comment = dComment,
                 hasTrackerWarning = dHasTrackerWarning,
                 hasTrackerError = dHasTrackerError,
-                hasOtherAnnounceError = dHasOtherAnnounceError
+                hasOtherAnnounceError = dHasOtherAnnounceError,
+                isPrivate = dIsPrivate
             )
         }
         return AmbiguousTorrentParseResult(
@@ -971,6 +1050,7 @@ internal object QBittorrentMaindataStreamParser {
         var hasTrackerWarning = false
         var hasTrackerError = false
         var hasOtherAnnounceError = false
+        var isPrivate: Boolean? = null
 
         reader.forEachObjectField { key ->
             when (key) {
@@ -1017,6 +1097,7 @@ internal object QBittorrentMaindataStreamParser {
                 "has_tracker_warning" -> reader.readBooleanOrNull()?.let { hasTrackerWarning = it }
                 "has_tracker_error" -> reader.readBooleanOrNull()?.let { hasTrackerError = it }
                 "has_other_announce_error" -> reader.readBooleanOrNull()?.let { hasOtherAnnounceError = it }
+                "private" -> reader.readBooleanOrNull()?.let { isPrivate = it }
                 else -> reader.skipValue()
             }
         }
@@ -1072,7 +1153,8 @@ internal object QBittorrentMaindataStreamParser {
             trackerDomain = TorrentItem.extractTrackerDomain(tracker),
             hasTrackerWarning = hasTrackerWarning,
             hasTrackerError = hasTrackerError,
-            hasOtherAnnounceError = hasOtherAnnounceError
+            hasOtherAnnounceError = hasOtherAnnounceError,
+            isPrivate = isPrivate
         )
         return FullTorrentParseResult(item = item, sawAddedOn = sawAddedOn)
     }
@@ -1130,6 +1212,7 @@ internal object QBittorrentMaindataStreamParser {
         var hasTrackerWarning = existing.hasTrackerWarning
         var hasTrackerError = existing.hasTrackerError
         var hasOtherAnnounceError = existing.hasOtherAnnounceError
+        var isPrivate = existing.isPrivate
         var changed = false
 
         reader.forEachObjectField { key ->
@@ -1195,6 +1278,7 @@ internal object QBittorrentMaindataStreamParser {
                 "has_tracker_warning" -> reader.readBooleanOrNull()?.let { if (it != hasTrackerWarning) { hasTrackerWarning = it; changed = true } }
                 "has_tracker_error" -> reader.readBooleanOrNull()?.let { if (it != hasTrackerError) { hasTrackerError = it; changed = true } }
                 "has_other_announce_error" -> reader.readBooleanOrNull()?.let { if (it != hasOtherAnnounceError) { hasOtherAnnounceError = it; changed = true } }
+                "private" -> reader.readBooleanOrNull()?.let { if (it != isPrivate) { isPrivate = it; changed = true } }
                 else -> reader.skipValue()
             }
         }
@@ -1246,7 +1330,8 @@ internal object QBittorrentMaindataStreamParser {
             comment = comment,
             hasTrackerWarning = hasTrackerWarning,
             hasTrackerError = hasTrackerError,
-            hasOtherAnnounceError = hasOtherAnnounceError
+            hasOtherAnnounceError = hasOtherAnnounceError,
+            isPrivate = isPrivate
         )
     }
 
@@ -1565,6 +1650,14 @@ internal object QBittorrentMaindataStreamParser {
             val raw = finishNumberIntoString(negative, prefixAcc, prefixDigits)
             return raw.toLongOrNull() ?: raw.toDoubleOrNull()?.toLong()
                 ?: throw MalformedMaindataJsonException("Invalid JSON number: $raw")
+        }
+
+        fun readFlexibleDoubleOrNull(): Double? {
+            val b = skipWhitespace()
+            if (b == '"'.code) {
+                return readString().trim().toDoubleOrNull()
+            }
+            return readDoubleOrNull()
         }
 
         fun readDoubleOrNull(): Double? {

@@ -21,8 +21,19 @@ struct TorrentAddSheet: View {
 
     @State private var showFileImporter: Bool = false
     @State private var isSubmitting: Bool = false
+    @State private var selectedPresetID: String? = nil
+    @State private var showSavePresetSheet: Bool = false
+    @State private var showManagePresetsSheet: Bool = false
+    @State private var isApplyingPreset: Bool = false
+    @State private var cachedPathSuggestions: [PathSuggestionEngine.PathSuggestion] = []
+
+    private var resolvedTargetServerID: UUID? {
+        targetServerID ?? appState.servers.first?.id
+    }
 
     var body: some View {
+        let currentServerIdString = resolvedTargetServerID?.uuidString
+
         NavigationStack {
             Form {
                 if !appState.servers.isEmpty {
@@ -33,6 +44,26 @@ struct TorrentAddSheet: View {
                             }
                         }
                     }
+                }
+
+                Section("快捷添加预设") {
+                    AddPresetSelectorRow(
+                        presets: appState.settings.addTorrentPresets,
+                        selectedPresetId: selectedPresetID,
+                        currentServerId: currentServerIdString,
+                        accentColor: appState.settings.accentColor,
+                        onSelectPreset: { preset in
+                            applyAddPreset(preset)
+                        },
+                        onRequestSaveCurrent: {
+                            showSavePresetSheet = true
+                        },
+                        onManagePresets: {
+                            showManagePresetsSheet = true
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
                 }
 
                 Section {
@@ -80,10 +111,23 @@ struct TorrentAddSheet: View {
                     TextField("保存路径 (留空使用默认路径)", text: $savePath)
                         .textInputAutocapitalization(.never)
                         .onChange(of: savePath) { _, newValue in
+                            guard !isApplyingPreset else { return }
                             if !newValue.isEmpty && autoTMM {
                                 autoTMM = false
                             }
                         }
+
+                    if !cachedPathSuggestions.isEmpty {
+                        SmartPathPickerChips(
+                            suggestions: cachedPathSuggestions,
+                            currentPath: savePath,
+                            accentColor: appState.settings.accentColor
+                        ) { path in
+                            autoTMM = false
+                            savePath = path
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    }
 
                     if !appState.scopedSavePaths.isEmpty {
                         DisclosureGroup("从已有路径快速填入") {
@@ -173,6 +217,7 @@ struct TorrentAddSheet: View {
             }
             .onAppear {
                 targetServerID = appState.activeServer?.id ?? appState.servers.first?.id
+                refreshPathSuggestions()
                 if !appState.pendingMagnetOrURLText.isEmpty {
                     urlsText = appState.pendingMagnetOrURLText
                     appState.pendingMagnetOrURLText = ""
@@ -182,7 +227,96 @@ struct TorrentAddSheet: View {
                     appState.pendingTorrentFiles = []
                 }
             }
+            .onChange(of: targetServerID) { _, _ in
+                refreshPathSuggestions()
+            }
+            .onChange(of: appState.settings.addTorrentPresets) { _, _ in
+                refreshPathSuggestions()
+            }
+            .sheet(isPresented: $showSavePresetSheet) {
+                let targetServerName = appState.servers.first(where: { $0.id == resolvedTargetServerID })?.name
+                let previewPreset = makeDraftPreset(name: "", bindCurrentServer: false)
+                SaveAddPresetSheet(
+                    currentServerName: targetServerName,
+                    summaryTags: AddTorrentPresetSummary.tags(for: previewPreset),
+                    onSave: { name, bindCurrentServer in
+                        let preset = makeDraftPreset(name: name, bindCurrentServer: bindCurrentServer)
+                        appState.saveAddTorrentPreset(preset)
+                        selectedPresetID = preset.id
+                    }
+                )
+            }
+            .sheet(isPresented: $showManagePresetsSheet) {
+                let serverNameById = Dictionary(
+                    uniqueKeysWithValues: appState.servers.map { ($0.id.uuidString, $0.name) }
+                )
+                ManageAddPresetsSheet(
+                    presets: appState.settings.addTorrentPresets,
+                    serverNameById: serverNameById,
+                    accentColor: appState.settings.accentColor,
+                    onDelete: { preset in
+                        if selectedPresetID == preset.id {
+                            selectedPresetID = nil
+                        }
+                        appState.deleteAddTorrentPreset(id: preset.id)
+                    },
+                    onSelect: { preset in
+                        applyAddPreset(preset)
+                    }
+                )
+            }
         }
+    }
+
+    private func refreshPathSuggestions() {
+        cachedPathSuggestions = appState.pathSuggestions(for: resolvedTargetServerID?.uuidString)
+    }
+
+    private func applyAddPreset(_ preset: AddTorrentPreset) {
+        isApplyingPreset = true
+        selectedPresetID = preset.id
+        savePath = preset.savePath
+        category = preset.category
+        tagsText = preset.tags.joined(separator: ", ")
+        startPaused = preset.paused
+        skipHashCheck = preset.skipHashCheck
+        if let presetAutoTmm = preset.autoTmm {
+            autoTMM = presetAutoTmm
+        } else if !preset.savePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            autoTMM = false
+        }
+        sequentialDownload = preset.sequentialDownload
+        firstLastPiecePrio = preset.firstLastPiecePrio
+        dlLimitKBText = preset.downloadLimitBytes > 0 ? "\(preset.downloadLimitBytes / 1024)" : ""
+        upLimitKBText = preset.uploadLimitBytes > 0 ? "\(preset.uploadLimitBytes / 1024)" : ""
+        Task { @MainActor in
+            isApplyingPreset = false
+        }
+    }
+
+    private func makeDraftPreset(name: String, bindCurrentServer: Bool) -> AddTorrentPreset {
+        let tags = tagsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let dlBytes = max(0, (Int64(dlLimitKBText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) * 1024)
+        let upBytes = max(0, (Int64(upLimitKBText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) * 1024)
+        let boundServerId: String? = bindCurrentServer ? resolvedTargetServerID?.uuidString : nil
+
+        return AddTorrentPreset(
+            name: name,
+            savePath: savePath.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: category.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: tags,
+            paused: startPaused,
+            skipHashCheck: skipHashCheck,
+            autoTmm: autoTMM,
+            sequentialDownload: sequentialDownload,
+            firstLastPiecePrio: firstLastPiecePrio,
+            downloadLimitBytes: dlBytes,
+            uploadLimitBytes: upBytes,
+            serverId: boundServerId
+        )
     }
 
     private func submit() async {

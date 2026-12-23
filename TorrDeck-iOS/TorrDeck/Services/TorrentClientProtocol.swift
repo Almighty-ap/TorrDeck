@@ -152,6 +152,8 @@ protocol TorrentClientProtocol: Sendable {
 
     func exportTorrent(_ torrent: TorrentItem) async throws -> Data
     func toggleAltSpeedLimits() async throws
+    func setGlobalSpeedLimits(downloadLimit: Int64, uploadLimit: Int64) async throws
+    func testPortConnectivity() async throws -> Bool
     func fetchPreferences() async throws -> ServerPreferences
     func updatePreferences(_ prefs: ServerPreferences) async throws
     func fetchServerLogs(lastKnownId: Int) async throws -> [QbLogEntry]
@@ -167,6 +169,12 @@ extension TorrentClientProtocol {
     }
 
     func invalidateInFlightNormalSync() async {}
+
+    func setGlobalSpeedLimits(downloadLimit: Int64, uploadLimit: Int64) async throws {}
+
+    func testPortConnectivity() async throws -> Bool {
+        false
+    }
 }
 
 enum QueueAction: String, Sendable {

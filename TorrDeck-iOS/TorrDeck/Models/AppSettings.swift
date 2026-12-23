@@ -161,6 +161,8 @@ struct TorrentFilterState: Codable, Hashable, Sendable {
     var minSizeMB: Double = 0
     var maxSizeMB: Double = 0
     var onlyTrackerIssues: Bool = false
+    var numeric: NumericFilterCriteria = NumericFilterCriteria()
+    var activePresetId: String? = nil
 
     init(
         selectedStates: Set<TorrentUnifiedState> = [],
@@ -170,7 +172,9 @@ struct TorrentFilterState: Codable, Hashable, Sendable {
         selectedSavePaths: Set<String> = [],
         minSizeMB: Double = 0,
         maxSizeMB: Double = 0,
-        onlyTrackerIssues: Bool = false
+        onlyTrackerIssues: Bool = false,
+        numeric: NumericFilterCriteria = NumericFilterCriteria(),
+        activePresetId: String? = nil
     ) {
         self.selectedStates = selectedStates
         self.selectedTrackers = selectedTrackers
@@ -180,6 +184,8 @@ struct TorrentFilterState: Codable, Hashable, Sendable {
         self.minSizeMB = minSizeMB
         self.maxSizeMB = maxSizeMB
         self.onlyTrackerIssues = onlyTrackerIssues
+        self.numeric = numeric
+        self.activePresetId = activePresetId
     }
 
     init(from decoder: Decoder) throws {
@@ -192,6 +198,8 @@ struct TorrentFilterState: Codable, Hashable, Sendable {
         minSizeMB = try c.decodeIfPresent(Double.self, forKey: .minSizeMB) ?? 0
         maxSizeMB = try c.decodeIfPresent(Double.self, forKey: .maxSizeMB) ?? 0
         onlyTrackerIssues = try c.decodeIfPresent(Bool.self, forKey: .onlyTrackerIssues) ?? false
+        numeric = try c.decodeIfPresent(NumericFilterCriteria.self, forKey: .numeric) ?? NumericFilterCriteria()
+        activePresetId = try c.decodeIfPresent(String.self, forKey: .activePresetId)
     }
 
     var isEmpty: Bool {
@@ -202,7 +210,8 @@ struct TorrentFilterState: Codable, Hashable, Sendable {
         selectedSavePaths.isEmpty &&
         minSizeMB <= 0 &&
         maxSizeMB <= 0 &&
-        !onlyTrackerIssues
+        !onlyTrackerIssues &&
+        numeric.isEmpty
     }
 
     mutating func clear() {
@@ -368,6 +377,12 @@ struct GlobalSettings: Codable, Hashable, Sendable {
     var redTorrentBadgeMode: RedTorrentBadgeMode = .off
     var acknowledgedRedTorrentCount: Int = 0
     var enablePeerGeoLookup: Bool = true
+    var savedFilterPresets: [SavedFilterPreset] = []
+    var speedLimitPresets: [SpeedLimitPreset] = SpeedLimitPreset.defaultPresets
+    var addTorrentPresets: [AddTorrentPreset] = []
+    var siteHRRules: [SiteHRRule] = []
+    var showHRBadgesInList: Bool = true
+    var showSavedViewBar: Bool = true
 
     init() {}
 
@@ -415,6 +430,12 @@ struct GlobalSettings: Codable, Hashable, Sendable {
         redTorrentBadgeMode = try c.decodeIfPresent(RedTorrentBadgeMode.self, forKey: .redTorrentBadgeMode) ?? .off
         acknowledgedRedTorrentCount = try c.decodeIfPresent(Int.self, forKey: .acknowledgedRedTorrentCount) ?? 0
         enablePeerGeoLookup = try c.decodeIfPresent(Bool.self, forKey: .enablePeerGeoLookup) ?? true
+        savedFilterPresets = try c.decodeIfPresent([SavedFilterPreset].self, forKey: .savedFilterPresets) ?? []
+        speedLimitPresets = try c.decodeIfPresent([SpeedLimitPreset].self, forKey: .speedLimitPresets) ?? SpeedLimitPreset.defaultPresets
+        addTorrentPresets = try c.decodeIfPresent([AddTorrentPreset].self, forKey: .addTorrentPresets) ?? []
+        siteHRRules = try c.decodeIfPresent([SiteHRRule].self, forKey: .siteHRRules) ?? []
+        showHRBadgesInList = try c.decodeIfPresent(Bool.self, forKey: .showHRBadgesInList) ?? true
+        showSavedViewBar = try c.decodeIfPresent(Bool.self, forKey: .showSavedViewBar) ?? true
     }
 
     var themeMode: AppThemeMode {

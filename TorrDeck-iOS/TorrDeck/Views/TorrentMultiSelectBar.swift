@@ -22,6 +22,7 @@ struct TorrentMultiSelectBar: View {
     @State private var batchTagsInput: String = ""
     @State private var batchLocationInput: String = ""
     @State private var batchMoveFiles: Bool = true
+    @State private var batchLocationSuggestions: [PathSuggestionEngine.PathSuggestion] = []
     @State private var dlLimitKBText: String = "0"
     @State private var ulLimitKBText: String = "0"
 
@@ -132,6 +133,11 @@ struct TorrentMultiSelectBar: View {
                     }
                     actionButton("路径", icon: "externaldrive", disabled: selected.isEmpty) {
                         batchLocationInput = selected.first?.savePath ?? ""
+                        let selectedServerIDs = Set(selected.map(\.serverID))
+                        let targetServerId: String? = selectedServerIDs.count == 1
+                            ? selectedServerIDs.first?.uuidString
+                            : appState.selectedServerID?.uuidString
+                        batchLocationSuggestions = appState.pathSuggestions(for: targetServerId)
                         showLocationSheet = true
                     }
                     actionButton("限速", icon: "speedometer", disabled: selected.isEmpty) {
@@ -221,6 +227,16 @@ struct TorrentMultiSelectBar: View {
                     Section("新保存路径") {
                         TextField("/downloads/...", text: $batchLocationInput)
                             .textInputAutocapitalization(.never)
+                        if !batchLocationSuggestions.isEmpty {
+                            SmartPathPickerChips(
+                                suggestions: batchLocationSuggestions,
+                                currentPath: batchLocationInput,
+                                accentColor: appState.settings.accentColor
+                            ) { path in
+                                batchLocationInput = path
+                            }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        }
                         Toggle("移动现有文件", isOn: $batchMoveFiles)
                     }
                     if !appState.scopedSavePaths.isEmpty {
@@ -381,11 +397,20 @@ private struct BatchDeleteConfirmSheetView: View {
     let onConfirm: () -> Void
 
     @State private var crossSeedCount: Int = 0
+    @State private var hrWarningSummary: HRGuardEngine.HRDeleteWarningSummary = .empty
 
     var body: some View {
         let totalSize = selected.reduce(Int64(0)) { $0 + $1.size }
         NavigationStack {
             Form {
+                if hrWarningSummary.hasRisk {
+                    Section {
+                        HRDeleteWarningBanner(summary: hrWarningSummary)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
+                }
+
                 Section("确认删除 \(selected.count) 个种子（共 \(Formatters.bytes(totalSize))）") {
                     Toggle("同时删除本地文件", isOn: $deleteFiles)
                     if deleteFiles {
@@ -409,7 +434,11 @@ private struct BatchDeleteConfirmSheetView: View {
                     Button("确认删除", role: .destructive, action: onConfirm)
                 }
             }
+            .onAppear {
+                hrWarningSummary = appState.summarizeDeleteRisk(for: selected)
+            }
             .task {
+                hrWarningSummary = appState.summarizeDeleteRisk(for: selected)
                 let poolSnapshot = appState.allTorrents
                 let targets = selected
                 let count = await Task.detached(priority: .userInitiated) {
@@ -419,6 +448,6 @@ private struct BatchDeleteConfirmSheetView: View {
                 crossSeedCount = count
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }

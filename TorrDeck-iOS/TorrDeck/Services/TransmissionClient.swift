@@ -17,6 +17,7 @@ actor TransmissionClient: TorrentClientProtocol {
     private var syncRid: Int = 0
     private var syncGateLocked: Bool = false
     private var syncGateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cachedPortOpen: Bool? = nil
 
     private static let torrentFields: [String] = [
         "id", "hashString", "name", "totalSize", "percentDone", "status",
@@ -28,7 +29,8 @@ actor TransmissionClient: TorrentClientProtocol {
         "downloadLimit", "downloadLimited", "uploadLimit", "uploadLimited",
         "seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode",
         "queuePosition", "error", "errorString",
-        "isFinished", "isStalled", "bandwidthPriority"
+        "isFinished", "isStalled", "bandwidthPriority",
+        "magnetLink", "comment", "sequentialDownload", "isPrivate"
     ]
 
     private static let widgetTorrentFields: [String] = [
@@ -287,6 +289,11 @@ actor TransmissionClient: TorrentClientProtocol {
         let curStats = statsArgs["current-stats"] as? [String: Any]
         let cumStats = statsArgs["cumulative-stats"] as? [String: Any]
 
+        let dlLimitEnabled = (sessionArgs["speed-limit-down-enabled"] as? Bool) ?? false
+        let upLimitEnabled = (sessionArgs["speed-limit-up-enabled"] as? Bool) ?? false
+        let dlLimitKb = (sessionArgs["speed-limit-down"] as? Int64) ?? Int64((sessionArgs["speed-limit-down"] as? Int) ?? 0)
+        let upLimitKb = (sessionArgs["speed-limit-up"] as? Int64) ?? Int64((sessionArgs["speed-limit-up"] as? Int) ?? 0)
+
         let transfer = ServerTransferState(
             dlInfoSpeed: dlSpeed,
             upInfoSpeed: upSpeed,
@@ -295,10 +302,11 @@ actor TransmissionClient: TorrentClientProtocol {
             alltimeDl: (cumStats?["downloadedBytes"] as? Int64) ?? 0,
             alltimeUl: (cumStats?["uploadedBytes"] as? Int64) ?? 0,
             freeSpaceOnDisk: freeSpace,
-            dlRateLimit: Int64(((sessionArgs["speed-limit-down"] as? Int) ?? 0)) * 1024,
-            upRateLimit: Int64(((sessionArgs["speed-limit-up"] as? Int) ?? 0)) * 1024,
+            dlRateLimit: dlLimitEnabled ? dlLimitKb * 1024 : 0,
+            upRateLimit: upLimitEnabled ? upLimitKb * 1024 : 0,
             useAltSpeedLimits: (sessionArgs["alt-speed-enabled"] as? Bool) ?? false,
-            connectionStatus: "connected"
+            connectionStatus: cachedPortOpen == false ? "firewalled" : "connected",
+            portOpen: cachedPortOpen
         )
 
         let mergeStart = ContinuousClock.now
@@ -401,6 +409,11 @@ actor TransmissionClient: TorrentClientProtocol {
         let curStats = statsArgs["current-stats"] as? [String: Any]
         let cumStats = statsArgs["cumulative-stats"] as? [String: Any]
 
+        let dlLimitEnabled = (sessionArgs["speed-limit-down-enabled"] as? Bool) ?? false
+        let upLimitEnabled = (sessionArgs["speed-limit-up-enabled"] as? Bool) ?? false
+        let dlLimitKb = (sessionArgs["speed-limit-down"] as? Int64) ?? Int64((sessionArgs["speed-limit-down"] as? Int) ?? 0)
+        let upLimitKb = (sessionArgs["speed-limit-up"] as? Int64) ?? Int64((sessionArgs["speed-limit-up"] as? Int) ?? 0)
+
         let transfer = ServerTransferState(
             dlInfoSpeed: dlSpeed,
             upInfoSpeed: upSpeed,
@@ -409,10 +422,11 @@ actor TransmissionClient: TorrentClientProtocol {
             alltimeDl: (cumStats?["downloadedBytes"] as? Int64) ?? 0,
             alltimeUl: (cumStats?["uploadedBytes"] as? Int64) ?? 0,
             freeSpaceOnDisk: freeSpace,
-            dlRateLimit: Int64(((sessionArgs["speed-limit-down"] as? Int) ?? 0)) * 1024,
-            upRateLimit: Int64(((sessionArgs["speed-limit-up"] as? Int) ?? 0)) * 1024,
+            dlRateLimit: dlLimitEnabled ? dlLimitKb * 1024 : 0,
+            upRateLimit: upLimitEnabled ? upLimitKb * 1024 : 0,
             useAltSpeedLimits: (sessionArgs["alt-speed-enabled"] as? Bool) ?? false,
-            connectionStatus: "connected"
+            connectionStatus: cachedPortOpen == false ? "firewalled" : "connected",
+            portOpen: cachedPortOpen
         )
         let rawList = (torrentArgs["torrents"] as? [[String: Any]]) ?? []
         let items = rawList.map { Self.parseTrTorrent($0, serverID: server.id) }
@@ -599,7 +613,7 @@ actor TransmissionClient: TorrentClientProtocol {
             autoTmm: false,
             forceStart: false,
             superSeeding: false,
-            sequentialDownload: false,
+            sequentialDownload: (dict["sequentialDownload"] as? Bool) ?? false,
             firstLastPiecePrio: false,
             dlLimit: dlLimited ? int64Val("downloadLimit") * 1024 : 0,
             upLimit: upLimited ? int64Val("uploadLimit") * 1024 : 0,
@@ -614,7 +628,8 @@ actor TransmissionClient: TorrentClientProtocol {
             inlineTrackers: trackers,
             inlinePeers: peers,
             inlineFiles: files,
-            trackerDomain: TorrentItem.extractTrackerDomain(from: primaryTracker)
+            trackerDomain: TorrentItem.extractTrackerDomain(from: primaryTracker),
+            isPrivate: dict["isPrivate"] as? Bool
         )
     }
 
@@ -1004,6 +1019,26 @@ actor TransmissionClient: TorrentClientProtocol {
         _ = try await rpcCall(method: "session-set", arguments: ["alt-speed-enabled": !enabled])
     }
 
+    func setGlobalSpeedLimits(downloadLimit: Int64, uploadLimit: Int64) async throws {
+        let dlEnabled = downloadLimit > 0
+        let upEnabled = uploadLimit > 0
+        let dlKbps = dlEnabled ? max(1, downloadLimit / 1024) : 0
+        let upKbps = upEnabled ? max(1, uploadLimit / 1024) : 0
+        _ = try await rpcCall(method: "session-set", arguments: [
+            "speed-limit-down-enabled": dlEnabled,
+            "speed-limit-down": dlKbps,
+            "speed-limit-up-enabled": upEnabled,
+            "speed-limit-up": upKbps
+        ])
+    }
+
+    func testPortConnectivity() async throws -> Bool {
+        let args = try await rpcCall(method: "port-test")
+        let isOpen = (args["port-is-open"] as? Bool) ?? false
+        cachedPortOpen = isOpen
+        return isOpen
+    }
+
     func fetchPreferences() async throws -> ServerPreferences {
         let d = try await rpcCall(method: "session-get")
         let dlEnabled = (d["speed-limit-down-enabled"] as? Bool) ?? false
@@ -1012,6 +1047,9 @@ actor TransmissionClient: TorrentClientProtocol {
         let upKb = (d["speed-limit-up"] as? Int64) ?? Int64((d["speed-limit-up"] as? Int) ?? 0)
         let altDlKb = (d["alt-speed-down"] as? Int64) ?? Int64((d["alt-speed-down"] as? Int) ?? 0)
         let altUpKb = (d["alt-speed-up"] as? Int64) ?? Int64((d["alt-speed-up"] as? Int) ?? 0)
+        let beginMinutes = max(0, min(1439, (d["alt-speed-time-begin"] as? Int) ?? (8 * 60)))
+        let endMinutes = max(0, min(1439, (d["alt-speed-time-end"] as? Int) ?? (20 * 60)))
+        let scheduleDaysMask = ((d["alt-speed-time-day"] as? Int) ?? 127) & 127
 
         return ServerPreferences(
             dlLimit: dlEnabled ? dlKb * 1024 : 0,
@@ -1035,16 +1073,26 @@ actor TransmissionClient: TorrentClientProtocol {
             maxRatioEnabled: (d["seedRatioLimited"] as? Bool) ?? false,
             maxRatio: (d["seedRatioLimit"] as? Double) ?? 2.0,
             maxSeedingTimeEnabled: (d["idle-seeding-limit-enabled"] as? Bool) ?? false,
-            maxSeedingTime: (d["idle-seeding-limit"] as? Int) ?? 30
+            maxSeedingTime: (d["idle-seeding-limit"] as? Int) ?? 30,
+            schedulerEnabled: (d["alt-speed-time-enabled"] as? Bool) ?? false,
+            scheduleFromHour: beginMinutes / 60,
+            scheduleFromMinute: beginMinutes % 60,
+            scheduleToHour: endMinutes / 60,
+            scheduleToMinute: endMinutes % 60,
+            scheduleDaysMask: scheduleDaysMask,
+            listenPort: (d["peer-port"] as? Int) ?? 0,
+            upnpEnabled: (d["port-forwarding-enabled"] as? Bool) ?? false
         )
     }
 
     func updatePreferences(_ prefs: ServerPreferences) async throws {
-        let args: [String: Any] = [
+        let beginMinutes = max(0, min(23, prefs.scheduleFromHour)) * 60 + max(0, min(59, prefs.scheduleFromMinute))
+        let endMinutes = max(0, min(23, prefs.scheduleToHour)) * 60 + max(0, min(59, prefs.scheduleToMinute))
+        var args: [String: Any] = [
             "speed-limit-down-enabled": prefs.dlLimit > 0,
-            "speed-limit-down": max(0, prefs.dlLimit / 1024),
+            "speed-limit-down": prefs.dlLimit > 0 ? max(1, prefs.dlLimit / 1024) : 0,
             "speed-limit-up-enabled": prefs.upLimit > 0,
-            "speed-limit-up": max(0, prefs.upLimit / 1024),
+            "speed-limit-up": prefs.upLimit > 0 ? max(1, prefs.upLimit / 1024) : 0,
             "alt-speed-down": max(0, prefs.altDlLimit / 1024),
             "alt-speed-up": max(0, prefs.altUpLimit / 1024),
             "alt-speed-enabled": prefs.altSpeedEnabled,
@@ -1060,8 +1108,16 @@ actor TransmissionClient: TorrentClientProtocol {
             "seedRatioLimited": prefs.maxRatioEnabled,
             "seedRatioLimit": max(0, prefs.maxRatio),
             "idle-seeding-limit-enabled": prefs.maxSeedingTimeEnabled,
-            "idle-seeding-limit": max(0, prefs.maxSeedingTime)
+            "idle-seeding-limit": max(0, prefs.maxSeedingTime),
+            "alt-speed-time-enabled": prefs.schedulerEnabled,
+            "alt-speed-time-begin": beginMinutes,
+            "alt-speed-time-end": endMinutes,
+            "alt-speed-time-day": prefs.scheduleDaysMask & 127,
+            "port-forwarding-enabled": prefs.upnpEnabled
         ]
+        if (1...65535).contains(prefs.listenPort) {
+            args["peer-port"] = prefs.listenPort
+        }
         _ = try await rpcCall(method: "session-set", arguments: args)
     }
 

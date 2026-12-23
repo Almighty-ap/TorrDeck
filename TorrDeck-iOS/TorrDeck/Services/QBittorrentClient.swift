@@ -1001,6 +1001,23 @@ actor QBittorrentClient: TorrentClientProtocol {
             if let v = dict[key] as? Double { return Int64(v) }
             return nil
         }
+        func intOpt(_ key: String) -> Int? {
+            if let v = dict[key] as? Int { return v }
+            if let v = dict[key] as? Int64 { return Int(clamping: v) }
+            if let v = dict[key] as? Double, v.isFinite { return Int(v) }
+            return nil
+        }
+        func doubleOrStringOpt(_ key: String) -> Double? {
+            if let v = dict[key] as? Double, v.isFinite { return v }
+            if let v = dict[key] as? Int { return Double(v) }
+            if let v = dict[key] as? Int64 { return Double(v) }
+            if let s = dict[key] as? String {
+                let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "%", with: "")
+                if let d = Double(cleaned), d.isFinite { return d }
+            }
+            return nil
+        }
         if let v = int64Opt("dl_info_speed") { next.dlInfoSpeed = v }
         if let v = int64Opt("up_info_speed") { next.upInfoSpeed = v }
         if let v = int64Opt("dl_info_data") { next.dlInfoData = v }
@@ -1011,7 +1028,15 @@ actor QBittorrentClient: TorrentClientProtocol {
         if let v = int64Opt("dl_rate_limit") { next.dlRateLimit = v }
         if let v = int64Opt("up_rate_limit") { next.upRateLimit = v }
         if let v = dict["use_alt_speed_limits"] as? Bool { next.useAltSpeedLimits = v }
-        if let v = dict["connection_status"] as? String { next.connectionStatus = v }
+        if let v = dict["connection_status"] as? String {
+            next.connectionStatus = v
+            next.portOpen = QBittorrentMaindataParser.inferPortOpen(from: v)
+        }
+        if let v = intOpt("dht_nodes") { next.dhtNodes = v }
+        if let v = intOpt("total_peer_connections") { next.totalPeerConnections = v }
+        if let v = intOpt("queued_io_jobs") { next.queuedIoJobs = v }
+        if let v = doubleOrStringOpt("read_cache_hits") { next.readCacheHits = v }
+        if let v = dict["last_external_address_v4"] as? String { next.lastExternalAddressV4 = v }
         return next
     }
 
@@ -1088,6 +1113,7 @@ actor QBittorrentClient: TorrentClientProtocol {
         if let v = rawDict["has_tracker_warning"] as? Bool { item.hasTrackerWarning = v }
         if let v = rawDict["has_tracker_error"] as? Bool { item.hasTrackerError = v }
         if let v = rawDict["has_other_announce_error"] as? Bool { item.hasOtherAnnounceError = v }
+        if let v = rawDict["private"] as? Bool { item.isPrivate = v }
         return item
     }
 
@@ -1159,30 +1185,13 @@ actor QBittorrentClient: TorrentClientProtocol {
             trackerDomain: TorrentItem.extractTrackerDomain(from: trackerUrl),
             hasTrackerWarning: (dict["has_tracker_warning"] as? Bool) ?? false,
             hasTrackerError: (dict["has_tracker_error"] as? Bool) ?? false,
-            hasOtherAnnounceError: (dict["has_other_announce_error"] as? Bool) ?? false
+            hasOtherAnnounceError: (dict["has_other_announce_error"] as? Bool) ?? false,
+            isPrivate: dict["private"] as? Bool
         )
     }
 
     static func parseServerState(_ dict: [String: Any]) -> ServerTransferState {
-        func int64Val(_ key: String) -> Int64 {
-            if let v = dict[key] as? Int64 { return v }
-            if let v = dict[key] as? Int { return Int64(v) }
-            if let v = dict[key] as? Double { return Int64(v) }
-            return 0
-        }
-        return ServerTransferState(
-            dlInfoSpeed: int64Val("dl_info_speed"),
-            upInfoSpeed: int64Val("up_info_speed"),
-            dlInfoData: int64Val("dl_info_data"),
-            upInfoData: int64Val("up_info_data"),
-            alltimeDl: int64Val("alltime_dl"),
-            alltimeUl: int64Val("alltime_ul"),
-            freeSpaceOnDisk: int64Val("free_space_on_disk"),
-            dlRateLimit: int64Val("dl_rate_limit"),
-            upRateLimit: int64Val("up_rate_limit"),
-            useAltSpeedLimits: (dict["use_alt_speed_limits"] as? Bool) ?? false,
-            connectionStatus: (dict["connection_status"] as? String) ?? "connected"
-        )
+        mergeServerState(ServerTransferState(), with: dict)
     }
 
     func addTorrents(_ request: AddTorrentRequest) async throws {
@@ -1968,8 +1977,76 @@ actor QBittorrentClient: TorrentClientProtocol {
         }
     }
 
+    nonisolated static func qbSchedulerDaysToMask(_ qbDays: Int) -> Int {
+        switch qbDays {
+        case 0: return 127
+        case 1: return 62
+        case 2: return 65
+        case 3: return 2
+        case 4: return 4
+        case 5: return 8
+        case 6: return 16
+        case 7: return 32
+        case 8: return 64
+        case 9: return 1
+        default: return 127
+        }
+    }
+
+    nonisolated static func maskToQbSchedulerDays(_ mask: Int) -> Int {
+        switch mask & 127 {
+        case 127: return 0
+        case 62: return 1
+        case 65: return 2
+        case 2: return 3
+        case 4: return 4
+        case 8: return 5
+        case 16: return 6
+        case 32: return 7
+        case 64: return 8
+        case 1: return 9
+        default: return 0
+        }
+    }
+
     func toggleAltSpeedLimits() async throws {
         try await postForm("/api/v2/transfer/toggleSpeedLimitsMode", params: [])
+    }
+
+    func setGlobalSpeedLimits(downloadLimit: Int64, uploadLimit: Int64) async throws {
+        let dl = max(0, downloadLimit)
+        let ul = max(0, uploadLimit)
+        try await postForm("/api/v2/transfer/setDownloadLimit", params: [("limit", "\(dl)")])
+        try await postForm("/api/v2/transfer/setUploadLimit", params: [("limit", "\(ul)")])
+    }
+
+    func testPortConnectivity() async throws -> Bool {
+        let data = try await sendAuthorized(path: "/api/v2/transfer/info", method: "GET")
+        let state = try QBittorrentMaindataParser.parseWidgetTransferInfo(data)
+        let isOpen = state.connectionStatus.lowercased() == "connected"
+        cachedTransferState.connectionStatus = state.connectionStatus
+        cachedTransferState.portOpen = isOpen
+        return isOpen
+    }
+
+    private func fetchAltSpeedLimitsModeOptional() async throws -> Bool? {
+        do {
+            let data = try await sendAuthorized(
+                path: "/api/v2/transfer/speedLimitsMode",
+                method: "GET",
+                forceReprobe: false,
+                allowFallback: false
+            )
+            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if text == "1" { return true }
+            if text == "0" { return false }
+            return nil
+        } catch {
+            if error.isTaskCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
+            return nil
+        }
     }
 
     func fetchPreferences() async throws -> ServerPreferences {
@@ -1977,12 +2054,17 @@ actor QBittorrentClient: TorrentClientProtocol {
         guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw TorrentClientError.invalidResponse("无法解析服务器偏好设置")
         }
+        let fetchedAltMode = try await fetchAltSpeedLimitsModeOptional()
+        let resolvedAltSpeedEnabled = fetchedAltMode
+            ?? (dict["use_alt_speed_limits"] as? Bool)
+            ?? cachedTransferState.useAltSpeedLimits
+
         return ServerPreferences(
             dlLimit: (dict["dl_limit"] as? Int64) ?? Int64((dict["dl_limit"] as? Int) ?? 0),
             upLimit: (dict["up_limit"] as? Int64) ?? Int64((dict["up_limit"] as? Int) ?? 0),
             altDlLimit: (dict["alt_dl_limit"] as? Int64) ?? Int64((dict["alt_dl_limit"] as? Int) ?? 0),
             altUpLimit: (dict["alt_up_limit"] as? Int64) ?? Int64((dict["alt_up_limit"] as? Int) ?? 0),
-            altSpeedEnabled: false,
+            altSpeedEnabled: resolvedAltSpeedEnabled,
             savePath: (dict["save_path"] as? String) ?? "",
             tempPath: (dict["temp_path"] as? String) ?? "",
             tempPathEnabled: (dict["temp_path_enabled"] as? Bool) ?? false,
@@ -1999,12 +2081,20 @@ actor QBittorrentClient: TorrentClientProtocol {
             maxRatioEnabled: (dict["max_ratio_enabled"] as? Bool) ?? false,
             maxRatio: (dict["max_ratio"] as? Double) ?? -1,
             maxSeedingTimeEnabled: (dict["max_seeding_time_enabled"] as? Bool) ?? false,
-            maxSeedingTime: (dict["max_seeding_time"] as? Int) ?? -1
+            maxSeedingTime: (dict["max_seeding_time"] as? Int) ?? -1,
+            schedulerEnabled: (dict["scheduler_enabled"] as? Bool) ?? false,
+            scheduleFromHour: (dict["schedule_from_hour"] as? Int) ?? 8,
+            scheduleFromMinute: (dict["schedule_from_min"] as? Int) ?? 0,
+            scheduleToHour: (dict["schedule_to_hour"] as? Int) ?? 20,
+            scheduleToMinute: (dict["schedule_to_min"] as? Int) ?? 0,
+            scheduleDaysMask: Self.qbSchedulerDaysToMask((dict["scheduler_days"] as? Int) ?? 0),
+            listenPort: (dict["listen_port"] as? Int) ?? 0,
+            upnpEnabled: (dict["upnp"] as? Bool) ?? false
         )
     }
 
     func updatePreferences(_ prefs: ServerPreferences) async throws {
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "dl_limit": prefs.dlLimit,
             "up_limit": prefs.upLimit,
             "alt_dl_limit": prefs.altDlLimit,
@@ -2025,8 +2115,18 @@ actor QBittorrentClient: TorrentClientProtocol {
             "max_ratio_enabled": prefs.maxRatioEnabled,
             "max_ratio": prefs.maxRatio,
             "max_seeding_time_enabled": prefs.maxSeedingTimeEnabled,
-            "max_seeding_time": prefs.maxSeedingTime
+            "max_seeding_time": prefs.maxSeedingTime,
+            "scheduler_enabled": prefs.schedulerEnabled,
+            "schedule_from_hour": max(0, min(23, prefs.scheduleFromHour)),
+            "schedule_from_min": max(0, min(59, prefs.scheduleFromMinute)),
+            "schedule_to_hour": max(0, min(23, prefs.scheduleToHour)),
+            "schedule_to_min": max(0, min(59, prefs.scheduleToMinute)),
+            "scheduler_days": Self.maskToQbSchedulerDays(prefs.scheduleDaysMask),
+            "upnp": prefs.upnpEnabled
         ]
+        if (1...65535).contains(prefs.listenPort) {
+            payload["listen_port"] = prefs.listenPort
+        }
         let jsonData = try JSONSerialization.data(withJSONObject: payload)
         let jsonStr = String(data: jsonData, encoding: .utf8) ?? "{}"
         try await postForm("/api/v2/app/setPreferences", params: [("json", jsonStr)])

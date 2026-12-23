@@ -61,6 +61,7 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.TorrentItem
+import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRDeleteWarningBanner
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LiquidGlassCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
@@ -340,8 +341,12 @@ fun TorrentMultiSelectBar(
     }
 
     if (showLocationSheet) {
+        val batchLocationServerId = remember(selected, appState.selectedServerID) {
+            selected.map { it.serverID }.distinct().singleOrNull() ?: appState.selectedServerID
+        }
         BatchLocationSheetDialog(
             appState = appState,
+            serverId = batchLocationServerId,
             locationInput = batchLocationInput,
             onLocationInputChange = { batchLocationInput = it },
             moveFiles = batchMoveFiles,
@@ -429,6 +434,9 @@ private fun BatchDeleteConfirmSheetDialog(
     val tokens = LocalTorrDeckTheme.current
     var crossSeedCount by remember { mutableIntStateOf(0) }
     val totalSize = remember(selected) { selected.sumOf { it.size.coerceAtLeast(0L) } }
+    val hrDeleteRisk = remember(selected, appState.hrRuleIndex) {
+        appState.summarizeDeleteRisk(selected)
+    }
 
     LaunchedEffect(selected, appState.allTorrents) {
         val poolSnapshot = appState.allTorrents
@@ -450,6 +458,7 @@ private fun BatchDeleteConfirmSheetDialog(
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold).withTabularDigits(),
             color = tokens.textSecondary
         )
+        HRDeleteWarningBanner(summary = hrDeleteRisk)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -647,6 +656,7 @@ private fun BatchTagsSheetDialog(
 @Composable
 private fun BatchLocationSheetDialog(
     appState: AppState,
+    serverId: String?,
     locationInput: String,
     onLocationInputChange: (String) -> Unit,
     moveFiles: Boolean,
@@ -655,6 +665,14 @@ private fun BatchLocationSheetDialog(
     onConfirm: () -> Unit
 ) {
     val tokens = LocalTorrDeckTheme.current
+    val pathSuggestions = remember(
+        serverId,
+        appState.torrentsByServer,
+        appState.categoriesByServer,
+        appState.settings.addTorrentPresets
+    ) {
+        appState.pathSuggestions(serverId)
+    }
     BatchModalScaffold(
         title = "批量更改路径",
         confirmLabel = "确定",
@@ -670,6 +688,13 @@ private fun BatchLocationSheetDialog(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        if (pathSuggestions.isNotEmpty()) {
+            SmartPathPickerChips(
+                suggestions = pathSuggestions,
+                currentPath = locationInput,
+                onSelectPath = onLocationInputChange
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,

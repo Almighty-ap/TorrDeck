@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
+import io.github.almightymutsum1.torrdeck.core.model.AddTorrentPreset
+import io.github.almightymutsum1.torrdeck.core.model.newUuidString
 import io.github.almightymutsum1.torrdeck.core.network.AddTorrentRequest
 import io.github.almightymutsum1.torrdeck.core.network.TorrentFileUpload
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalGlassCapabilities
@@ -91,7 +93,48 @@ fun TorrentAddSheet(
 
     var showServerMenu by remember { mutableStateOf(false) }
     var showSavePathPicker by remember { mutableStateOf(false) }
+    var selectedPresetId by remember { mutableStateOf<String?>(null) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showManagePresetsSheet by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
+
+    val visiblePresets = remember(appState.settings.addTorrentPresets, targetServerId) {
+        appState.settings.addTorrentPresets.filter { preset ->
+            preset.serverId.isNullOrBlank() || preset.serverId == targetServerId
+        }
+    }
+    val pathSuggestions = remember(
+        targetServerId,
+        appState.torrentsByServer,
+        appState.categoriesByServer,
+        appState.settings.addTorrentPresets
+    ) {
+        appState.pathSuggestions(targetServerId)
+    }
+
+    fun applyAddPreset(preset: AddTorrentPreset) {
+        selectedPresetId = preset.id
+        savePath = preset.savePath
+        category = preset.category
+        tagsText = preset.tags.joinToString(", ")
+        startPaused = preset.paused
+        skipHashCheck = preset.skipHashCheck
+        preset.autoTmm?.let { autoTMM = it } ?: run {
+            if (preset.savePath.isNotBlank()) autoTMM = false
+        }
+        sequentialDownload = preset.sequentialDownload
+        firstLastPiecePrio = preset.firstLastPiecePrio
+        dlLimitKBText = if (preset.downloadLimitBytes > 0L) {
+            (preset.downloadLimitBytes / 1024L).toString()
+        } else {
+            ""
+        }
+        upLimitKBText = if (preset.uploadLimitBytes > 0L) {
+            (preset.uploadLimitBytes / 1024L).toString()
+        } else {
+            ""
+        }
+    }
 
     LaunchedEffect(Unit) {
         targetServerId = appState.activeServer?.id ?: appState.servers.firstOrNull()?.id
@@ -267,6 +310,14 @@ fun TorrentAddSheet(
                 }
             }
 
+            AddPresetSelectorRow(
+                presets = visiblePresets,
+                selectedPresetId = selectedPresetId,
+                onSelectPreset = { preset -> applyAddPreset(preset) },
+                onRequestSaveCurrent = { showSavePresetDialog = true },
+                onManagePresets = { showManagePresetsSheet = true }
+            )
+
             AddSectionBlock(title = "种子链接 / 文件") {
                 OutlinedTextField(
                     value = urlsText,
@@ -359,6 +410,17 @@ fun TorrentAddSheet(
                         .fillMaxWidth()
                         .testTag("add_torrent_save_path_input")
                 )
+
+                if (pathSuggestions.isNotEmpty()) {
+                    SmartPathPickerChips(
+                        suggestions = pathSuggestions,
+                        currentPath = savePath,
+                        onSelectPath = { path ->
+                            autoTMM = false
+                            savePath = path
+                        }
+                    )
+                }
 
                 if (appState.scopedSavePaths.isNotEmpty()) {
                     Row(
@@ -504,6 +566,59 @@ fun TorrentAddSheet(
                 }
             }
         }
+    }
+
+    if (showSavePresetDialog) {
+        val currentServerName = appState.servers.firstOrNull { it.id == targetServerId }?.name
+        val defaultPresetName = category.trim().ifBlank {
+            savePath.trim().substringAfterLast('/').substringAfterLast('\\')
+        }
+        SaveAddPresetDialog(
+            defaultName = defaultPresetName,
+            currentServerName = currentServerName,
+            onDismiss = { showSavePresetDialog = false },
+            onConfirm = { name, bindCurrentServer ->
+                showSavePresetDialog = false
+                val tags = tagsText.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                val dlBytes = (dlLimitKBText.trim().toLongOrNull() ?: 0L).coerceAtLeast(0L) * 1024L
+                val upBytes = (upLimitKBText.trim().toLongOrNull() ?: 0L).coerceAtLeast(0L) * 1024L
+                val newPreset = AddTorrentPreset(
+                    id = newUuidString(),
+                    name = name,
+                    savePath = savePath.trim(),
+                    category = category.trim(),
+                    tags = tags,
+                    paused = startPaused,
+                    skipHashCheck = skipHashCheck,
+                    autoTmm = autoTMM,
+                    sequentialDownload = sequentialDownload,
+                    firstLastPiecePrio = firstLastPiecePrio,
+                    downloadLimitBytes = dlBytes,
+                    uploadLimitBytes = upBytes,
+                    serverId = if (bindCurrentServer) targetServerId else null
+                )
+                appState.saveAddTorrentPreset(newPreset)
+                selectedPresetId = newPreset.id
+            }
+        )
+    }
+
+    if (showManagePresetsSheet) {
+        val serverNameById = remember(appState.servers) {
+            appState.servers.associate { it.id to it.name }
+        }
+        ManageAddPresetsSheet(
+            presets = appState.settings.addTorrentPresets,
+            onDelete = { preset ->
+                if (selectedPresetId == preset.id) {
+                    selectedPresetId = null
+                }
+                appState.deleteAddTorrentPreset(preset.id)
+            },
+            onSelect = { preset -> applyAddPreset(preset) },
+            serverNameById = serverNameById,
+            onDismiss = { showManagePresetsSheet = false }
+        )
     }
 }
 

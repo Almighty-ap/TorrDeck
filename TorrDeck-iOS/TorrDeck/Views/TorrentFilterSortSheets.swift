@@ -18,6 +18,7 @@ struct TorrentFilterSheet: View {
         let draft: TorrentFilterState
         let crossCalculation: Bool
         let diagnosedIssueIDs: Set<String>
+        let hrRuleIndex: HRGuardEngine.HRRuleIndex
     }
 
     private var facetsTaskKey: FacetsTaskKey {
@@ -26,8 +27,28 @@ struct TorrentFilterSheet: View {
             selectedServerID: appState.selectedServerID,
             draft: draft,
             crossCalculation: appState.settings.crossCalculation,
-            diagnosedIssueIDs: appState.diagnosedIssueIDs
+            diagnosedIssueIDs: appState.diagnosedIssueIDs,
+            hrRuleIndex: appState.hrRuleIndex
         )
+    }
+
+    private var isSelectedServerTransmission: Bool {
+        appState.selectedServerID.flatMap { sid in
+            appState.servers.first(where: { $0.id == sid })?.type == .transmission
+        } ?? false
+    }
+
+    private var activeFilterCount: Int {
+        var count = 0
+        if draft.onlyTrackerIssues { count += 1 }
+        if (Double(minMBText) ?? 0) > 0 || (Double(maxMBText) ?? 0) > 0 { count += 1 }
+        count += draft.selectedStates.count
+        count += draft.selectedTrackers.count
+        count += draft.selectedCategories.count
+        count += draft.selectedTags.count
+        count += draft.selectedSavePaths.count
+        count += draft.numeric.activeCount
+        return count
     }
 
     var body: some View {
@@ -51,6 +72,12 @@ struct TorrentFilterSheet: View {
                     }
                     .tint(.red)
                 }
+
+                NumericFilterEditorSection(
+                    criteria: $draft.numeric,
+                    hasHRRules: appState.hrRuleIndex.hasRules,
+                    accentColor: appState.settings.accentColor
+                )
 
                 Section("种子大小范围 (MB，0 为不限制)") {
                     HStack {
@@ -98,22 +125,31 @@ struct TorrentFilterSheet: View {
                     selected: $draft.selectedSavePaths
                 )
             }
-            .navigationTitle("筛选种子")
+            .navigationTitle(activeFilterCount > 0 ? "筛选种子 (\(activeFilterCount))" : "筛选种子")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("重置") {
+                    Button(activeFilterCount > 0 ? "重置 (\(activeFilterCount))" : "重置") {
                         draft.clear()
                         minMBText = ""
                         maxMBText = ""
                     }
+                    .disabled(activeFilterCount == 0 && draft.isEmpty)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("应用") {
                         draft.minSizeMB = Double(minMBText) ?? 0
                         draft.maxSizeMB = Double(maxMBText) ?? 0
+                        let previous = appState.settings.savedFilter
+                        if draft != previous {
+                            draft.activePresetId = nil
+                        }
                         appState.settings.savedFilter = draft
-                        appState.saveSettings()
+                        if draft.numeric != previous.numeric {
+                            appState.updateNumericFilter(draft.numeric)
+                        } else {
+                            appState.saveSettings()
+                        }
                         appState.showToast(draft.isEmpty ? "已清除筛选条件" : "已应用筛选条件")
                         dismiss()
                     }
@@ -129,7 +165,10 @@ struct TorrentFilterSheet: View {
                         allTorrents: appState.scopedTorrents,
                         filterState: initialDraft,
                         crossCalculation: appState.settings.crossCalculation,
-                        diagnosedIssueIDs: appState.diagnosedIssueIDs
+                        diagnosedIssueIDs: appState.diagnosedIssueIDs,
+                        hrIndex: appState.hrRuleIndex,
+                        nowEpochSeconds: Int64(Date().timeIntervalSince1970),
+                        isTransmission: isSelectedServerTransmission
                     )
                 }
             }
@@ -138,12 +177,18 @@ struct TorrentFilterSheet: View {
                 let currentDraft = draft
                 let crossCalc = appState.settings.crossCalculation
                 let diagnosed = appState.diagnosedIssueIDs
+                let hrIndex = appState.hrRuleIndex
+                let nowEpochSeconds = Int64(Date().timeIntervalSince1970)
+                let isTransmission = isSelectedServerTransmission
                 if pool.count <= 100 {
                     computedFacets = TorrentEngine.computeFilterFacets(
                         allTorrents: pool,
                         filterState: currentDraft,
                         crossCalculation: crossCalc,
-                        diagnosedIssueIDs: diagnosed
+                        diagnosedIssueIDs: diagnosed,
+                        hrIndex: hrIndex,
+                        nowEpochSeconds: nowEpochSeconds,
+                        isTransmission: isTransmission
                     )
                     return
                 }
@@ -152,7 +197,10 @@ struct TorrentFilterSheet: View {
                         allTorrents: pool,
                         filterState: currentDraft,
                         crossCalculation: crossCalc,
-                        diagnosedIssueIDs: diagnosed
+                        diagnosedIssueIDs: diagnosed,
+                        hrIndex: hrIndex,
+                        nowEpochSeconds: nowEpochSeconds,
+                        isTransmission: isTransmission
                     )
                 }.value
                 guard !Task.isCancelled else { return }
