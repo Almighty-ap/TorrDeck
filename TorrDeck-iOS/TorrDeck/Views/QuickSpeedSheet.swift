@@ -741,7 +741,7 @@ struct QuickSpeedSheet: View {
                                             } label: {
                                                 Text(day.shortLabel)
                                                     .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(isSelected ? .white : .primary)
+                                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
                                                     .frame(maxWidth: .infinity)
                                                     .frame(height: 34)
                                                     .background(
@@ -808,7 +808,7 @@ struct QuickSpeedSheet: View {
         } label: {
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(isSelected ? .white : .primary)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(

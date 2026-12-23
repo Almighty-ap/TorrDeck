@@ -439,7 +439,7 @@ private struct HRDualProgressBars: View {
                 Spacer(minLength: 4)
                 Text(valueText)
                     .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(satisfied ? .green : .primary)
+                    .foregroundStyle(satisfied ? Color.green : Color.primary)
             }
 
             GeometryReader { geo in
@@ -873,7 +873,7 @@ struct HRGuardView: View {
                 VStack(spacing: 10) {
                     Image(systemName: rules.isEmpty ? "shield.slash" : "checkmark.shield.fill")
                         .font(.largeTitle)
-                        .foregroundStyle(rules.isEmpty ? .secondary : .green)
+                        .foregroundStyle(rules.isEmpty ? Color.secondary : Color.green)
                     Text(rules.isEmpty ? "暂无生效的 H&R 规则" : "当前无未达标 H&R 任务")
                         .font(.headline)
                     Text(
@@ -1099,7 +1099,7 @@ struct HRGuardView: View {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: rule.trackerDomain == "*" ? "globe" : "shield.lefthalf.filled")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(rule.enabled ? accentColor : .secondary)
+                        .foregroundStyle(rule.enabled ? accentColor : Color.secondary)
                         .frame(width: 32, height: 32)
                         .background(
                             (rule.enabled ? accentColor : Color.secondary).opacity(0.14),
@@ -1786,7 +1786,7 @@ struct HRRuleEditorSheet: View {
         } label: {
             Text(label)
                 .font(.caption2.weight(.medium).monospaced())
-                .foregroundStyle(isSelected ? .white : .primary)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(
@@ -1801,7 +1801,7 @@ struct HRRuleEditorSheet: View {
         Button(action: action) {
             Text(title)
                 .font(.caption2.weight(.medium).monospacedDigit())
-                .foregroundStyle(isSelected ? .white : .primary)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(

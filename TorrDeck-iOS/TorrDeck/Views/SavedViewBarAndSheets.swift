@@ -540,7 +540,7 @@ struct NumericFilterEditorSection: View {
                 .lineLimit(1)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .foregroundStyle(isSelected ? .white : .primary)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .background(
                     isSelected ? accentColor : Color(.tertiarySystemFill),
                     in: Capsule()
@@ -771,7 +771,7 @@ struct ManageSavedPresetsSheet: View {
                 HStack(alignment: .center, spacing: 8) {
                     Image(systemName: "bookmark.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isActive ? accentColor : .secondary)
+                        .foregroundStyle(isActive ? accentColor : Color.secondary)
 
                     Text(preset.name)
                         .font(.headline)

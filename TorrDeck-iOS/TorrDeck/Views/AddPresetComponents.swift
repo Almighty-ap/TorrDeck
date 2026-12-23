@@ -398,13 +398,13 @@ struct SmartPathPickerChips: View {
 
                                 Text(shortPath)
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(isSelected ? .white : .primary)
+                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
                                     .lineLimit(1)
 
                                 if item.torrentCount > 0 {
                                     Text("\(item.torrentCount)")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(isSelected ? .white.opacity(0.95) : .secondary)
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Color.secondary)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(
