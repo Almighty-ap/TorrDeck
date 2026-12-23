@@ -825,8 +825,8 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertTrue(first.fullUpdate)
         XCTAssertEqual(first.torrents.count, 2)
         let fields = (torrentGetArgsHistory.first?["fields"] as? [String]) ?? []
-        XCTAssertTrue(fields.contains("comment"))
-        XCTAssertTrue(fields.contains("magnetLink"))
+        XCTAssertFalse(fields.contains("comment"))
+        XCTAssertFalse(fields.contains("magnetLink"))
         XCTAssertTrue(fields.contains("sequentialDownload"))
         XCTAssertTrue(fields.contains("isPrivate"))
         XCTAssertFalse(fields.contains("peers"))

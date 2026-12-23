@@ -2049,10 +2049,10 @@ class ProtocolClientTests {
             assertEquals(0L, sync.transferState.dlRateLimit)
             assertEquals(200L * 1024L, sync.transferState.upRateLimit)
 
-            // TORRENT_FIELDS includes newly added fields & parseTrTorrent parses them
+            // TORRENT_FIELDS keeps detail-only comment/magnetLink pruned while fetching lightweight sequentialDownload/isPrivate
             val requestedFields = torrentGetFields.get()
-            assertTrue(requestedFields.contains("magnetLink"))
-            assertTrue(requestedFields.contains("comment"))
+            assertFalse(requestedFields.contains("magnetLink"))
+            assertFalse(requestedFields.contains("comment"))
             assertTrue(requestedFields.contains("sequentialDownload"))
             assertTrue(requestedFields.contains("isPrivate"))
 

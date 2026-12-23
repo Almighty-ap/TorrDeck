@@ -2051,20 +2051,23 @@ actor QBittorrentClient: TorrentClientProtocol {
 
     func fetchPreferences() async throws -> ServerPreferences {
         let data = try await sendAuthorized(path: "/api/v2/app/preferences", method: "GET")
+        var (prefs, dictAltSpeed) = try Self.decodePreferences(from: data)
+        let fetchedAltMode = try await fetchAltSpeedLimitsModeOptional()
+        prefs.altSpeedEnabled = fetchedAltMode ?? dictAltSpeed ?? cachedTransferState.useAltSpeedLimits
+        return prefs
+    }
+
+    private nonisolated static func decodePreferences(from data: Data) throws -> (ServerPreferences, Bool?) {
         guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw TorrentClientError.invalidResponse("无法解析服务器偏好设置")
         }
-        let fetchedAltMode = try await fetchAltSpeedLimitsModeOptional()
-        let resolvedAltSpeedEnabled = fetchedAltMode
-            ?? (dict["use_alt_speed_limits"] as? Bool)
-            ?? cachedTransferState.useAltSpeedLimits
-
-        return ServerPreferences(
+        let dictAltSpeed = dict["use_alt_speed_limits"] as? Bool
+        let prefs = ServerPreferences(
             dlLimit: (dict["dl_limit"] as? Int64) ?? Int64((dict["dl_limit"] as? Int) ?? 0),
             upLimit: (dict["up_limit"] as? Int64) ?? Int64((dict["up_limit"] as? Int) ?? 0),
             altDlLimit: (dict["alt_dl_limit"] as? Int64) ?? Int64((dict["alt_dl_limit"] as? Int) ?? 0),
             altUpLimit: (dict["alt_up_limit"] as? Int64) ?? Int64((dict["alt_up_limit"] as? Int) ?? 0),
-            altSpeedEnabled: resolvedAltSpeedEnabled,
+            altSpeedEnabled: dictAltSpeed ?? false,
             savePath: (dict["save_path"] as? String) ?? "",
             tempPath: (dict["temp_path"] as? String) ?? "",
             tempPathEnabled: (dict["temp_path_enabled"] as? Bool) ?? false,
@@ -2091,6 +2094,7 @@ actor QBittorrentClient: TorrentClientProtocol {
             listenPort: (dict["listen_port"] as? Int) ?? 0,
             upnpEnabled: (dict["upnp"] as? Bool) ?? false
         )
+        return (prefs, dictAltSpeed)
     }
 
     func updatePreferences(_ prefs: ServerPreferences) async throws {

@@ -877,7 +877,7 @@ class TransmissionClient(
             "seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode",
             "queuePosition", "error", "errorString",
             "isFinished", "isStalled", "bandwidthPriority",
-            "magnetLink", "comment", "sequentialDownload", "isPrivate"
+            "sequentialDownload", "isPrivate"
         )
 
         private fun parseTrackerStatsItem(ts: JsonObject): TorrentTracker {

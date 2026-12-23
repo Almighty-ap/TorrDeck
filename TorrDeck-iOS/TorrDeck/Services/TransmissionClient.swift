@@ -30,7 +30,7 @@ actor TransmissionClient: TorrentClientProtocol {
         "seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode",
         "queuePosition", "error", "errorString",
         "isFinished", "isStalled", "bandwidthPriority",
-        "magnetLink", "comment", "sequentialDownload", "isPrivate"
+        "sequentialDownload", "isPrivate"
     ]
 
     private static let widgetTorrentFields: [String] = [
