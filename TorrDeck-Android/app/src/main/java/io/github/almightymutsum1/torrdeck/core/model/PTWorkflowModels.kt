@@ -1,69 +1,6 @@
 package io.github.almightymutsum1.torrdeck.core.model
 
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-
-@Serializable
-enum class HRFilterMode {
-    @SerialName("all")
-    ALL,
-
-    @SerialName("atRisk")
-    AT_RISK,
-
-    @SerialName("satisfied")
-    SATISFIED;
-
-    val rawValue: String
-        get() = when (this) {
-            ALL -> "all"
-            AT_RISK -> "atRisk"
-            SATISFIED -> "satisfied"
-        }
-
-    val displayName: String
-        get() = when (this) {
-            ALL -> "全部"
-            AT_RISK -> "未过 H&R"
-            SATISFIED -> "已过 H&R"
-        }
-
-    companion object {
-        fun fromRaw(raw: String): HRFilterMode = when (raw) {
-            "atRisk" -> AT_RISK
-            "satisfied" -> SATISFIED
-            else -> ALL
-        }
-    }
-}
-
-@Serializable
-enum class HRSatisfyMode {
-    @SerialName("any")
-    ANY,
-
-    @SerialName("all")
-    ALL;
-
-    val rawValue: String
-        get() = when (this) {
-            ANY -> "any"
-            ALL -> "all"
-        }
-
-    val displayName: String
-        get() = when (this) {
-            ANY -> "满足时长或分享率之一"
-            ALL -> "时长与分享率皆需满足"
-        }
-
-    companion object {
-        fun fromRaw(raw: String): HRSatisfyMode = when (raw) {
-            "all" -> ALL
-            else -> ANY
-        }
-    }
-}
 
 @Serializable
 data class NumericFilterCriteria(
@@ -72,8 +9,7 @@ data class NumericFilterCriteria(
     val minSizeBytes: Long? = null,
     val maxSizeBytes: Long? = null,
     val inactiveDaysMin: Int? = null,
-    val maxSeeders: Int? = null,
-    val hrFilterMode: HRFilterMode = HRFilterMode.ALL
+    val maxSeeders: Int? = null
 ) {
     val isEmpty: Boolean
         get() = minRatio == null &&
@@ -81,8 +17,7 @@ data class NumericFilterCriteria(
             minSizeBytes == null &&
             maxSizeBytes == null &&
             inactiveDaysMin == null &&
-            maxSeeders == null &&
-            hrFilterMode == HRFilterMode.ALL
+            maxSeeders == null
 
     val activeCount: Int
         get() {
@@ -93,7 +28,6 @@ data class NumericFilterCriteria(
             if (maxSizeBytes != null) count++
             if (inactiveDaysMin != null) count++
             if (maxSeeders != null) count++
-            if (hrFilterMode != HRFilterMode.ALL) count++
             return count
         }
 }
@@ -113,8 +47,7 @@ data class SavedFilterPreset(
     val minSizeBytes: Long? = null,
     val maxSizeBytes: Long? = null,
     val inactiveDaysMin: Int? = null,
-    val maxSeeders: Int? = null,
-    val hrFilterMode: HRFilterMode = HRFilterMode.ALL
+    val maxSeeders: Int? = null
 ) {
     fun toNumericCriteria(): NumericFilterCriteria = NumericFilterCriteria(
         minRatio = minRatio,
@@ -122,8 +55,7 @@ data class SavedFilterPreset(
         minSizeBytes = minSizeBytes,
         maxSizeBytes = maxSizeBytes,
         inactiveDaysMin = inactiveDaysMin,
-        maxSeeders = maxSeeders,
-        hrFilterMode = hrFilterMode
+        maxSeeders = maxSeeders
     )
 }
 
@@ -143,24 +75,43 @@ data class SpeedLimitPreset(
                 uploadLimitBytes = 0L
             ),
             SpeedLimitPreset(
-                id = "preset_light",
-                name = "日常轻限",
-                downloadLimitBytes = 10_485_760L,
-                uploadLimitBytes = 5_242_880L
-            ),
-            SpeedLimitPreset(
-                id = "preset_seed_cap",
-                name = "保种控上",
+                id = "preset_anti_ban",
+                name = "防封上传",
                 downloadLimitBytes = 0L,
-                uploadLimitBytes = 10_485_760L
+                uploadLimitBytes = 1_572_864L
             ),
             SpeedLimitPreset(
-                id = "preset_eco",
-                name = "观影低占",
-                downloadLimitBytes = 2_097_152L,
-                uploadLimitBytes = 1_048_576L
+                id = "preset_daily_seed",
+                name = "日常保种",
+                downloadLimitBytes = 0L,
+                uploadLimitBytes = 3_145_728L
             )
         )
+
+        val builtInIds: Set<String> = setOf(
+            "preset_unlimited",
+            "preset_anti_ban",
+            "preset_daily_seed"
+        )
+
+        private val legacyDefaultSignatures: List<Triple<String, Long, Long>> = listOf(
+            Triple("preset_unlimited", 0L, 0L),
+            Triple("preset_light", 10_485_760L, 5_242_880L),
+            Triple("preset_seed_cap", 0L, 10_485_760L),
+            Triple("preset_eco", 2_097_152L, 1_048_576L)
+        )
+
+        fun migrateLegacyDefaultsIfUntouched(presets: List<SpeedLimitPreset>): List<SpeedLimitPreset> {
+            if (presets.size != legacyDefaultSignatures.size) return presets
+            val matchesLegacy = presets.indices.all { idx ->
+                val preset = presets[idx]
+                val signature = legacyDefaultSignatures[idx]
+                preset.id == signature.first &&
+                    preset.downloadLimitBytes == signature.second &&
+                    preset.uploadLimitBytes == signature.third
+            }
+            return if (matchesLegacy) defaultPresets else presets
+        }
     }
 }
 
@@ -179,15 +130,4 @@ data class AddTorrentPreset(
     val downloadLimitBytes: Long = 0L,
     val uploadLimitBytes: Long = 0L,
     val serverId: String? = null
-)
-
-@Serializable
-data class SiteHRRule(
-    val id: String = newUuidString(),
-    val trackerDomain: String,
-    val displayName: String,
-    val minSeedingHours: Double,
-    val minRatio: Double,
-    val satisfyMode: HRSatisfyMode = HRSatisfyMode.ANY,
-    val enabled: Boolean = true
 )

@@ -1,6 +1,5 @@
 package io.github.almightymutsum1.torrdeck.core.engine
 
-import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
 import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
 import io.github.almightymutsum1.torrdeck.core.model.SavedFilterPreset
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
@@ -31,18 +30,6 @@ object SavedViewEngine {
     )
 
     val builtInViews: List<BuiltInSavedView> = listOf(
-        BuiltInSavedView(
-            id = "builtin_hr_risk",
-            name = "未过 H&R",
-            subtitle = "尚未满足保种规则",
-            preset = SavedFilterPreset(
-                id = "builtin_hr_risk",
-                name = "未过 H&R",
-                sortField = TorrentSortField.ADDED_ON.rawValue,
-                sortAscending = false,
-                hrFilterMode = HRFilterMode.AT_RISK
-            )
-        ),
         BuiltInSavedView(
             id = "builtin_stale_30d",
             name = "30天零活跃",
@@ -97,7 +84,6 @@ object SavedViewEngine {
     fun matchesNumericCriteria(
         torrent: TorrentItem,
         criteria: NumericFilterCriteria,
-        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
         nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
         isTransmission: Boolean = false
     ): Boolean {
@@ -147,20 +133,6 @@ object SavedViewEngine {
             // skip maxSeeders filtering on TR to avoid false matches.
             if (maxSeeders >= 0 && !isTransmission) {
                 if (torrent.numComplete !in 0..maxSeeders) {
-                    return false
-                }
-            }
-        }
-
-        when (criteria.hrFilterMode) {
-            HRFilterMode.ALL -> Unit
-            HRFilterMode.AT_RISK -> {
-                if (HRGuardEngine.evaluate(torrent, hrIndex).state != HRGuardEngine.HRStateKind.AT_RISK) {
-                    return false
-                }
-            }
-            HRFilterMode.SATISFIED -> {
-                if (HRGuardEngine.evaluate(torrent, hrIndex).state != HRGuardEngine.HRStateKind.SATISFIED) {
                     return false
                 }
             }
@@ -252,8 +224,7 @@ object SavedViewEngine {
             minSizeBytes = minSizeBytes,
             maxSizeBytes = maxSizeBytes,
             inactiveDaysMin = filter.numeric.inactiveDaysMin,
-            maxSeeders = filter.numeric.maxSeeders,
-            hrFilterMode = filter.numeric.hrFilterMode
+            maxSeeders = filter.numeric.maxSeeders
         )
     }
 

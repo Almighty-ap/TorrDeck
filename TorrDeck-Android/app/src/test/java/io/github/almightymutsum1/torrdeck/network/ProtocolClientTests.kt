@@ -3,8 +3,6 @@ package io.github.almightymutsum1.torrdeck.network
 import io.github.almightymutsum1.torrdeck.core.model.AddTorrentPreset
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.GlobalSettings
-import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
-import io.github.almightymutsum1.torrdeck.core.model.HRSatisfyMode
 import io.github.almightymutsum1.torrdeck.core.model.HeaderScope
 import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
 import io.github.almightymutsum1.torrdeck.core.model.SavedFilterPreset
@@ -13,11 +11,12 @@ import io.github.almightymutsum1.torrdeck.core.model.ServerCustomHeader
 import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
 import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
-import io.github.almightymutsum1.torrdeck.core.model.SiteHRRule
 import io.github.almightymutsum1.torrdeck.core.model.SpeedLimitPreset
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckJson
 import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
 import io.github.almightymutsum1.torrdeck.core.model.TorrentUnifiedState
+import io.github.almightymutsum1.torrdeck.core.security.InMemoryKeyValueStorage
+import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.core.network.AddTorrentRequest
 import io.github.almightymutsum1.torrdeck.core.network.DefaultTorrentClientFactory
 import io.github.almightymutsum1.torrdeck.core.network.FixedNetworkPathProvider
@@ -1537,20 +1536,67 @@ class ProtocolClientTests {
 
     @Test
     fun testPTWorkflowModelsAndSettingsBackwardCompatSerialization() {
-        // Default SpeedLimitPreset list matches cross-platform contract verbatim
-        assertEquals(4, SpeedLimitPreset.defaultPresets.size)
+        // Default SpeedLimitPreset list matches cross-platform 3-preset contract verbatim
+        assertEquals(3, SpeedLimitPreset.defaultPresets.size)
+        assertEquals(
+            setOf("preset_unlimited", "preset_anti_ban", "preset_daily_seed"),
+            SpeedLimitPreset.builtInIds
+        )
         assertEquals("preset_unlimited", SpeedLimitPreset.defaultPresets[0].id)
+        assertEquals("不限速", SpeedLimitPreset.defaultPresets[0].name)
         assertEquals(0L, SpeedLimitPreset.defaultPresets[0].downloadLimitBytes)
         assertEquals(0L, SpeedLimitPreset.defaultPresets[0].uploadLimitBytes)
-        assertEquals("preset_light", SpeedLimitPreset.defaultPresets[1].id)
-        assertEquals(10_485_760L, SpeedLimitPreset.defaultPresets[1].downloadLimitBytes)
-        assertEquals(5_242_880L, SpeedLimitPreset.defaultPresets[1].uploadLimitBytes)
-        assertEquals("preset_seed_cap", SpeedLimitPreset.defaultPresets[2].id)
+
+        assertEquals("preset_anti_ban", SpeedLimitPreset.defaultPresets[1].id)
+        assertEquals("防封上传", SpeedLimitPreset.defaultPresets[1].name)
+        assertEquals(0L, SpeedLimitPreset.defaultPresets[1].downloadLimitBytes)
+        assertEquals(1_572_864L, SpeedLimitPreset.defaultPresets[1].uploadLimitBytes)
+
+        assertEquals("preset_daily_seed", SpeedLimitPreset.defaultPresets[2].id)
+        assertEquals("日常保种", SpeedLimitPreset.defaultPresets[2].name)
         assertEquals(0L, SpeedLimitPreset.defaultPresets[2].downloadLimitBytes)
-        assertEquals(10_485_760L, SpeedLimitPreset.defaultPresets[2].uploadLimitBytes)
-        assertEquals("preset_eco", SpeedLimitPreset.defaultPresets[3].id)
-        assertEquals(2_097_152L, SpeedLimitPreset.defaultPresets[3].downloadLimitBytes)
-        assertEquals(1_048_576L, SpeedLimitPreset.defaultPresets[3].uploadLimitBytes)
+        assertEquals(3_145_728L, SpeedLimitPreset.defaultPresets[2].uploadLimitBytes)
+
+        // Untouched legacy 4-preset defaults migrate cleanly to new 3-preset defaults
+        val legacyFourDefaults = listOf(
+            SpeedLimitPreset("preset_unlimited", "不限速", 0L, 0L),
+            SpeedLimitPreset("preset_light", "日常轻限", 10_485_760L, 5_242_880L),
+            SpeedLimitPreset("preset_seed_cap", "保种控上", 0L, 10_485_760L),
+            SpeedLimitPreset("preset_eco", "观影低占", 2_097_152L, 1_048_576L)
+        )
+        assertEquals(
+            SpeedLimitPreset.defaultPresets,
+            SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(legacyFourDefaults)
+        )
+        assertEquals(
+            SpeedLimitPreset.defaultPresets,
+            SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(SpeedLimitPreset.defaultPresets)
+        )
+
+        // Modified or custom speed presets remain untouched during migration
+        val withExtraCustom = legacyFourDefaults + SpeedLimitPreset("custom_1", "夜间限速", 0L, 2_097_152L)
+        assertEquals(withExtraCustom, SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(withExtraCustom))
+
+        val modifiedLegacyBytes = legacyFourDefaults.map {
+            if (it.id == "preset_light") it.copy(uploadLimitBytes = 4_194_304L) else it
+        }
+        assertEquals(modifiedLegacyBytes, SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(modifiedLegacyBytes))
+
+        val fullyCustom = listOf(SpeedLimitPreset("my_preset", "自建档位", 1_048_576L, 524_288L))
+        assertEquals(fullyCustom, SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(fullyCustom))
+
+        // PersistenceService.loadGlobalSettings migrates untouched legacy defaults and keeps custom presets intact
+        val storage = InMemoryKeyValueStorage()
+        PersistenceService.saveGlobalSettings(GlobalSettings(speedLimitPresets = legacyFourDefaults), storage)
+        val loadedMigrated = PersistenceService.loadGlobalSettings(storage)
+        assertEquals(SpeedLimitPreset.defaultPresets, loadedMigrated.speedLimitPresets)
+        val persistedRaw = storage.getString(PersistenceService.SAVED_GLOBAL_DATA_KEY)
+        assertNotNull(persistedRaw)
+        assertTrue(persistedRaw!!.contains("preset_anti_ban"))
+        assertTrue(persistedRaw.contains("preset_daily_seed"))
+
+        PersistenceService.saveGlobalSettings(GlobalSettings(speedLimitPresets = withExtraCustom), storage)
+        assertEquals(withExtraCustom, PersistenceService.loadGlobalSettings(storage).speedLimitPresets)
 
         // Legacy GlobalSettings JSON without Phase-2 fields decodes with defaults
         val legacySettings = TorrDeckJson.compact.decodeFromString(
@@ -1561,18 +1607,69 @@ class ProtocolClientTests {
         assertTrue(legacySettings.savedFilterPresets.isEmpty())
         assertEquals(SpeedLimitPreset.defaultPresets, legacySettings.speedLimitPresets)
         assertTrue(legacySettings.addTorrentPresets.isEmpty())
-        assertTrue(legacySettings.siteHRRules.isEmpty())
-        assertTrue(legacySettings.showHRBadgesInList)
         assertTrue(legacySettings.showSavedViewBar)
         assertTrue(legacySettings.savedFilter.isEmpty)
         assertTrue(legacySettings.savedFilter.numeric.isEmpty)
         assertEquals(0, legacySettings.savedFilter.numeric.activeCount)
         assertNull(legacySettings.savedFilter.activePresetId)
 
-        // Full round-trip with exact cross-platform JSON keys & @SerialName enum raw values
+        // Legacy backup JSON containing removed H&R fields & old 4 default speed presets decodes cleanly
+        val legacyBackupWithHRJson = """
+        {
+          "version": "1.0.0",
+          "exportedAt": "2026-01-01T00:00:00Z",
+          "savedServers": [],
+          "savedGlobalData": {
+            "pollingIntervalSeconds": 4.0,
+            "siteHRRules": [
+              {
+                "id": "hr_1",
+                "trackerDomain": "tracker.example.org",
+                "displayName": "Example",
+                "minSeedingHours": 72.0,
+                "minRatio": 1.0,
+                "satisfyMode": "all",
+                "enabled": true
+              }
+            ],
+            "showHRBadgesInList": false,
+            "showSavedViewBar": true,
+            "savedFilter": {
+              "onlyTrackerIssues": false,
+              "numeric": {
+                "maxRatio": 1.0,
+                "hrFilterMode": "atRisk"
+              }
+            },
+            "savedFilterPresets": [
+              {
+                "id": "legacy_view",
+                "name": "旧视图",
+                "maxRatio": 1.0,
+                "hrFilterMode": "satisfied"
+              }
+            ],
+            "speedLimitPresets": [
+              {"id": "preset_unlimited", "name": "不限速", "downloadLimitBytes": 0, "uploadLimitBytes": 0},
+              {"id": "preset_light", "name": "日常轻限", "downloadLimitBytes": 10485760, "uploadLimitBytes": 5242880},
+              {"id": "preset_seed_cap", "name": "保种控上", "downloadLimitBytes": 0, "uploadLimitBytes": 10485760},
+              {"id": "preset_eco", "name": "观影低占", "downloadLimitBytes": 2097152, "uploadLimitBytes": 1048576}
+            ]
+          }
+        }
+        """.trimIndent()
+        val importedArchive = PersistenceService.importBackupData(legacyBackupWithHRJson)
+        assertEquals(4.0, importedArchive.savedGlobalData.pollingIntervalSeconds, 0.001)
+        assertEquals(1.0, importedArchive.savedGlobalData.savedFilter.numeric.maxRatio!!, 1e-6)
+        assertEquals(1, importedArchive.savedGlobalData.savedFilter.numeric.activeCount)
+        assertEquals(1, importedArchive.savedGlobalData.savedFilterPresets.size)
+        assertEquals("legacy_view", importedArchive.savedGlobalData.savedFilterPresets.single().id)
+        assertEquals(SpeedLimitPreset.defaultPresets, importedArchive.savedGlobalData.speedLimitPresets)
+
+        // Full round-trip with exact cross-platform JSON keys
         val filterPreset = SavedFilterPreset(
             id = "view_1",
-            name = "未过 H&R",
+            name = "低分享率清理",
             statusKey = "seeding",
             category = "movies",
             tag = "pt",
@@ -1584,12 +1681,11 @@ class ProtocolClientTests {
             minSizeBytes = 10_737_418_240L,
             maxSizeBytes = 107_374_182_400L,
             inactiveDaysMin = 30,
-            maxSeeders = 3,
-            hrFilterMode = HRFilterMode.AT_RISK
+            maxSeeders = 3
         )
         val numeric = filterPreset.toNumericCriteria()
         assertFalse(numeric.isEmpty)
-        assertEquals(7, numeric.activeCount)
+        assertEquals(6, numeric.activeCount)
 
         val addPreset = AddTorrentPreset(
             id = "add_1",
@@ -1606,46 +1702,23 @@ class ProtocolClientTests {
             uploadLimitBytes = 5_242_880L,
             serverId = "srv-1"
         )
-        val hrRule = SiteHRRule(
-            id = "hr_1",
-            trackerDomain = "tracker.example.org",
-            displayName = "Example Tracker",
-            minSeedingHours = 72.0,
-            minRatio = 1.0,
-            satisfyMode = HRSatisfyMode.ALL,
-            enabled = true
-        )
         val populated = GlobalSettings(
             savedFilter = TorrentFilterState(numeric = numeric, activePresetId = "view_1"),
             savedFilterPresets = listOf(filterPreset),
             addTorrentPresets = listOf(addPreset),
-            siteHRRules = listOf(hrRule),
-            showHRBadgesInList = false,
             showSavedViewBar = false
         )
         assertFalse(populated.savedFilter.isEmpty)
 
         val encoded = TorrDeckJson.compact.encodeToString(GlobalSettings.serializer(), populated)
-        assertTrue(encoded.contains(""""hrFilterMode":"atRisk""""))
-        assertTrue(encoded.contains(""""satisfyMode":"all""""))
+        assertFalse(encoded.contains("hrFilterMode"))
+        assertFalse(encoded.contains("siteHRRules"))
+        assertFalse(encoded.contains("showHRBadgesInList"))
         assertTrue(encoded.contains(""""activePresetId":"view_1""""))
-        assertTrue(encoded.contains(""""showHRBadgesInList":false"""))
         assertTrue(encoded.contains(""""showSavedViewBar":false"""))
 
         val decoded = TorrDeckJson.compact.decodeFromString(GlobalSettings.serializer(), encoded)
         assertEquals(populated, decoded)
-
-        // Verify HRFilterMode.SATISFIED & HRSatisfyMode.ANY JSON wire values
-        val satisfiedJson = TorrDeckJson.compact.encodeToString(
-            NumericFilterCriteria.serializer(),
-            NumericFilterCriteria(hrFilterMode = HRFilterMode.SATISFIED)
-        )
-        assertTrue(satisfiedJson.contains(""""hrFilterMode":"satisfied""""))
-        val anyRuleJson = TorrDeckJson.compact.encodeToString(
-            SiteHRRule.serializer(),
-            hrRule.copy(satisfyMode = HRSatisfyMode.ANY)
-        )
-        assertTrue(anyRuleJson.contains(""""satisfyMode":"any""""))
     }
 
     @Test

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OverviewDashboardView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var editingServer: ServerConfig? = nil
     @State private var serverToDelete: ServerConfig? = nil
@@ -297,7 +298,7 @@ struct OverviewDashboardView: View {
                             if conn.isConnected, server.hasLocalURL, let route = appState.activeRouteByServer[server.id] {
                                 Text(route.badgeLabel)
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(route == .local ? .teal : .indigo)
+                                    .foregroundStyle(route == .local ? Color.teal : Color.indigo)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background((route == .local ? Color.teal : Color.indigo).opacity(0.16), in: Capsule())
@@ -363,6 +364,10 @@ struct OverviewDashboardView: View {
                 Divider().opacity(0.22)
 
                 HStack(spacing: 8) {
+                    Spacer(minLength: 4)
+
+                    quickSpeedPillButton(for: server, stats: stats)
+
                     ServerHealthStatusPill(
                         connectionStatus: health.connectionStatus,
                         portOpen: health.portOpen,
@@ -371,10 +376,6 @@ struct OverviewDashboardView: View {
                         }
                     )
                     .equatable()
-
-                    Spacer(minLength: 4)
-
-                    quickSpeedPillButton(for: server, stats: stats)
                 }
 
                 if case .error(let msg) = conn {
@@ -485,7 +486,9 @@ struct OverviewDashboardView: View {
     private func quickSpeedPillButton(for server: ServerConfig, stats: ServerTransferState) -> some View {
         let isAlt = stats.useAltSpeedLimits
         let isLimited = stats.dlRateLimit > 0 || stats.upRateLimit > 0
-        let tint: Color = isAlt ? .orange : (isLimited ? appState.settings.accentColor : .secondary)
+        let tint: Color = isAlt ? Color.orange : (isLimited ? appState.settings.accentColor : Color.secondary)
+        let surfaceTint: Color = isAlt ? Color.orange : (isLimited ? appState.settings.accentColor : Color.gray)
+        let borderColor: Color = surfaceTint.opacity(colorScheme == .dark ? 0.34 : 0.28)
         let icon: String = isAlt ? "tortoise.fill" : (isLimited ? "gauge.with.dots.needle.67percent" : "speedometer")
         let label: String = {
             if isAlt { return "龟速模式" }
@@ -510,8 +513,14 @@ struct OverviewDashboardView: View {
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 9)
-            .padding(.vertical, 3.5)
-            .background(tint.opacity(0.14), in: Capsule())
+            .padding(.vertical, 4)
+            .frame(minHeight: 22)
+            .background(surfaceTint.opacity(0.14), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(borderColor, lineWidth: 0.75)
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("快捷限速：\(label)")
@@ -525,8 +534,8 @@ struct OverviewDashboardView: View {
             }
             return String(format: "%.1fM", mb)
         }
-        let kb = max(1.0, (Double(bytesPerSec) / 1024.0).rounded())
-        return "\(Int(kb))K"
+        let kb = max(1, Int((Double(bytesPerSec) / 1024.0).rounded()))
+        return "\(kb)K"
     }
 
     private func connectionBadge(_ state: ServerConnectionState) -> some View {

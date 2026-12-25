@@ -43,7 +43,6 @@ enum DataRoute: Hashable, Sendable {
 
 enum ToolsRoute: Hashable, Sendable {
     case trackerDiagnostics
-    case hrGuard
     case qbLogs
     case appLogs
     case servers
@@ -155,14 +154,6 @@ struct AppNavigationState: Equatable, Sendable {
         }
     }
 
-    mutating func openHRGuard() {
-        selectedTab = .tools
-        searchPath.removeAll()
-        if toolsPath != [.hrGuard] {
-            toolsPath = [.hrGuard]
-        }
-    }
-
     mutating func openServersManagement() {
         switch selectedTab {
         case .data:
@@ -238,13 +229,8 @@ final class AppState {
     nonisolated static let defaultSearchDebounceDuration: Duration = .milliseconds(100)
 
     var servers: [ServerConfig] = []
-    private(set) var hrRuleIndex: HRGuardEngine.HRRuleIndex = .empty
     var settings: GlobalSettings = GlobalSettings() {
         didSet {
-            let hrRulesChanged = oldValue.siteHRRules != settings.siteHRRules
-            if hrRulesChanged {
-                hrRuleIndex = HRGuardEngine.buildIndex(rules: settings.siteHRRules)
-            }
             guard isInitialized else { return }
 
             if !isApplyingFilterPreset,
@@ -262,8 +248,7 @@ final class AppState {
 
             if oldValue.savedFilter != settings.savedFilter ||
                oldValue.sortField != settings.sortField ||
-               oldValue.sortDescending != settings.sortDescending ||
-               (hrRulesChanged && settings.savedFilter.numeric.hrFilterMode != .all) {
+               oldValue.sortDescending != settings.sortDescending {
                 scheduleFilterSort(isSearchChange: false)
             }
         }
@@ -511,7 +496,6 @@ final class AppState {
 
         self.servers = PersistenceService.loadServers(defaults: defaults, credentialStore: credentialStore)
         self.settings = PersistenceService.loadGlobalSettings(defaults: defaults)
-        self.hrRuleIndex = HRGuardEngine.buildIndex(rules: self.settings.siteHRRules)
         self.speedHistoryByServer = {
             let loaded = PersistenceService.loadSpeedHistory(defaults: defaults)
             let now = Date(timeIntervalSince1970: Double(nowEpochMsProvider()) / 1000.0)
@@ -737,7 +721,6 @@ final class AppState {
         let sortField = settings.sortField
         let sortDescending = settings.sortDescending
         let diagnosedIDs = diagnosedIssueIDs
-        let hrIndexSnap = hrRuleIndex
         let nowEpochSec = nowEpochMsProvider() / 1000
         let isSelectedTransmission: Bool = if let selectedID {
             servers.first(where: { $0.id == selectedID })?.type == .transmission
@@ -799,7 +782,6 @@ final class AppState {
                     statusTab: statusTab,
                     filterState: filterState,
                     diagnosedIssueIDs: diagnosedIDs,
-                    hrIndex: hrIndexSnap,
                     nowEpochSeconds: nowEpochSec,
                     isTransmission: isSelectedTransmission
                 )
@@ -1474,7 +1456,6 @@ final class AppState {
                 let sortFieldSnap = settings.sortField
                 let sortDescSnap = settings.sortDescending
                 let diagnosedSnap = diagnosedIssueIDs
-                let hrIndexSnap = hrRuleIndex
                 let nowEpochSec = nowEpochMsProvider() / 1000
                 let isServerTransmission = server.type == .transmission
 
@@ -1492,7 +1473,6 @@ final class AppState {
                         statusTab: statusTabSnap,
                         filterState: filterSnap,
                         diagnosedIssueIDs: diagnosedSnap,
-                        hrIndex: hrIndexSnap,
                         nowEpochSeconds: nowEpochSec,
                         isTransmission: isServerTransmission
                     )

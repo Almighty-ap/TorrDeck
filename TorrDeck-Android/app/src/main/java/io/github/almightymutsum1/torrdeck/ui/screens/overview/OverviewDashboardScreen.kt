@@ -4,6 +4,7 @@ import io.github.almightymutsum1.torrdeck.ui.theme.TorrDeckIcons
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -827,6 +828,7 @@ private fun ServerOverviewCard(
 
     GlassContentCard(
         cornerRadius = 22.dp,
+        contentPadding = PaddingValues(14.dp),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("overview_server_card_${server.id}")
@@ -1064,47 +1066,6 @@ private fun ServerOverviewCard(
                         )
                     }
 
-                    val hasLimitActive = stats.useAltSpeedLimits || stats.dlRateLimit > 0L || stats.upRateLimit > 0L
-                    val speedActionTint = when {
-                        stats.useAltSpeedLimits -> tokens.orange
-                        hasLimitActive -> tokens.accent
-                        else -> tokens.textSecondary
-                    }
-                    val speedActionLabel = when {
-                        stats.useAltSpeedLimits -> "龟速中"
-                        hasLimitActive -> "限速中"
-                        else -> "快捷限速"
-                    }
-                    LiquidGlassSurface(
-                        shape = CircleShape,
-                        tint = if (hasLimitActive) speedActionTint.copy(alpha = 0.16f) else null,
-                        modifier = Modifier
-                            .clickable(onClick = onOpenQuickSpeed)
-                            .testTag("overview_server_quick_speed_${server.id}")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (stats.useAltSpeedLimits) TortoiseIcon else TorrDeckIcons.Speed,
-                                contentDescription = "快捷限速",
-                                tint = speedActionTint,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = speedActionLabel,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                color = speedActionTint,
-                                maxLines = 1
-                            )
-                        }
-                    }
-
                     Column(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -1207,19 +1168,81 @@ private fun ServerOverviewCard(
                             maxLines = 1
                         )
                     }
-                    Spacer(modifier = Modifier.weight(1f))
-                    val effectiveConnectionStatus = if (conn is ServerConnectionState.Error) {
-                        "disconnected"
-                    } else {
-                        stats.connectionStatus
-                    }
-                    Box(modifier = Modifier.testTag("overview_server_health_${server.id}")) {
-                        ServerHealthStatusPill(
-                            connectionStatus = effectiveConnectionStatus,
-                            portOpen = stats.portOpen,
-                            onClick = onOpenHealth
+                }
+            }
+
+            HorizontalDivider(
+                thickness = 0.75.dp,
+                color = tokens.textPrimary.copy(alpha = 0.08f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Spacer(modifier = Modifier.weight(1f))
+
+                val hasLimitActive = stats.useAltSpeedLimits || stats.dlRateLimit > 0L || stats.upRateLimit > 0L
+                val speedActionTint = when {
+                    stats.useAltSpeedLimits -> tokens.orange
+                    hasLimitActive -> tokens.accent
+                    else -> tokens.textSecondary
+                }
+                val speedActionLabel = when {
+                    stats.useAltSpeedLimits -> "龟速中"
+                    hasLimitActive -> "限速中"
+                    else -> "快捷限速"
+                }
+                Row(
+                    modifier = Modifier
+                        .testTag("overview_server_quick_speed_${server.id}")
+                        .background(
+                            color = speedActionTint.copy(alpha = 0.14f),
+                            shape = CircleShape
                         )
-                    }
+                        .border(
+                            width = 0.75.dp,
+                            color = speedActionTint.copy(alpha = 0.36f),
+                            shape = CircleShape
+                        )
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenQuickSpeed)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (stats.useAltSpeedLimits) TortoiseIcon else TorrDeckIcons.Speed,
+                        contentDescription = "快捷限速",
+                        tint = speedActionTint,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = speedActionLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = speedActionTint,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                val effectiveConnectionStatus = if (conn is ServerConnectionState.Error) {
+                    "disconnected"
+                } else {
+                    stats.connectionStatus
+                }
+                Box(modifier = Modifier.testTag("overview_server_health_${server.id}")) {
+                    ServerHealthStatusPill(
+                        connectionStatus = effectiveConnectionStatus,
+                        portOpen = stats.portOpen,
+                        onClick = onOpenHealth
+                    )
                 }
             }
 

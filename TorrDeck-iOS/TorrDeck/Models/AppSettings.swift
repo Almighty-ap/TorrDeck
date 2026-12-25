@@ -380,8 +380,6 @@ struct GlobalSettings: Codable, Hashable, Sendable {
     var savedFilterPresets: [SavedFilterPreset] = []
     var speedLimitPresets: [SpeedLimitPreset] = SpeedLimitPreset.defaultPresets
     var addTorrentPresets: [AddTorrentPreset] = []
-    var siteHRRules: [SiteHRRule] = []
-    var showHRBadgesInList: Bool = true
     var showSavedViewBar: Bool = true
 
     init() {}
@@ -431,10 +429,9 @@ struct GlobalSettings: Codable, Hashable, Sendable {
         acknowledgedRedTorrentCount = try c.decodeIfPresent(Int.self, forKey: .acknowledgedRedTorrentCount) ?? 0
         enablePeerGeoLookup = try c.decodeIfPresent(Bool.self, forKey: .enablePeerGeoLookup) ?? true
         savedFilterPresets = try c.decodeIfPresent([SavedFilterPreset].self, forKey: .savedFilterPresets) ?? []
-        speedLimitPresets = try c.decodeIfPresent([SpeedLimitPreset].self, forKey: .speedLimitPresets) ?? SpeedLimitPreset.defaultPresets
+        let decodedSpeedLimitPresets = try c.decodeIfPresent([SpeedLimitPreset].self, forKey: .speedLimitPresets) ?? SpeedLimitPreset.defaultPresets
+        speedLimitPresets = SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(decodedSpeedLimitPresets)
         addTorrentPresets = try c.decodeIfPresent([AddTorrentPreset].self, forKey: .addTorrentPresets) ?? []
-        siteHRRules = try c.decodeIfPresent([SiteHRRule].self, forKey: .siteHRRules) ?? []
-        showHRBadgesInList = try c.decodeIfPresent(Bool.self, forKey: .showHRBadgesInList) ?? true
         showSavedViewBar = try c.decodeIfPresent(Bool.self, forKey: .showSavedViewBar) ?? true
     }
 

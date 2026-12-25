@@ -197,7 +197,12 @@ class RealWorldScenariosE2ETest {
             }
             composeRule.onNodeWithTag("detail_general_tab").performScrollTo()
             composeRule.onNodeWithTag("detail_tab_2").performClick()
-            composeRule.waitForIdle()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                runCatching {
+                    composeRule.onNodeWithText("南京市", substring = true).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
             composeRule.onNodeWithText("内网节点", substring = true).assertIsDisplayed()
             composeRule.onNodeWithText("南京市", substring = true).assertIsDisplayed()
             composeRule.onNodeWithTag("ban_peer_button_114.114.114.114").performClick()

@@ -1535,11 +1535,9 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertFalse(decodedSettings.enablePeerGeoLookup)
         XCTAssertTrue(decodedSettings.savedFilterPresets.isEmpty)
         XCTAssertEqual(decodedSettings.speedLimitPresets, SpeedLimitPreset.defaultPresets)
-        XCTAssertEqual(decodedSettings.speedLimitPresets.count, 4)
-        XCTAssertEqual(decodedSettings.speedLimitPresets.map(\.id), ["preset_unlimited", "preset_light", "preset_seed_cap", "preset_eco"])
+        XCTAssertEqual(decodedSettings.speedLimitPresets.count, 3)
+        XCTAssertEqual(decodedSettings.speedLimitPresets.map(\.id), ["preset_unlimited", "preset_anti_ban", "preset_daily_seed"])
         XCTAssertTrue(decodedSettings.addTorrentPresets.isEmpty)
-        XCTAssertTrue(decodedSettings.siteHRRules.isEmpty)
-        XCTAssertTrue(decodedSettings.showHRBadgesInList)
         XCTAssertTrue(decodedSettings.showSavedViewBar)
 
         // 2. Legacy TorrentFilterState JSON missing numeric & activePresetId
@@ -1551,10 +1549,10 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertTrue(decodedFilter.isEmpty)
 
         // 3. NumericFilterCriteria activeCount & isEmpty (including maxSeeders = 0)
-        let numeric = NumericFilterCriteria(minRatio: 0.5, maxSeeders: 0, hrFilterMode: .atRisk)
-        XCTAssertEqual(numeric.activeCount, 3)
+        let numeric = NumericFilterCriteria(minRatio: 0.5, maxSeeders: 0)
+        XCTAssertEqual(numeric.activeCount, 2)
         XCTAssertFalse(numeric.isEmpty)
-        let filterWithNumeric = TorrentFilterState(numeric: numeric, activePresetId: "builtin_hr_risk")
+        let filterWithNumeric = TorrentFilterState(numeric: numeric, activePresetId: "builtin_low_ratio")
         XCTAssertFalse(filterWithNumeric.isEmpty)
 
         // 4. Cross-platform JSON interop: exact keys & partial payload defaults
@@ -1568,23 +1566,35 @@ final class ProtocolClientTests: XCTestCase {
             maxRatio: 1.0,
             minSizeBytes: 53_687_091_200,
             inactiveDaysMin: 30,
-            maxSeeders: 3,
-            hrFilterMode: .atRisk
+            maxSeeders: 3
         )
         let encodedPreset = try JSONEncoder().encode(preset)
         let presetDict = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedPreset) as? [String: Any])
         XCTAssertEqual(presetDict["id"] as? String, "view_1")
-        XCTAssertEqual(presetDict["hrFilterMode"] as? String, "atRisk")
+        XCTAssertNil(presetDict["hrFilterMode"])
         XCTAssertEqual(presetDict["inactiveDaysMin"] as? Int, 30)
         let roundTrippedPreset = try JSONDecoder().decode(SavedFilterPreset.self, from: encodedPreset)
         XCTAssertEqual(roundTrippedPreset, preset)
-        XCTAssertEqual(roundTrippedPreset.toNumericCriteria().hrFilterMode, .atRisk)
         XCTAssertEqual(roundTrippedPreset.toNumericCriteria().maxSeeders, 3)
 
-        let partialRuleJSON = #"{"id":"r1","trackerDomain":"*","displayName":"默认规则","minSeedingHours":72,"minRatio":1.0}"#
-        let decodedRule = try JSONDecoder().decode(SiteHRRule.self, from: Data(partialRuleJSON.utf8))
-        XCTAssertEqual(decodedRule.satisfyMode, .any)
-        XCTAssertTrue(decodedRule.enabled)
+        // 5. Legacy JSON containing removed H&R fields & untouched legacy 4 speed presets decodes & migrates cleanly
+        let legacyWithHRAndOldPresetsJSON = """
+        {
+          "siteHRRules": [{"id":"r1","trackerDomain":"*","displayName":"默认规则","minSeedingHours":72,"minRatio":1.0,"satisfyMode":"any","enabled":true}],
+          "showHRBadgesInList": false,
+          "speedLimitPresets": [
+            {"id":"preset_unlimited","name":"不限速","downloadLimitBytes":0,"uploadLimitBytes":0},
+            {"id":"preset_light","name":"日常轻限","downloadLimitBytes":10485760,"uploadLimitBytes":5242880},
+            {"id":"preset_seed_cap","name":"保种控上","downloadLimitBytes":0,"uploadLimitBytes":10485760},
+            {"id":"preset_eco","name":"观影低占","downloadLimitBytes":2097152,"uploadLimitBytes":1048576}
+          ],
+          "savedFilter": {"numeric": {"minRatio": 0.5, "hrFilterMode": "atRisk"}}
+        }
+        """
+        let migratedLegacy = try JSONDecoder().decode(GlobalSettings.self, from: Data(legacyWithHRAndOldPresetsJSON.utf8))
+        XCTAssertEqual(migratedLegacy.speedLimitPresets, SpeedLimitPreset.defaultPresets)
+        XCTAssertEqual(migratedLegacy.savedFilter.numeric.minRatio, 0.5)
+        XCTAssertEqual(migratedLegacy.savedFilter.numeric.activeCount, 1)
 
         let partialAddPresetJSON = #"{"id":"a1","name":"4K电影","savePath":"/data/movies"}"#
         let decodedAddPreset = try JSONDecoder().decode(AddTorrentPreset.self, from: Data(partialAddPresetJSON.utf8))
@@ -1768,8 +1778,8 @@ final class ProtocolClientTests: XCTestCase {
         XCTAssertEqual(postedDict["scheduler_enabled"] as? Bool, true)
         XCTAssertEqual(postedDict["schedule_from_hour"] as? Int, 9)
         XCTAssertEqual(postedDict["schedule_from_min"] as? Int, 30)
-        XCTAssertEqual(postedDict["scheduler_to_hour"] as? Int, 23)
-        XCTAssertEqual(postedDict["scheduler_to_min"] as? Int, 15)
+        XCTAssertEqual(postedDict["schedule_to_hour"] as? Int, 23)
+        XCTAssertEqual(postedDict["schedule_to_min"] as? Int, 15)
         XCTAssertEqual(postedDict["scheduler_days"] as? Int, 2)
         XCTAssertEqual(postedDict["listen_port"] as? Int, 61234)
         XCTAssertEqual(postedDict["upnp"] as? Bool, false)

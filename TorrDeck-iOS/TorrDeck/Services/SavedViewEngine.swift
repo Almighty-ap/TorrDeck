@@ -1,6 +1,6 @@
 import Foundation
 
-/// 保存视图与数值/H&R 条件筛选引擎（无状态纯函数）
+/// 保存视图与数值条件筛选引擎（无状态纯函数）
 enum SavedViewEngine {
     struct BuiltInSavedView: Identifiable, Hashable, Sendable {
         let id: String
@@ -12,18 +12,8 @@ enum SavedViewEngine {
     private static let fiftyGiBBytes: Int64 = 50 * 1024 * 1024 * 1024
     private static let secondsPerDay: Int64 = 86_400
 
-    /// 5 组内置 PT 保种常用视图
+    /// 4 组内置 PT 保种常用视图
     static let builtInViews: [BuiltInSavedView] = [
-        BuiltInSavedView(
-            id: "builtin_hr_risk",
-            name: "未过 H&R",
-            subtitle: "尚未满足站点 H&R 保种要求",
-            preset: SavedFilterPreset(
-                id: "builtin_hr_risk",
-                name: "未过 H&R",
-                hrFilterMode: .atRisk
-            )
-        ),
         BuiltInSavedView(
             id: "builtin_stale_30d",
             name: "30天零活跃",
@@ -74,11 +64,10 @@ enum SavedViewEngine {
         )
     ]
 
-    /// 评估单个种子是否满足扩展数值条件（分享率区间、体积区间、零活跃天数、稀缺做种数、H&R 状态）。
+    /// 评估单个种子是否满足扩展数值条件（分享率区间、体积区间、零活跃天数、稀缺做种数）。
     static func matchesNumericCriteria(
         torrent: TorrentItem,
         criteria: NumericFilterCriteria,
-        hrIndex: HRGuardEngine.HRRuleIndex,
         nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
         isTransmission: Bool = false
     ) -> Bool {
@@ -125,19 +114,6 @@ enum SavedViewEngine {
                 return false
             }
             if torrent.numComplete < 0 || torrent.numComplete > maxSeeders {
-                return false
-            }
-        }
-
-        switch criteria.hrFilterMode {
-        case .all:
-            break
-        case .atRisk:
-            if HRGuardEngine.evaluate(torrent: torrent, index: hrIndex).state != .atRisk {
-                return false
-            }
-        case .satisfied:
-            if HRGuardEngine.evaluate(torrent: torrent, index: hrIndex).state != .satisfied {
                 return false
             }
         }
@@ -204,8 +180,7 @@ enum SavedViewEngine {
             minSizeBytes: minSizeBytes,
             maxSizeBytes: maxSizeBytes,
             inactiveDaysMin: filter.numeric.inactiveDaysMin,
-            maxSeeders: filter.numeric.maxSeeders,
-            hrFilterMode: filter.numeric.hrFilterMode
+            maxSeeders: filter.numeric.maxSeeders
         )
     }
 

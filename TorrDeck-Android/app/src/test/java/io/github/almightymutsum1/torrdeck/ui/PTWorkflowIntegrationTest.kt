@@ -1,12 +1,10 @@
 package io.github.almightymutsum1.torrdeck.ui
 
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
-import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
 import io.github.almightymutsum1.torrdeck.core.engine.SavedViewEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.model.AddTorrentPreset
-import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
-import io.github.almightymutsum1.torrdeck.core.model.HRSatisfyMode
+import io.github.almightymutsum1.torrdeck.core.model.GlobalSettings
 import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
 import io.github.almightymutsum1.torrdeck.core.model.QbLogEntry
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
@@ -14,7 +12,6 @@ import io.github.almightymutsum1.torrdeck.core.model.ServerEndpointRoute
 import io.github.almightymutsum1.torrdeck.core.model.ServerPreferences
 import io.github.almightymutsum1.torrdeck.core.model.ServerTransferState
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
-import io.github.almightymutsum1.torrdeck.core.model.SiteHRRule
 import io.github.almightymutsum1.torrdeck.core.model.SpeedLimitPreset
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrentCategory
@@ -35,9 +32,6 @@ import io.github.almightymutsum1.torrdeck.core.security.InMemoryCredentialStore
 import io.github.almightymutsum1.torrdeck.core.security.InMemoryKeyValueStorage
 import io.github.almightymutsum1.torrdeck.core.security.PersistenceService
 import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppState
-import io.github.almightymutsum1.torrdeck.ui.viewmodel.AppTab
-import io.github.almightymutsum1.torrdeck.ui.viewmodel.RootDestination
-import io.github.almightymutsum1.torrdeck.ui.viewmodel.ToolsRoute
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -47,10 +41,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -63,12 +54,6 @@ class PTWorkflowIntegrationTest {
         override val isCellularOnly: Boolean = false
         override val pathGeneration: Long = 1L
     }
-
-    private data class ShareLimitCall(
-        val torrentHashes: List<String>,
-        val ratioLimit: Double,
-        val seedingTimeMinutes: Long
-    )
 
     private class FakePTClient(
         private val server: ServerConfig
@@ -83,7 +68,6 @@ class PTWorkflowIntegrationTest {
 
         val globalSpeedLimitCalls = mutableListOf<Pair<Long, Long>>()
         val updatedPreferencesCalls = mutableListOf<ServerPreferences>()
-        val shareLimitCalls = mutableListOf<ShareLimitCall>()
         var portTestCalls = 0
         var syncCalls = 0
 
@@ -123,15 +107,7 @@ class PTWorkflowIntegrationTest {
             torrents: List<TorrentItem>,
             ratioLimit: Double,
             seedingTimeMinutes: Long
-        ) {
-            shareLimitCalls.add(
-                ShareLimitCall(
-                    torrentHashes = torrents.map { it.hash },
-                    ratioLimit = ratioLimit,
-                    seedingTimeMinutes = seedingTimeMinutes
-                )
-            )
-        }
+        ) {}
 
         override suspend fun fetchPreferences(): ServerPreferences = preferences
 
@@ -309,6 +285,9 @@ class PTWorkflowIntegrationTest {
         appState.torrentsByServer = mapOf("qb1" to listOf(rareSeed, crowdSeed, pausedLow))
         runCurrent()
 
+        assertEquals(4, SavedViewEngine.builtInViews.size)
+        assertFalse(SavedViewEngine.builtInViews.any { it.id == "builtin_hr_risk" })
+
         val rarePreset = SavedViewEngine.builtInViews.first { it.id == "builtin_rare_seeds" }.preset
         appState.applySavedFilterPreset(rarePreset)
         runCurrent()
@@ -364,17 +343,17 @@ class PTWorkflowIntegrationTest {
     }
 
     @Test
-    fun testNumericFilterPipelineHRIndexCacheAndTransmissionGuard() = runTest {
+    fun testNumericFilterPipelineAndTransmissionGuard() = runTest {
         val qbServer = makeServer("qb1", "qB", ServerType.QBITTORRENT, isDefault = true)
         val trServer = makeServer("tr1", "TR", ServerType.TRANSMISSION)
         val factory = FakePTClientFactory()
         val (appState, _) = createAppState(this, listOf(qbServer, trServer), factory)
 
         val gib = 1024L * 1024L * 1024L
-        val qbRisk = makeTorrent(
+        val qbRareLarge = makeTorrent(
             serverId = "qb1",
             hash = "r1",
-            name = "QB-HR-Risk",
+            name = "QB-Rare-Large",
             size = 60L * gib,
             ratio = 0.5,
             seedingTime = 3600L * 10L,
@@ -382,10 +361,10 @@ class PTWorkflowIntegrationTest {
             numComplete = 2,
             tracker = "https://tracker.site-a.example/announce"
         )
-        val qbSafe = makeTorrent(
+        val qbPopularHighRatio = makeTorrent(
             serverId = "qb1",
             hash = "s1",
-            name = "QB-HR-Safe",
+            name = "QB-Popular-HighRatio",
             size = 20L * gib,
             ratio = 2.0,
             seedingTime = 3600L * 100L,
@@ -408,37 +387,10 @@ class PTWorkflowIntegrationTest {
 
         appState.selectServer(null)
         appState.torrentsByServer = mapOf(
-            "qb1" to listOf(qbRisk, qbSafe),
+            "qb1" to listOf(qbRareLarge, qbPopularHighRatio),
             "tr1" to listOf(trTorrent)
         )
         runCurrent()
-
-        val initialIndex = appState.hrRuleIndex
-        assertTrue(initialIndex.isEmpty)
-
-        // Unrelated settings update must NOT rebuild hrRuleIndex
-        appState.updateSettings { it.copy(isHideAddress = true) }
-        assertSame(initialIndex, appState.hrRuleIndex)
-
-        // Updating siteHRRules rebuilds hrRuleIndex
-        val ruleA = SiteHRRule(
-            id = "rule_a",
-            trackerDomain = "tracker.site-a.example",
-            displayName = "Site A",
-            minSeedingHours = 72.0,
-            minRatio = 1.0,
-            satisfyMode = HRSatisfyMode.ANY,
-            enabled = true
-        )
-        appState.updateSiteHRRules(listOf(ruleA))
-        val rebuiltIndex = appState.hrRuleIndex
-        assertNotSame(initialIndex, rebuiltIndex)
-        assertTrue(rebuiltIndex.hasRules)
-
-        // Numeric filter with HRFilterMode.AT_RISK
-        appState.updateNumericFilter(NumericFilterCriteria(hrFilterMode = HRFilterMode.AT_RISK))
-        runCurrent()
-        assertEquals(listOf("qb1::r1"), appState.filteredTorrents.map { it.id })
 
         // Numeric filter with maxSeeders + inactiveDaysMin + minSizeBytes:
         // TR torrent is not excluded by maxSeeders (TR guard), while qB with 20 seeders is excluded
@@ -452,98 +404,55 @@ class PTWorkflowIntegrationTest {
         runCurrent()
         assertEquals(setOf("qb1::r1", "tr1::t1"), appState.filteredTorrents.map { it.id }.toSet())
 
-        // Direct TorrentEngine.filter sanity check for HRFilterMode.SATISFIED
-        val satisfiedOnly = TorrentEngine.filter(
-            torrents = listOf(qbRisk, qbSafe, trTorrent),
+        // Ratio range numeric filter via AppState + direct TorrentEngine.filter
+        appState.updateNumericFilter(NumericFilterCriteria(minRatio = 1.5))
+        runCurrent()
+        assertEquals(listOf("qb1::s1"), appState.filteredTorrents.map { it.id })
+
+        val lowRatioOnly = TorrentEngine.filter(
+            torrents = listOf(qbRareLarge, qbPopularHighRatio, trTorrent),
             searchText = "",
             statusTab = StatusTabKey.ALL,
-            filterState = TorrentFilterState(numeric = NumericFilterCriteria(hrFilterMode = HRFilterMode.SATISFIED)),
-            hrIndex = rebuiltIndex,
+            filterState = TorrentFilterState(numeric = NumericFilterCriteria(maxRatio = 1.0)),
             nowEpochSeconds = fixedNowEpoch
         )
-        assertEquals(listOf("qb1::s1"), satisfiedOnly.map { it.id })
+        assertEquals(setOf("qb1::r1", "tr1::t1"), lowRatioOnly.map { it.id }.toSet())
 
         appState.dispose()
     }
 
     @Test
-    fun testHRSummaryEvaluationAndShareLimitsDispatch() = runTest {
-        val qbServer = makeServer("qb1", "qB", ServerType.QBITTORRENT, isDefault = true)
-        val factory = FakePTClientFactory()
-        val (appState, _) = createAppState(this, listOf(qbServer), factory)
-
-        val rule = SiteHRRule(
-            id = "rule_pt",
-            trackerDomain = "tracker.site-a.example",
-            displayName = "Site A",
-            minSeedingHours = 72.0,
-            minRatio = 1.5,
-            satisfyMode = HRSatisfyMode.ANY,
-            enabled = true
-        )
-        appState.updateSiteHRRules(listOf(rule))
-
-        val atRisk = makeTorrent(
-            serverId = "qb1",
-            hash = "risk1",
-            name = "Need-More-Time",
-            ratio = 0.4,
-            seedingTime = 3600L * 24L,
-            tracker = "https://tracker.site-a.example/announce"
-        )
-        val satisfied = makeTorrent(
-            serverId = "qb1",
-            hash = "ok1",
-            name = "Already-Done",
-            ratio = 2.0,
-            seedingTime = 3600L * 10L,
-            tracker = "https://tracker.site-a.example/announce"
-        )
-        val untracked = makeTorrent(
-            serverId = "qb1",
-            hash = "none1",
-            name = "Other-Site",
-            ratio = 0.1,
-            seedingTime = 100L,
-            tracker = "https://tracker.other.example/announce"
-        )
-
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, appState.evaluateHR(atRisk).state)
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, appState.evaluateHR(satisfied).state)
-        assertEquals(HRGuardEngine.HRStateKind.UNTRACKED, appState.evaluateHR(untracked).state)
-
-        val summary = appState.summarizeDeleteRisk(listOf(atRisk, satisfied, untracked))
-        assertTrue(summary.hasRisk)
-        assertEquals(1, summary.atRiskCount)
-        assertEquals(3600L * 48L, summary.maxRemainingSeconds)
-        assertEquals(listOf("Site A"), summary.affectedSites)
-
-        appState.syncShareLimitsForHR(atRisk, rule)
-        runCurrent()
-
-        val client = factory.clientsByServerId.getValue("qb1")
-        assertEquals(1, client.shareLimitCalls.size)
-        val call = client.shareLimitCalls.first()
-        assertEquals(listOf("risk1"), call.torrentHashes)
-        assertEquals(1.5, call.ratioLimit, 0.0001)
-        assertEquals(4320L, call.seedingTimeMinutes)
-
-        appState.dispose()
-    }
-
-    @Test
-    fun testSpeedLimitsSchedulePresetsAndPortConnectivityDispatch() = runTest {
+    fun testSpeedLimitsSchedulePresetsMigrationAndPortConnectivityDispatch() = runTest {
         val trServer = makeServer("tr1", "TR-Node", ServerType.TRANSMISSION, isDefault = true)
         val factory = FakePTClientFactory()
-        val (appState, storage) = createAppState(this, listOf(trServer), factory)
+
+        // Seed storage with untouched legacy 4 default speed presets -> AppState init migrates to new 3 defaults
+        val legacyStorage = InMemoryKeyValueStorage()
+        val legacyPresets = listOf(
+            SpeedLimitPreset("preset_unlimited", "不限速", 0L, 0L),
+            SpeedLimitPreset("preset_light", "日常轻限", 10_485_760L, 5_242_880L),
+            SpeedLimitPreset("preset_seed_cap", "保种控上", 0L, 10_485_760L),
+            SpeedLimitPreset("preset_eco", "观影低占", 2_097_152L, 1_048_576L)
+        )
+        PersistenceService.saveGlobalSettings(GlobalSettings(speedLimitPresets = legacyPresets), legacyStorage)
+
+        val (appState, storage) = createAppState(this, listOf(trServer), factory, storage = legacyStorage)
         val client = factory.clientsByServerId.getValue("tr1")
 
+        assertEquals(3, appState.settings.speedLimitPresets.size)
+        assertEquals(
+            listOf("preset_unlimited", "preset_anti_ban", "preset_daily_seed"),
+            appState.settings.speedLimitPresets.map { it.id }
+        )
+        assertEquals(1_572_864L, appState.settings.speedLimitPresets[1].uploadLimitBytes)
+        assertEquals(3_145_728L, appState.settings.speedLimitPresets[2].uploadLimitBytes)
+
         // Apply global speed limits
-        appState.applyGlobalSpeedLimits("tr1", 10_485_760L, 5_242_880L)
+        appState.applyGlobalSpeedLimits("tr1", 0L, 1_572_864L)
         runCurrent()
-        assertEquals(listOf(10_485_760L to 5_242_880L), client.globalSpeedLimitCalls)
-        assertEquals(10_485_760L, appState.transferStateByServer["tr1"]?.dlRateLimit)
-        assertEquals(5_242_880L, appState.transferStateByServer["tr1"]?.upRateLimit)
+        assertEquals(listOf(0L to 1_572_864L), client.globalSpeedLimitCalls)
+        assertEquals(0L, appState.transferStateByServer["tr1"]?.dlRateLimit)
+        assertEquals(1_572_864L, appState.transferStateByServer["tr1"]?.upRateLimit)
 
         // Save speed schedule
         val schedulePrefs = ServerPreferences(
@@ -559,7 +468,7 @@ class PTWorkflowIntegrationTest {
         assertEquals(1, client.updatedPreferencesCalls.size)
         assertEquals(schedulePrefs, client.updatedPreferencesCalls.first())
 
-        // Update speed presets & verify persistence
+        // Update speed presets & verify persistence (custom presets preserved on reload)
         val customPreset = SpeedLimitPreset("custom_night", "夜间保种", 0L, 20_971_520L)
         val updatedPresets = SpeedLimitPreset.defaultPresets + customPreset
         appState.updateSpeedLimitPresets(updatedPresets)
@@ -583,7 +492,7 @@ class PTWorkflowIntegrationTest {
     }
 
     @Test
-    fun testAddPresetsPathSuggestionsAndHRGuardNavigation() = runTest {
+    fun testAddPresetsAndPathSuggestions() = runTest {
         val qbServer = makeServer("qb1", "qB", ServerType.QBITTORRENT, isDefault = true)
         val factory = FakePTClientFactory()
         val (appState, storage) = createAppState(this, listOf(qbServer), factory)
@@ -624,15 +533,6 @@ class PTWorkflowIntegrationTest {
 
         appState.deleteAddTorrentPreset("preset_movie")
         assertTrue(appState.settings.addTorrentPresets.isEmpty())
-
-        // Navigation to H&R Guard
-        appState.navigateToHRGuard()
-        assertEquals(AppTab.TOOLS, appState.navigation.selectedTab)
-        assertEquals(RootDestination.HR_GUARD, appState.activeDestination)
-        assertEquals(listOf(ToolsRoute.HRGuard), appState.navigation.toolsPath)
-        assertNotNull(RootDestination.HR_GUARD.icon)
-        assertTrue(appState.popBack())
-        assertEquals(RootDestination.TOOLS_HUB, appState.activeDestination)
 
         appState.dispose()
     }

@@ -130,6 +130,7 @@ struct ServerHealthStatusPill: View, Equatable {
     }
 
     var body: some View {
+        let borderColor = level.badgeBackgroundTint.opacity(colorScheme == .dark ? 0.34 : 0.28)
         let pill = HStack(spacing: 4) {
             Circle()
                 .fill(level.dotColor)
@@ -139,9 +140,15 @@ struct ServerHealthStatusPill: View, Equatable {
                 .foregroundStyle(level.foregroundTint(for: colorScheme))
                 .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .frame(minHeight: 22)
         .background(level.badgeBackgroundTint.opacity(0.14), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(borderColor, lineWidth: 0.75)
+        )
+        .contentShape(Capsule())
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("网络状态：\(level.shortLabel)")

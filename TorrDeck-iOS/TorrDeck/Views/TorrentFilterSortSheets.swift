@@ -18,7 +18,6 @@ struct TorrentFilterSheet: View {
         let draft: TorrentFilterState
         let crossCalculation: Bool
         let diagnosedIssueIDs: Set<String>
-        let hrRuleIndex: HRGuardEngine.HRRuleIndex
     }
 
     private var facetsTaskKey: FacetsTaskKey {
@@ -27,8 +26,7 @@ struct TorrentFilterSheet: View {
             selectedServerID: appState.selectedServerID,
             draft: draft,
             crossCalculation: appState.settings.crossCalculation,
-            diagnosedIssueIDs: appState.diagnosedIssueIDs,
-            hrRuleIndex: appState.hrRuleIndex
+            diagnosedIssueIDs: appState.diagnosedIssueIDs
         )
     }
 
@@ -75,7 +73,6 @@ struct TorrentFilterSheet: View {
 
                 NumericFilterEditorSection(
                     criteria: $draft.numeric,
-                    hasHRRules: appState.hrRuleIndex.hasRules,
                     accentColor: appState.settings.accentColor
                 )
 
@@ -166,7 +163,6 @@ struct TorrentFilterSheet: View {
                         filterState: initialDraft,
                         crossCalculation: appState.settings.crossCalculation,
                         diagnosedIssueIDs: appState.diagnosedIssueIDs,
-                        hrIndex: appState.hrRuleIndex,
                         nowEpochSeconds: Int64(Date().timeIntervalSince1970),
                         isTransmission: isSelectedServerTransmission
                     )
@@ -177,7 +173,6 @@ struct TorrentFilterSheet: View {
                 let currentDraft = draft
                 let crossCalc = appState.settings.crossCalculation
                 let diagnosed = appState.diagnosedIssueIDs
-                let hrIndex = appState.hrRuleIndex
                 let nowEpochSeconds = Int64(Date().timeIntervalSince1970)
                 let isTransmission = isSelectedServerTransmission
                 if pool.count <= 100 {
@@ -186,7 +181,6 @@ struct TorrentFilterSheet: View {
                         filterState: currentDraft,
                         crossCalculation: crossCalc,
                         diagnosedIssueIDs: diagnosed,
-                        hrIndex: hrIndex,
                         nowEpochSeconds: nowEpochSeconds,
                         isTransmission: isTransmission
                     )
@@ -198,7 +192,6 @@ struct TorrentFilterSheet: View {
                         filterState: currentDraft,
                         crossCalculation: crossCalc,
                         diagnosedIssueIDs: diagnosed,
-                        hrIndex: hrIndex,
                         nowEpochSeconds: nowEpochSeconds,
                         isTransmission: isTransmission
                     )

@@ -16,7 +16,6 @@ struct TorrentsDashboardView: View {
     @State private var showManagePresetsSheet: Bool = false
     @State private var torrentPendingSingleDelete: TorrentItem? = nil
     @State private var singleDeleteCrossSeedCount: Int = 0
-    @State private var singleDeleteHRWarning: HRGuardEngine.HRDeleteWarningSummary = .empty
     @State private var singleDeletePrepTask: Task<Void, Never>? = nil
     @State private var cachedChartBuckets: [ChartBarBucket] = []
     @State private var openedSwipeTorrentID: String? = nil
@@ -221,7 +220,6 @@ struct TorrentsDashboardView: View {
             SingleDeleteConfirmSheetView(
                 target: target,
                 crossSeedCount: singleDeleteCrossSeedCount,
-                hrSummary: singleDeleteHRWarning,
                 onCancel: {
                     torrentPendingSingleDelete = nil
                 },
@@ -737,11 +735,6 @@ struct TorrentsDashboardView: View {
         let isMultiSelect = appState.isMultiSelectMode
         let isSelected = isMultiSelect && appState.selectedTorrentIDs.contains(torrent.id)
         let diagnostic = appState.diagnosedIssueByTorrentID[torrent.id]
-        let hrEvaluation: HRGuardEngine.HREvaluation? = {
-            guard appState.settings.showHRBadgesInList, appState.hrRuleIndex.hasRules else { return nil }
-            let eval = appState.evaluateHR(for: torrent)
-            return eval.state == .untracked ? nil : eval
-        }()
         SwipeToDeleteRow(
             itemID: torrent.id,
             openedID: $openedSwipeTorrentID,
@@ -772,8 +765,7 @@ struct TorrentsDashboardView: View {
                 torrent: torrent,
                 isMultiSelectMode: isMultiSelect,
                 isSelected: isSelected,
-                diagnostic: diagnostic,
-                hrEvaluation: hrEvaluation
+                diagnostic: diagnostic
             )
             .equatable()
         }
@@ -781,7 +773,6 @@ struct TorrentsDashboardView: View {
 
     private func prepareSingleDeleteDialog(for torrent: TorrentItem) {
         singleDeletePrepTask?.cancel()
-        singleDeleteHRWarning = appState.summarizeDeleteRisk(for: [torrent])
         let serverPool = appState.torrentsByServer[torrent.serverID] ?? []
         if serverPool.count <= 200 {
             singleDeleteCrossSeedCount = TorrentEngine.findCrossSeeds(for: [torrent], within: serverPool).count
@@ -1385,7 +1376,6 @@ private struct StatMiniItem: View {
 private struct SingleDeleteConfirmSheetView: View {
     let target: TorrentItem
     let crossSeedCount: Int
-    let hrSummary: HRGuardEngine.HRDeleteWarningSummary
     let onCancel: () -> Void
     let onDeleteTorrentOnly: () -> Void
     let onDeleteWithFiles: () -> Void
@@ -1394,14 +1384,6 @@ private struct SingleDeleteConfirmSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if hrSummary.hasRisk {
-                    Section {
-                        HRDeleteWarningBanner(summary: hrSummary)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                            .listRowBackground(Color.clear)
-                    }
-                }
-
                 Section("待删除种子") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(target.name)
@@ -1471,27 +1453,23 @@ struct TorrentRowCard: View, Equatable {
     let isMultiSelectMode: Bool
     let isSelected: Bool
     let diagnostic: TorrentTrackerDiagnostic?
-    let hrEvaluation: HRGuardEngine.HREvaluation?
 
     init(
         torrent: TorrentItem,
         isMultiSelectMode: Bool,
         isSelected: Bool,
-        diagnostic: TorrentTrackerDiagnostic? = nil,
-        hrEvaluation: HRGuardEngine.HREvaluation? = nil
+        diagnostic: TorrentTrackerDiagnostic? = nil
     ) {
         self.torrent = torrent
         self.isMultiSelectMode = isMultiSelectMode
         self.isSelected = isSelected
         self.diagnostic = diagnostic
-        self.hrEvaluation = hrEvaluation
     }
 
     nonisolated static func == (lhs: TorrentRowCard, rhs: TorrentRowCard) -> Bool {
         lhs.isMultiSelectMode == rhs.isMultiSelectMode
             && lhs.isSelected == rhs.isSelected
             && lhs.diagnostic == rhs.diagnostic
-            && lhs.hrEvaluation == rhs.hrEvaluation
             && lhs.torrent == rhs.torrent
     }
 
@@ -1561,19 +1539,8 @@ struct TorrentRowCard: View, Equatable {
                         }
                     }
 
-                    let activeHREvaluation: HRGuardEngine.HREvaluation? = {
-                        guard let hrEvaluation, hrEvaluation.state != .untracked else { return nil }
-                        return hrEvaluation
-                    }()
-
-                    if activeHREvaluation != nil || diagnostic != nil || !torrent.trackerDomain.isEmpty || !torrent.category.isEmpty || !torrent.tags.isEmpty {
+                    if diagnostic != nil || !torrent.trackerDomain.isEmpty || !torrent.category.isEmpty || !torrent.tags.isEmpty {
                         HStack(spacing: 6) {
-                            if let eval = activeHREvaluation {
-                                HRStatusBadge(evaluation: eval, compact: true)
-                                    .equatable()
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .layoutPriority(2)
-                            }
                             if let diag = diagnostic {
                                 let badgeColor: Color = diag.isHardRed ? .red : .orange
                                 let badgePrefix = diag.isHardRed ? "红种" : "辅报错"

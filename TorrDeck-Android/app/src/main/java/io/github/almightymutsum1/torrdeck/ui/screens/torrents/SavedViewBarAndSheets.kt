@@ -53,7 +53,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.almightymutsum1.torrdeck.core.engine.SavedViewEngine
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
-import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
 import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
 import io.github.almightymutsum1.torrdeck.core.model.SavedFilterPreset
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
@@ -83,8 +82,6 @@ fun SavedViewChipBar(
     modifier: Modifier = Modifier,
     builtInViews: List<SavedViewEngine.BuiltInSavedView> = SavedViewEngine.builtInViews
 ) {
-    val tokens = LocalTorrDeckTheme.current
-
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(vertical = 2.dp),
@@ -97,15 +94,10 @@ fun SavedViewChipBar(
             key = { "builtin_${it.id}" }
         ) { view ->
             val isSelected = activePresetId == view.id || activePresetId == view.preset.id
-            val accent = when (view.id) {
-                "builtin_hr_risk" -> tokens.orange
-                else -> tokens.accent
-            }
             GlassChip(
                 title = view.name,
                 icon = builtInViewIcon(view.id),
                 isSelected = isSelected,
-                accent = accent,
                 onClick = {
                     if (isSelected) {
                         onClearPreset()
@@ -159,14 +151,13 @@ fun SavedViewChipBar(
 }
 
 /**
- * Clean Material 3 numeric & H&R filter editor designed to embed directly inside
+ * Clean Material 3 numeric filter editor designed to embed directly inside
  * [TorrentFilterSheetContent].
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NumericFilterEditorSection(
     criteria: NumericFilterCriteria,
-    hasHRRules: Boolean,
     onChange: (NumericFilterCriteria) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -216,7 +207,7 @@ fun NumericFilterEditorSection(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "数值与 H&R 高级筛选",
+                    text = "数值高级筛选",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = tokens.textSecondary
                 )
@@ -507,66 +498,6 @@ fun NumericFilterEditorSection(
                         .fillMaxWidth()
                         .testTag("numeric_max_seeders_input")
                 )
-            }
-
-            HorizontalDivider(color = tokens.textPrimary.copy(alpha = 0.06f))
-
-            // 5. H&R status segmented selector
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "H&R 状态",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    color = tokens.textPrimary
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CircleShape)
-                        .background(tokens.textSecondary.copy(alpha = 0.12f))
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    val options = listOf(
-                        Triple(HRFilterMode.ALL, "全部", "numeric_hr_mode_all"),
-                        Triple(HRFilterMode.AT_RISK, "未达标", "numeric_hr_mode_at_risk"),
-                        Triple(HRFilterMode.SATISFIED, "已达标", "numeric_hr_mode_satisfied")
-                    )
-                    options.forEach { (mode, label, tag) ->
-                        val selected = criteria.hrFilterMode == mode
-                        val activeFill = when (mode) {
-                            HRFilterMode.AT_RISK -> tokens.orange
-                            HRFilterMode.SATISFIED -> tokens.uploadGreen
-                            HRFilterMode.ALL -> tokens.accent
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(CircleShape)
-                                .background(if (selected) activeFill else Color.Transparent)
-                                .clickable { onChange(criteria.copy(hrFilterMode = mode)) }
-                                .padding(vertical = 7.dp)
-                                .testTag(tag),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                ),
-                                color = if (selected) Color.White else tokens.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-                if (!hasHRRules) {
-                    Text(
-                        text = "提示：当前尚未配置 H&R 站点规则，可在工具页「H&R 保种卫士」中添加。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textSecondary
-                    )
-                }
             }
         }
     }
@@ -869,7 +800,6 @@ private fun QuickFilterPill(
 }
 
 private fun builtInViewIcon(viewId: String): ImageVector = when (viewId) {
-    "builtin_hr_risk" -> TorrDeckIcons.Shield
     "builtin_stale_30d" -> TorrDeckIcons.Schedule
     "builtin_low_ratio" -> TorrDeckIcons.SwapVert
     "builtin_large_50g" -> TorrDeckIcons.Storage
@@ -891,11 +821,6 @@ private fun buildFilterPresetSummaryTags(preset: SavedFilterPreset): List<String
     preset.maxSizeBytes?.let { tags += "体积 ≤ ${Formatters.bytes(it)}" }
     preset.inactiveDaysMin?.let { tags += "零活跃 ≥ ${it}天" }
     preset.maxSeeders?.let { tags += "做种 ≤ $it" }
-    when (preset.hrFilterMode) {
-        HRFilterMode.AT_RISK -> tags += "H&R 未达标"
-        HRFilterMode.SATISFIED -> tags += "H&R 已达标"
-        HRFilterMode.ALL -> Unit
-    }
     preset.sortField?.takeIf { it.isNotBlank() }?.let { raw ->
         val arrow = if (preset.sortAscending == true) "↑" else "↓"
         tags += "排序: ${TorrentSortField.fromRaw(raw).displayName} $arrow"

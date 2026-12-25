@@ -125,7 +125,6 @@ fun TorrentFilterSheetContent(
     val scopedTorrents = appState.scopedTorrents
     val crossCalculation = appState.settings.crossCalculation
     val diagnosedIssueIDs = appState.diagnosedIssueIDs
-    val hrRuleIndex = appState.hrRuleIndex
     val nowEpochSeconds = remember(scopedTorrents, draft) {
         System.currentTimeMillis() / 1000L
     }
@@ -138,7 +137,6 @@ fun TorrentFilterSheetContent(
                     filterState = draft,
                     crossCalculation = crossCalculation,
                     diagnosedIssueIDs = diagnosedIssueIDs,
-                    hrIndex = hrRuleIndex,
                     nowEpochSeconds = nowEpochSeconds
                 )
             } else {
@@ -147,7 +145,7 @@ fun TorrentFilterSheetContent(
         },
         key1 = scopedTorrents,
         key2 = draft,
-        key3 = Triple(crossCalculation, diagnosedIssueIDs, hrRuleIndex)
+        key3 = crossCalculation to diagnosedIssueIDs
     ) {
         value = withContext(appState.computeDispatcher) {
             TorrentEngine.computeFilterFacets(
@@ -155,7 +153,6 @@ fun TorrentFilterSheetContent(
                 filterState = draft,
                 crossCalculation = crossCalculation,
                 diagnosedIssueIDs = diagnosedIssueIDs,
-                hrIndex = hrRuleIndex,
                 nowEpochSeconds = nowEpochSeconds
             )
         }
@@ -167,9 +164,6 @@ fun TorrentFilterSheetContent(
     val categoryFacets = facets.categoryFacets
     val tagFacets = facets.tagFacets
     val savePathFacets = facets.savePathFacets
-    val hasHRRules = remember(appState.settings.siteHRRules) {
-        appState.settings.siteHRRules.any { it.enabled }
-    }
     val activeFilterCount = remember(draft, minMBText, maxMBText) {
         var count = 0
         if (draft.onlyTrackerIssues) count++
@@ -328,7 +322,6 @@ fun TorrentFilterSheetContent(
 
             NumericFilterEditorSection(
                 criteria = draft.numeric,
-                hasHRRules = hasHRRules,
                 onChange = { nextNumeric ->
                     draft = draft.copy(numeric = nextNumeric, activePresetId = null)
                 }

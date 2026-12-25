@@ -352,7 +352,6 @@ object TorrentEngine {
         statusTab: StatusTabKey,
         filterState: TorrentFilterState,
         diagnosedIssueIDs: Set<String> = emptySet(),
-        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
         nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
         isTransmission: Boolean? = null
     ): List<TorrentItem> {
@@ -447,7 +446,6 @@ object TorrentEngine {
                 if (!SavedViewEngine.matchesNumericCriteria(
                         torrent = torrent,
                         criteria = numeric,
-                        hrIndex = hrIndex,
                         nowEpochSeconds = nowEpochSeconds,
                         isTransmission = torrentIsTr
                     )
@@ -506,7 +504,6 @@ object TorrentEngine {
         filterState: TorrentFilterState,
         crossCalculation: Boolean,
         diagnosedIssueIDs: Set<String> = emptySet(),
-        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
         nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
         isTransmission: Boolean? = null
     ): FilterSheetFacets {
@@ -564,7 +561,6 @@ object TorrentEngine {
                     if (!SavedViewEngine.matchesNumericCriteria(
                             torrent = t,
                             criteria = numeric,
-                            hrIndex = hrIndex,
                             nowEpochSeconds = nowEpochSeconds,
                             isTransmission = torrentIsTr
                         )
@@ -639,7 +635,6 @@ object TorrentEngine {
         filterState: TorrentFilterState,
         crossCalculation: Boolean,
         diagnosedIssueIDs: Set<String> = emptySet(),
-        hrIndex: HRGuardEngine.HRRuleIndex = HRGuardEngine.HRRuleIndex.EMPTY,
         nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
         isTransmission: Boolean? = null
     ): List<TorrentItem> {
@@ -657,7 +652,6 @@ object TorrentEngine {
             statusTab = StatusTabKey.ALL,
             filterState = partial,
             diagnosedIssueIDs = diagnosedIssueIDs,
-            hrIndex = hrIndex,
             nowEpochSeconds = nowEpochSeconds,
             isTransmission = isTransmission
         )

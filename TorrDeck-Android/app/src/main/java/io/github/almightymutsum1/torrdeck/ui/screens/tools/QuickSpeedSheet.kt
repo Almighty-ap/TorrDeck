@@ -34,7 +34,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -81,9 +80,8 @@ private const val MASK_WEEKENDS = 65
 
 private val BuiltInSpeedPresetIds = setOf(
     "preset_unlimited",
-    "preset_light",
-    "preset_seed_cap",
-    "preset_eco"
+    "preset_anti_ban",
+    "preset_daily_seed"
 )
 
 private data class ScheduleDayOption(
@@ -468,59 +466,35 @@ fun QuickSpeedSheetContent(
                         color = if (customLimitsValid) tokens.textSecondary else tokens.red
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Button(
+                        onClick = {
+                            val dl = parsedDlBytes ?: return@Button
+                            val ul = parsedUlBytes ?: return@Button
+                            onApplyLimits(dl, ul)
+                        },
+                        enabled = customLimitsValid && !isSubmitting,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = tokens.accent,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("quick_speed_apply_button")
                     ) {
-                        Button(
-                            onClick = {
-                                val dl = parsedDlBytes ?: return@Button
-                                val ul = parsedUlBytes ?: return@Button
-                                onApplyLimits(dl, ul)
-                            },
-                            enabled = customLimitsValid && !isSubmitting,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.accent,
-                                contentColor = Color.White
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("quick_speed_apply_button")
-                        ) {
-                            if (isSubmitting) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
-                            Text(
-                                text = "应用限速",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                maxLines = 1
+                        if (isSubmitting) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
                         }
-
-                        OutlinedButton(
-                            onClick = {
-                                dlMbText = "0"
-                                ulMbText = "0"
-                                onApplyLimits(0L, 0L)
-                            },
-                            enabled = !isSubmitting,
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.testTag("quick_speed_reset_unlimited_button")
-                        ) {
-                            Text(
-                                text = "不限速",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1
-                            )
-                        }
+                        Text(
+                            text = "应用限速",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1
+                        )
                     }
                 }
             }
@@ -1224,11 +1198,11 @@ private fun formatCompactLimitPair(dlBytes: Long, ulBytes: Long): String {
 private fun formatShortRate(bytesPerSec: Long): String {
     val mb = bytesPerSec.toDouble() / BYTES_PER_MIB
     return if (mb >= 1.0) {
-        val rounded = mb.roundToLong()
-        if (abs(mb - rounded.toDouble()) < 0.05) {
-            "${rounded}M/s"
+        val roundedTenths = (mb * 10.0).roundToLong()
+        if (roundedTenths % 10L == 0L) {
+            "${roundedTenths / 10L}M/s"
         } else {
-            String.format(Locale.US, "%.1fM/s", mb)
+            "${roundedTenths / 10L}.${roundedTenths % 10L}M/s"
         }
     } else {
         val kb = (bytesPerSec.toDouble() / 1024.0).roundToLong().coerceAtLeast(1L)

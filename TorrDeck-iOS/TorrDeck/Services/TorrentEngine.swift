@@ -299,7 +299,6 @@ enum TorrentEngine {
         statusTab: StatusTabKey,
         filterState: TorrentFilterState,
         diagnosedIssueIDs: Set<String> = [],
-        hrIndex: HRGuardEngine.HRRuleIndex = .empty,
         nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
         isTransmission: Bool = false
     ) -> [TorrentItem] {
@@ -386,7 +385,6 @@ enum TorrentEngine {
                 if !SavedViewEngine.matchesNumericCriteria(
                     torrent: torrent,
                     criteria: filterState.numeric,
-                    hrIndex: hrIndex,
                     nowEpochSeconds: nowEpochSeconds,
                     isTransmission: effectiveIsTransmission
                 ) {
@@ -464,7 +462,6 @@ enum TorrentEngine {
         filterState: TorrentFilterState,
         crossCalculation: Bool,
         diagnosedIssueIDs: Set<String> = [],
-        hrIndex: HRGuardEngine.HRRuleIndex = .empty,
         nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
         isTransmission: Bool = false
     ) -> ComputedFilterFacets {
@@ -531,7 +528,6 @@ enum TorrentEngine {
                     if !SavedViewEngine.matchesNumericCriteria(
                         torrent: t,
                         criteria: filterState.numeric,
-                        hrIndex: hrIndex,
                         nowEpochSeconds: nowEpochSeconds,
                         isTransmission: effectiveIsTransmission
                     ) {
@@ -615,7 +611,6 @@ enum TorrentEngine {
         filterState: TorrentFilterState,
         crossCalculation: Bool,
         diagnosedIssueIDs: Set<String> = [],
-        hrIndex: HRGuardEngine.HRRuleIndex = .empty,
         nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
         isTransmission: Bool = false
     ) -> [TorrentItem] {
@@ -634,7 +629,6 @@ enum TorrentEngine {
             statusTab: .all,
             filterState: partial,
             diagnosedIssueIDs: diagnosedIssueIDs,
-            hrIndex: hrIndex,
             nowEpochSeconds: nowEpochSeconds,
             isTransmission: isTransmission
         )

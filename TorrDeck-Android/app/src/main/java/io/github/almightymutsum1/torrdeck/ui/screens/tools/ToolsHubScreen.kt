@@ -43,7 +43,6 @@ fun ToolsHubScreen(
     val qbServers = appState.servers.filter { it.type == ServerType.QBITTORRENT }
     val diagnosticCount = appState.trackerDiagnosticBadgeCount
     val summary = appState.trackerDiagnosticSummary
-    val enabledHRRuleCount = appState.settings.siteHRRules.count { it.enabled }
     val quickSpeedTargetServer = appState.activeServer
         ?: appState.servers.firstOrNull { it.isDefault }
         ?: appState.servers.firstOrNull()
@@ -139,23 +138,6 @@ fun ToolsHubScreen(
                                 statusPillTint = diagnosticsPillTint,
                                 onClick = { appState.openTrackerDiagnostics(serverID = null, autoScan = true) },
                                 modifier = Modifier.testTag("tools_hub_diagnostics_row")
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 62.dp),
-                                color = tokens.textPrimary.copy(alpha = 0.08f)
-                            )
-                            HubRowLabel(
-                                icon = TorrDeckIcons.Shield,
-                                iconTint = tokens.orange,
-                                title = "H&R 护航",
-                                subtitle = if (enabledHRRuleCount == 0) {
-                                    "配置站点保种规则，防止提前删种"
-                                } else {
-                                    "已启用 $enabledHRRuleCount 条站点保种规则"
-                                },
-                                trailingText = if (enabledHRRuleCount > 0) "$enabledHRRuleCount 条" else null,
-                                onClick = { appState.navigateToHRGuard() },
-                                modifier = Modifier.testTag("tools_hub_hr_guard_row")
                             )
                         }
                     }

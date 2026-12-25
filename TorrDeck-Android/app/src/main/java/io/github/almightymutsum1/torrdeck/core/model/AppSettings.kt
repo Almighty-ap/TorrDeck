@@ -457,8 +457,6 @@ data class GlobalSettings(
     val savedFilterPresets: List<SavedFilterPreset> = emptyList(),
     val speedLimitPresets: List<SpeedLimitPreset> = SpeedLimitPreset.defaultPresets,
     val addTorrentPresets: List<AddTorrentPreset> = emptyList(),
-    val siteHRRules: List<SiteHRRule> = emptyList(),
-    val showHRBadgesInList: Boolean = true,
     val showSavedViewBar: Boolean = true
 ) {
     val themeMode: AppThemeMode

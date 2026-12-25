@@ -146,15 +146,15 @@ fun ServerHealthStatusPill(
         modifier = Modifier
             .testTag("server_health_status_pill")
             .then(modifier)
-            .clip(CircleShape)
-            .background(tint.copy(alpha = 0.14f))
+            .background(tint.copy(alpha = 0.14f), CircleShape)
             .border(
                 width = 0.75.dp,
                 color = tint.copy(alpha = 0.36f),
                 shape = CircleShape
             )
+            .clip(CircleShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .padding(horizontal = 9.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {

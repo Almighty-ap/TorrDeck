@@ -397,20 +397,11 @@ private struct BatchDeleteConfirmSheetView: View {
     let onConfirm: () -> Void
 
     @State private var crossSeedCount: Int = 0
-    @State private var hrWarningSummary: HRGuardEngine.HRDeleteWarningSummary = .empty
 
     var body: some View {
         let totalSize = selected.reduce(Int64(0)) { $0 + $1.size }
         NavigationStack {
             Form {
-                if hrWarningSummary.hasRisk {
-                    Section {
-                        HRDeleteWarningBanner(summary: hrWarningSummary)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                            .listRowBackground(Color.clear)
-                    }
-                }
-
                 Section("确认删除 \(selected.count) 个种子（共 \(Formatters.bytes(totalSize))）") {
                     Toggle("同时删除本地文件", isOn: $deleteFiles)
                     if deleteFiles {
@@ -434,11 +425,7 @@ private struct BatchDeleteConfirmSheetView: View {
                     Button("确认删除", role: .destructive, action: onConfirm)
                 }
             }
-            .onAppear {
-                hrWarningSummary = appState.summarizeDeleteRisk(for: selected)
-            }
             .task {
-                hrWarningSummary = appState.summarizeDeleteRisk(for: selected)
                 let poolSnapshot = appState.allTorrents
                 let targets = selected
                 let count = await Task.detached(priority: .userInitiated) {

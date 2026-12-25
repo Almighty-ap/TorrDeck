@@ -7,10 +7,6 @@ extension AppState {
         activeServer ?? servers.first(where: \.isDefault) ?? servers.first
     }
 
-    func openHRGuard() {
-        navigation.openHRGuard()
-    }
-
     private func resolveServer(by serverId: String) -> ServerConfig? {
         let trimmed = serverId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -87,36 +83,6 @@ extension AppState {
         nextSettings.savedFilter.activePresetId = nil
         settings = nextSettings
         saveSettings()
-    }
-
-    // MARK: - H&R Guard
-
-    func evaluateHR(for torrent: TorrentItem) -> HRGuardEngine.HREvaluation {
-        HRGuardEngine.evaluate(torrent: torrent, index: hrRuleIndex)
-    }
-
-    func summarizeDeleteRisk(for torrents: [TorrentItem]) -> HRGuardEngine.HRDeleteWarningSummary {
-        HRGuardEngine.summarizeDeleteRisk(torrents: torrents, index: hrRuleIndex)
-    }
-
-    func updateSiteHRRules(_ rules: [SiteHRRule]) {
-        settings.siteHRRules = rules
-        saveSettings()
-    }
-
-    func syncShareLimitsForHR(torrent: TorrentItem, rule: SiteHRRule) async {
-        let ratioLimit: Double = (rule.minRatio.isFinite && rule.minRatio > 0) ? rule.minRatio : -1.0
-        let seedingTimeMinutes: Int64 = (rule.minSeedingHours.isFinite && rule.minSeedingHours > 0)
-            ? max(Int64(1), Int64((rule.minSeedingHours * 60.0).rounded()))
-            : -1
-
-        await performAction(on: [torrent], label: "下发 H&R 做种限制") { cli, items in
-            try await cli.setShareLimits(
-                items,
-                ratioLimit: ratioLimit,
-                seedingTimeMinutes: seedingTimeMinutes
-            )
-        }
     }
 
     // MARK: - Global Speed Limits, Alt Speed & Schedule

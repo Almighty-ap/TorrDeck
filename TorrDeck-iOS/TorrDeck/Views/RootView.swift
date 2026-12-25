@@ -148,25 +148,6 @@ struct RootView: View {
                 .background {
                     AppBackgroundLayer(settings: appState.settings)
                 }
-        case .hrGuard:
-            HRGuardView(
-                torrents: appState.allTorrents,
-                torrentsRevision: appState.torrentsRevision,
-                rules: appState.settings.siteHRRules,
-                accentColor: appState.settings.accentColor,
-                onUpdateRules: { updatedRules in
-                    appState.updateSiteHRRules(updatedRules)
-                },
-                onSelectTorrent: { torrent in
-                    appState.openTorrentDetail(torrent.id)
-                },
-                onSyncShareLimits: { torrent, rule in
-                    await appState.syncShareLimitsForHR(torrent: torrent, rule: rule)
-                }
-            )
-            .background {
-                AppBackgroundLayer(settings: appState.settings)
-            }
         case .qbLogs:
             QbLogsView()
                 .background {

@@ -78,7 +78,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
 import io.github.almightymutsum1.torrdeck.core.engine.CrossSeedMatch
-import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TrackerDiagnosticsEngine
 import io.github.almightymutsum1.torrdeck.core.model.FileTreeBuilder
@@ -94,7 +93,6 @@ import io.github.almightymutsum1.torrdeck.core.network.IPGeoService
 import io.github.almightymutsum1.torrdeck.core.network.QueueAction
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBackButton
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
-import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRDetailProgressCard
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassIconButton
 import io.github.almightymutsum1.torrdeck.ui.theme.LiquidGlassSurface
@@ -587,17 +585,6 @@ private fun GeneralTab(
     val scope = rememberCoroutineScope()
     val stateTint = torrent.state.tintColor(tokens)
     val pct = torrent.progress.coerceIn(0.0, 1.0)
-    val hrEvaluation = remember(
-        torrent.id,
-        torrent.seedingTime,
-        torrent.ratio,
-        torrent.trackerDomain,
-        torrent.downloaded,
-        torrent.progress,
-        appState.hrRuleIndex
-    ) {
-        appState.evaluateHR(torrent)
-    }
     // Compute cross-seeds and structural fingerprint completely off the main thread,
     // scoped only to the torrent's own server (cross-seeds are same-server only).
     val pool = appState.torrentsByServer[torrent.serverID].orEmpty()
@@ -881,19 +868,6 @@ private fun GeneralTab(
                         SecondaryActionTile("导出", TorrDeckIcons.IosShare, Modifier.weight(1f), onClick = onExportClick)
                     }
                 }
-            }
-        }
-
-        // 2.5 H&R Guard Progress Card
-        if (hrEvaluation.state != HRGuardEngine.HRStateKind.UNTRACKED) {
-            item(key = "hr_guard_progress") {
-                val matchedRule = hrEvaluation.matchedRule
-                HRDetailProgressCard(
-                    evaluation = hrEvaluation,
-                    onSyncShareLimits = matchedRule?.let { rule ->
-                        { appState.syncShareLimitsForHR(torrent, rule) }
-                    }
-                )
             }
         }
 

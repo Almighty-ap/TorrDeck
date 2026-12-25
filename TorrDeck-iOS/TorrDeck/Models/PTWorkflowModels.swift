@@ -1,35 +1,5 @@
 import Foundation
 
-enum HRFilterMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
-    case all
-    case atRisk
-    case satisfied
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .all: "全部"
-        case .atRisk: "未过 H&R"
-        case .satisfied: "已达标"
-        }
-    }
-}
-
-enum HRSatisfyMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
-    case any
-    case all
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .any: "满足时长或分享率之一"
-        case .all: "时长与分享率皆需满足"
-        }
-    }
-}
-
 struct NumericFilterCriteria: Codable, Hashable, Sendable {
     var minRatio: Double? = nil
     var maxRatio: Double? = nil
@@ -37,7 +7,6 @@ struct NumericFilterCriteria: Codable, Hashable, Sendable {
     var maxSizeBytes: Int64? = nil
     var inactiveDaysMin: Int? = nil
     var maxSeeders: Int? = nil
-    var hrFilterMode: HRFilterMode = .all
 
     init(
         minRatio: Double? = nil,
@@ -45,8 +14,7 @@ struct NumericFilterCriteria: Codable, Hashable, Sendable {
         minSizeBytes: Int64? = nil,
         maxSizeBytes: Int64? = nil,
         inactiveDaysMin: Int? = nil,
-        maxSeeders: Int? = nil,
-        hrFilterMode: HRFilterMode = .all
+        maxSeeders: Int? = nil
     ) {
         self.minRatio = minRatio
         self.maxRatio = maxRatio
@@ -54,7 +22,6 @@ struct NumericFilterCriteria: Codable, Hashable, Sendable {
         self.maxSizeBytes = maxSizeBytes
         self.inactiveDaysMin = inactiveDaysMin
         self.maxSeeders = maxSeeders
-        self.hrFilterMode = hrFilterMode
     }
 
     init(from decoder: Decoder) throws {
@@ -65,7 +32,6 @@ struct NumericFilterCriteria: Codable, Hashable, Sendable {
         maxSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .maxSizeBytes)
         inactiveDaysMin = try c.decodeIfPresent(Int.self, forKey: .inactiveDaysMin)
         maxSeeders = try c.decodeIfPresent(Int.self, forKey: .maxSeeders)
-        hrFilterMode = try c.decodeIfPresent(HRFilterMode.self, forKey: .hrFilterMode) ?? .all
     }
 
     var activeCount: Int {
@@ -76,7 +42,6 @@ struct NumericFilterCriteria: Codable, Hashable, Sendable {
         if maxSizeBytes != nil { count += 1 }
         if inactiveDaysMin != nil { count += 1 }
         if maxSeeders != nil { count += 1 }
-        if hrFilterMode != .all { count += 1 }
         return count
     }
 
@@ -100,7 +65,6 @@ struct SavedFilterPreset: Codable, Hashable, Sendable, Identifiable {
     var maxSizeBytes: Int64? = nil
     var inactiveDaysMin: Int? = nil
     var maxSeeders: Int? = nil
-    var hrFilterMode: HRFilterMode = .all
 
     init(
         id: String = UUID().uuidString,
@@ -116,8 +80,7 @@ struct SavedFilterPreset: Codable, Hashable, Sendable, Identifiable {
         minSizeBytes: Int64? = nil,
         maxSizeBytes: Int64? = nil,
         inactiveDaysMin: Int? = nil,
-        maxSeeders: Int? = nil,
-        hrFilterMode: HRFilterMode = .all
+        maxSeeders: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -133,7 +96,6 @@ struct SavedFilterPreset: Codable, Hashable, Sendable, Identifiable {
         self.maxSizeBytes = maxSizeBytes
         self.inactiveDaysMin = inactiveDaysMin
         self.maxSeeders = maxSeeders
-        self.hrFilterMode = hrFilterMode
     }
 
     init(from decoder: Decoder) throws {
@@ -152,7 +114,6 @@ struct SavedFilterPreset: Codable, Hashable, Sendable, Identifiable {
         maxSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .maxSizeBytes)
         inactiveDaysMin = try c.decodeIfPresent(Int.self, forKey: .inactiveDaysMin)
         maxSeeders = try c.decodeIfPresent(Int.self, forKey: .maxSeeders)
-        hrFilterMode = try c.decodeIfPresent(HRFilterMode.self, forKey: .hrFilterMode) ?? .all
     }
 
     func toNumericCriteria() -> NumericFilterCriteria {
@@ -162,8 +123,7 @@ struct SavedFilterPreset: Codable, Hashable, Sendable, Identifiable {
             minSizeBytes: minSizeBytes,
             maxSizeBytes: maxSizeBytes,
             inactiveDaysMin: inactiveDaysMin,
-            maxSeeders: maxSeeders,
-            hrFilterMode: hrFilterMode
+            maxSeeders: maxSeeders
         )
     }
 }
@@ -202,6 +162,33 @@ struct SpeedLimitPreset: Codable, Hashable, Sendable, Identifiable {
             uploadLimitBytes: 0
         ),
         SpeedLimitPreset(
+            id: "preset_anti_ban",
+            name: "防封上传",
+            downloadLimitBytes: 0,
+            uploadLimitBytes: 1_572_864
+        ),
+        SpeedLimitPreset(
+            id: "preset_daily_seed",
+            name: "日常保种",
+            downloadLimitBytes: 0,
+            uploadLimitBytes: 3_145_728
+        )
+    ]
+
+    static let builtInIDs: Set<String> = [
+        "preset_unlimited",
+        "preset_anti_ban",
+        "preset_daily_seed"
+    ]
+
+    private static let legacyDefaultPresets: [SpeedLimitPreset] = [
+        SpeedLimitPreset(
+            id: "preset_unlimited",
+            name: "不限速",
+            downloadLimitBytes: 0,
+            uploadLimitBytes: 0
+        ),
+        SpeedLimitPreset(
             id: "preset_light",
             name: "日常轻限",
             downloadLimitBytes: 10_485_760,
@@ -220,6 +207,19 @@ struct SpeedLimitPreset: Codable, Hashable, Sendable, Identifiable {
             uploadLimitBytes: 1_048_576
         )
     ]
+
+    /// 若持久化列表严格等于旧版默认 4 档且字节值未改，则平滑升级为新版默认 3 档；否则保留用户配置。
+    static func migrateLegacyDefaultsIfUntouched(_ presets: [SpeedLimitPreset]) -> [SpeedLimitPreset] {
+        guard presets.count == legacyDefaultPresets.count else {
+            return presets
+        }
+        let matchesLegacy = zip(presets, legacyDefaultPresets).allSatisfy { current, legacy in
+            current.id == legacy.id &&
+            current.downloadLimitBytes == legacy.downloadLimitBytes &&
+            current.uploadLimitBytes == legacy.uploadLimitBytes
+        }
+        return matchesLegacy ? defaultPresets : presets
+    }
 }
 
 struct AddTorrentPreset: Codable, Hashable, Sendable, Identifiable {
@@ -282,44 +282,5 @@ struct AddTorrentPreset: Codable, Hashable, Sendable, Identifiable {
         downloadLimitBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadLimitBytes) ?? 0
         uploadLimitBytes = try c.decodeIfPresent(Int64.self, forKey: .uploadLimitBytes) ?? 0
         serverId = try c.decodeIfPresent(String.self, forKey: .serverId)
-    }
-}
-
-struct SiteHRRule: Codable, Hashable, Sendable, Identifiable {
-    var id: String
-    var trackerDomain: String
-    var displayName: String
-    var minSeedingHours: Double
-    var minRatio: Double
-    var satisfyMode: HRSatisfyMode = .any
-    var enabled: Bool = true
-
-    init(
-        id: String = UUID().uuidString,
-        trackerDomain: String,
-        displayName: String,
-        minSeedingHours: Double,
-        minRatio: Double,
-        satisfyMode: HRSatisfyMode = .any,
-        enabled: Bool = true
-    ) {
-        self.id = id
-        self.trackerDomain = trackerDomain
-        self.displayName = displayName
-        self.minSeedingHours = minSeedingHours
-        self.minRatio = minRatio
-        self.satisfyMode = satisfyMode
-        self.enabled = enabled
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        trackerDomain = try c.decodeIfPresent(String.self, forKey: .trackerDomain) ?? ""
-        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
-        minSeedingHours = try c.decodeIfPresent(Double.self, forKey: .minSeedingHours) ?? 0
-        minRatio = try c.decodeIfPresent(Double.self, forKey: .minRatio) ?? 0
-        satisfyMode = try c.decodeIfPresent(HRSatisfyMode.self, forKey: .satisfyMode) ?? .any
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 }

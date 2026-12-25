@@ -82,317 +82,20 @@ private enum PTWorkflowTestFixtures {
 }
 
 final class PTWorkflowEngineTests: XCTestCase {
-    // MARK: - HRGuardEngine Tests
-
-    func testHRDomainNormalizationAndIndexLookup() {
-        XCTAssertEqual(
-            HRGuardEngine.normalizeDomain("  HTTPS://WWW.Tracker.Example.ORG:8443/announce?passkey=secret#frag  "),
-            "tracker.example.org"
-        )
-        XCTAssertEqual(HRGuardEngine.normalizeDomain("udp://tracker.open.org:6969/announce"), "tracker.open.org")
-        XCTAssertEqual(HRGuardEngine.normalizeDomain("user:pass@www.Site.Net.:443/path"), "site.net")
-        XCTAssertEqual(HRGuardEngine.normalizeDomain("http://[2001:db8::1]:8080/announce"), "2001:db8::1")
-        XCTAssertEqual(HRGuardEngine.normalizeDomain("  *  "), "*")
-        XCTAssertEqual(HRGuardEngine.normalizeDomain("   "), "")
-        XCTAssertEqual(HRGuardEngine.normalizeDomain("无 Tracker"), "")
-
-        let disabledRule = SiteHRRule(
-            id: "r-disabled",
-            trackerDomain: "tracker.alpha.example",
-            displayName: "Disabled",
-            minSeedingHours: 24,
-            minRatio: 1.0,
-            satisfyMode: .any,
-            enabled: false
-        )
-        let firstAlpha = SiteHRRule(
-            id: "r-alpha-1",
-            trackerDomain: "https://www.tracker.alpha.example:443/announce",
-            displayName: "Alpha",
-            minSeedingHours: 72,
-            minRatio: 1.0,
-            satisfyMode: .any,
-            enabled: true
-        )
-        let dupAlpha = SiteHRRule(
-            id: "r-alpha-2",
-            trackerDomain: "tracker.alpha.example",
-            displayName: "Alpha Duplicate",
-            minSeedingHours: 168,
-            minRatio: 2.0,
-            satisfyMode: .all,
-            enabled: true
-        )
-        let wildcard = SiteHRRule(
-            id: "r-wild",
-            trackerDomain: "*",
-            displayName: "全局默认",
-            minSeedingHours: 48,
-            minRatio: 1.0,
-            satisfyMode: .any,
-            enabled: true
-        )
-
-        let index = HRGuardEngine.buildIndex(rules: [disabledRule, firstAlpha, dupAlpha, wildcard])
-        XCTAssertFalse(index.isEmpty)
-        XCTAssertTrue(index.hasRules)
-        XCTAssertEqual(index.match(trackerDomain: "TRACKER.ALPHA.EXAMPLE")?.id, "r-alpha-1")
-        XCTAssertEqual(index.match(trackerDomain: "tracker.unknown.example")?.id, "r-wild")
-        XCTAssertTrue(HRGuardEngine.buildIndex(rules: [disabledRule]).isEmpty)
-    }
-
-    func testHREvaluationAnyAllWildcardAndThresholdEdgeCases() {
-        let anyRule = SiteHRRule(
-            id: "r-any",
-            trackerDomain: "tracker.any.example",
-            displayName: "AnySite",
-            minSeedingHours: 72,
-            minRatio: 1.0,
-            satisfyMode: .any,
-            enabled: true
-        )
-        let allRule = SiteHRRule(
-            id: "r-all",
-            trackerDomain: "tracker.all.example",
-            displayName: "AllSite",
-            minSeedingHours: 72,
-            minRatio: 1.0,
-            satisfyMode: .all,
-            enabled: true
-        )
-        let timeOnlyRule = SiteHRRule(
-            id: "r-time-only",
-            trackerDomain: "tracker.time.example",
-            displayName: "TimeOnly",
-            minSeedingHours: 48,
-            minRatio: 0.0,
-            satisfyMode: .any,
-            enabled: true
-        )
-        let ratioOnlyRule = SiteHRRule(
-            id: "r-ratio-only",
-            trackerDomain: "tracker.ratio.example",
-            displayName: "RatioOnly",
-            minSeedingHours: 0.0,
-            minRatio: 1.5,
-            satisfyMode: .any,
-            enabled: true
-        )
-        let index = HRGuardEngine.buildIndex(rules: [anyRule, allRule, timeOnlyRule, ratioOnlyRule])
-
-        // 1. No rule matched -> untracked
-        let unmatched = PTWorkflowTestFixtures.makeTorrent(tracker: "https://other.example/announce")
-        let unmatchedEval: HREvaluation = HRGuardEngine.evaluate(torrent: unmatched, index: index)
-        XCTAssertEqual(unmatchedEval.state, HRStateKind.untracked)
-        XCTAssertNil(unmatchedEval.matchedRule)
-
-        // 2. Unstarted torrent (downloaded == 0 && progress == 0 && seedingTime == 0) -> untracked
-        let unstarted = PTWorkflowTestFixtures.makeTorrent(
-            progress: 0.0,
-            ratio: 0.0,
-            tracker: "https://tracker.any.example/announce",
-            downloaded: 0,
-            seedingTime: 0
-        )
-        XCTAssertEqual(HRGuardEngine.evaluate(torrent: unstarted, index: index).state, .untracked)
-
-        // 3. ANY mode: neither met -> atRisk
-        let anyRisk = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 0.4,
-            tracker: "https://tracker.any.example/announce",
-            seedingTime: 36 * 3600
-        )
-        let anyRiskEval = HRGuardEngine.evaluate(torrent: anyRisk, index: index)
-        XCTAssertEqual(anyRiskEval.state, .atRisk)
-        XCTAssertEqual(anyRiskEval.matchedRule?.id, "r-any")
-        XCTAssertEqual(anyRiskEval.requiredSeedingSeconds, 72 * 3600)
-        XCTAssertEqual(anyRiskEval.remainingSeedingSeconds, 36 * 3600)
-        XCTAssertEqual(anyRiskEval.timeProgress, 0.5, accuracy: 0.0001)
-        XCTAssertEqual(anyRiskEval.ratioProgress, 0.4, accuracy: 0.0001)
-        XCTAssertFalse(anyRiskEval.satisfiedByTime)
-        XCTAssertFalse(anyRiskEval.satisfiedByRatio)
-
-        // 4. ANY mode: ratio satisfied only -> satisfied
-        let anyByRatio = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 1.25,
-            tracker: "https://tracker.any.example/announce",
-            seedingTime: 1000
-        )
-        let anyByRatioEval = HRGuardEngine.evaluate(torrent: anyByRatio, index: index)
-        XCTAssertEqual(anyByRatioEval.state, .satisfied)
-        XCTAssertFalse(anyByRatioEval.satisfiedByTime)
-        XCTAssertTrue(anyByRatioEval.satisfiedByRatio)
-        XCTAssertEqual(anyByRatioEval.ratioProgress, 1.0, accuracy: 0.0001)
-
-        // 5. ANY mode: time satisfied only -> satisfied
-        let anyByTime = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 0.1,
-            tracker: "https://tracker.any.example/announce",
-            seedingTime: 80 * 3600
-        )
-        let anyByTimeEval = HRGuardEngine.evaluate(torrent: anyByTime, index: index)
-        XCTAssertEqual(anyByTimeEval.state, .satisfied)
-        XCTAssertTrue(anyByTimeEval.satisfiedByTime)
-        XCTAssertFalse(anyByTimeEval.satisfiedByRatio)
-        XCTAssertEqual(anyByTimeEval.remainingSeedingSeconds, 0)
-        XCTAssertEqual(anyByTimeEval.timeProgress, 1.0, accuracy: 0.0001)
-
-        // 6. ALL mode: only time met -> still atRisk
-        let allOnlyTime = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 0.9,
-            tracker: "https://tracker.all.example/announce",
-            seedingTime: 100 * 3600
-        )
-        let allOnlyTimeEval = HRGuardEngine.evaluate(torrent: allOnlyTime, index: index)
-        XCTAssertEqual(allOnlyTimeEval.state, .atRisk)
-        XCTAssertTrue(allOnlyTimeEval.satisfiedByTime)
-        XCTAssertFalse(allOnlyTimeEval.satisfiedByRatio)
-
-        // 7. ALL mode: both met -> satisfied
-        let allBoth = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 1.0,
-            tracker: "https://tracker.all.example/announce",
-            seedingTime: 72 * 3600
-        )
-        XCTAssertEqual(HRGuardEngine.evaluate(torrent: allBoth, index: index).state, .satisfied)
-
-        // 8. Time-only rule (minRatio == 0) in ANY mode must NOT auto-satisfy before seeding hours met
-        let timeOnlyRisk = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 5.0,
-            tracker: "https://tracker.time.example/announce",
-            seedingTime: 10 * 3600
-        )
-        XCTAssertEqual(HRGuardEngine.evaluate(torrent: timeOnlyRisk, index: index).state, .atRisk)
-        let timeOnlyPass = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 0.0,
-            tracker: "https://tracker.time.example/announce",
-            seedingTime: 48 * 3600
-        )
-        XCTAssertEqual(HRGuardEngine.evaluate(torrent: timeOnlyPass, index: index).state, .satisfied)
-
-        // 9. Ratio-only rule (minSeedingHours == 0) in ANY mode must NOT auto-satisfy before ratio met
-        let ratioOnlyRisk = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 1.2,
-            tracker: "https://tracker.ratio.example/announce",
-            seedingTime: 500 * 3600
-        )
-        XCTAssertEqual(HRGuardEngine.evaluate(torrent: ratioOnlyRisk, index: index).state, .atRisk)
-        let ratioOnlyPass = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 1.5,
-            tracker: "https://tracker.ratio.example/announce",
-            seedingTime: 60
-        )
-        XCTAssertEqual(HRGuardEngine.evaluate(torrent: ratioOnlyPass, index: index).state, .satisfied)
-
-        // 10. Negative/NaN resilience
-        let weirdTorrent = PTWorkflowTestFixtures.makeTorrent(
-            progress: 0.2,
-            ratio: .nan,
-            tracker: "https://tracker.any.example/announce",
-            downloaded: 0,
-            seedingTime: -100
-        )
-        let weirdEval = HRGuardEngine.evaluate(torrent: weirdTorrent, index: index)
-        XCTAssertEqual(weirdEval.state, .atRisk)
-        XCTAssertEqual(weirdEval.seedingSeconds, 0)
-        XCTAssertEqual(weirdEval.currentRatio, 0.0, accuracy: 0.0001)
-    }
-
-    func testHRDeleteWarningSummaryAndTemplates() {
-        let rules = [
-            SiteHRRule(
-                id: "r1",
-                trackerDomain: "tracker.alpha.example",
-                displayName: "Alpha",
-                minSeedingHours: 72,
-                minRatio: 1.0,
-                satisfyMode: .any,
-                enabled: true
-            ),
-            SiteHRRule(
-                id: "r-wild",
-                trackerDomain: "*",
-                displayName: "全局规则",
-                minSeedingHours: 120,
-                minRatio: 1.0,
-                satisfyMode: .any,
-                enabled: true
-            )
-        ]
-
-        let riskA = PTWorkflowTestFixtures.makeTorrent(
-            hash: "h1",
-            ratio: 0.2,
-            tracker: "https://tracker.alpha.example/announce",
-            seedingTime: 12 * 3600 // 60h left
-        )
-        let riskB = PTWorkflowTestFixtures.makeTorrent(
-            hash: "h2",
-            ratio: 0.1,
-            tracker: "https://tracker.beta.example/announce",
-            seedingTime: 20 * 3600 // 100h left via wildcard
-        )
-        let safeC = PTWorkflowTestFixtures.makeTorrent(
-            hash: "h3",
-            ratio: 2.0,
-            tracker: "https://tracker.alpha.example/announce",
-            seedingTime: 1 * 3600
-        )
-        let unstarted = PTWorkflowTestFixtures.makeTorrent(
-            hash: "h4",
-            progress: 0,
-            ratio: 0,
-            tracker: "https://tracker.alpha.example/announce",
-            downloaded: 0,
-            seedingTime: 0
-        )
-
-        let summary: HRDeleteWarningSummary = HRGuardEngine.summarizeDeleteRisk(
-            torrents: [riskA, riskB, safeC, unstarted],
-            rules: rules
-        )
-        XCTAssertTrue(summary.hasRisk)
-        XCTAssertEqual(summary.atRiskCount, 2)
-        XCTAssertEqual(summary.atRiskTorrents.map(\.hash), ["h1", "h2"])
-        XCTAssertEqual(summary.maxRemainingSeconds, 100 * 3600)
-        XCTAssertEqual(summary.affectedSites, ["tracker.alpha.example", "tracker.beta.example"])
-
-        let safeSummary = HRGuardEngine.summarizeDeleteRisk(torrents: [safeC, unstarted], rules: rules)
-        XCTAssertFalse(safeSummary.hasRisk)
-        XCTAssertEqual(safeSummary, .empty)
-
-        // Templates validation: 5 neutral templates with no hardcoded site domains
-        let templates: [HRRuleTemplate] = HRGuardEngine.templates
-        XCTAssertEqual(templates.count, 5)
-        XCTAssertTrue(templates.contains(where: { $0.satisfyMode == .any }))
-        XCTAssertTrue(templates.contains(where: { $0.satisfyMode == .all }))
-        XCTAssertTrue(templates.allSatisfy { !$0.name.isEmpty && $0.minSeedingHours > 0 && $0.minRatio > 0 })
-    }
-
     // MARK: - SavedViewEngine Tests
 
     func testBuiltInSavedViewsAndNumericCriteriaMatching() {
         let views: [BuiltInSavedView] = SavedViewEngine.builtInViews
+        XCTAssertEqual(views.count, 4)
         XCTAssertEqual(views.map(\.id), [
-            "builtin_hr_risk",
             "builtin_stale_30d",
             "builtin_low_ratio",
             "builtin_large_50g",
             "builtin_rare_seeds"
         ])
+        XCTAssertFalse(views.contains(where: { $0.id == "builtin_hr_risk" }))
 
         let now: Int64 = 1_750_000_000
-        let hrIndex = HRGuardEngine.buildIndex(rules: [
-            SiteHRRule(
-                id: "r1",
-                trackerDomain: "tracker.alpha.example",
-                displayName: "Alpha",
-                minSeedingHours: 72,
-                minRatio: 1.0,
-                satisfyMode: .any,
-                enabled: true
-            )
-        ])
 
         // Empty criteria matches anything
         let baseTorrent = PTWorkflowTestFixtures.makeTorrent(
@@ -407,7 +110,6 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
             torrent: baseTorrent,
             criteria: NumericFilterCriteria(),
-            hrIndex: hrIndex,
             nowEpochSeconds: now,
             isTransmission: false
         ))
@@ -417,21 +119,18 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: exactOne,
             criteria: NumericFilterCriteria(maxRatio: 1.0),
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
             torrent: exactOne,
             criteria: NumericFilterCriteria(minRatio: 1.0),
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
             torrent: baseTorrent,
             criteria: NumericFilterCriteria(minRatio: 0.5, maxRatio: 1.0),
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
@@ -443,14 +142,12 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: smallTorrent,
             criteria: NumericFilterCriteria(minSizeBytes: fiftyGiB),
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
             torrent: exact50G,
             criteria: NumericFilterCriteria(minSizeBytes: fiftyGiB),
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
@@ -463,21 +160,18 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
             torrent: fallbackOld,
             criteria: staleCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: activeRecent,
             criteria: staleCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: unknownTimestamps,
             criteria: staleCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
@@ -490,69 +184,56 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
             torrent: rareQb,
             criteria: rareCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: commonQb,
             criteria: rareCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: unknownQb,
             criteria: rareCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: false
         ))
         XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
             torrent: rareQb,
             criteria: rareCriteria,
-            hrIndex: .empty,
             nowEpochSeconds: now,
             isTransmission: true
         ))
 
-        // HR filter modes
-        let satisfiedTorrent = PTWorkflowTestFixtures.makeTorrent(
-            ratio: 2.0,
-            tracker: "https://tracker.alpha.example/announce",
-            seedingTime: 100
+        // TorrentEngine.filter / computeFilterFacets / facetPool work with numeric criteria directly
+        let filterState = TorrentFilterState(numeric: NumericFilterCriteria(maxRatio: 1.0))
+        let filtered = TorrentEngine.filter(
+            [baseTorrent, exactOne],
+            searchText: "",
+            statusTab: .all,
+            filterState: filterState,
+            nowEpochSeconds: now,
+            isTransmission: false
         )
-        let untrackedTorrent = PTWorkflowTestFixtures.makeTorrent(
-            tracker: "https://tracker.other.example/announce"
+        XCTAssertEqual(filtered.map(\.id), [baseTorrent.id])
+        let facets = TorrentEngine.computeFilterFacets(
+            allTorrents: [baseTorrent, exactOne],
+            filterState: filterState,
+            crossCalculation: true,
+            nowEpochSeconds: now,
+            isTransmission: false
         )
-        XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
-            torrent: baseTorrent,
-            criteria: NumericFilterCriteria(hrFilterMode: .atRisk),
-            hrIndex: hrIndex,
+        XCTAssertEqual(facets.trackerFacets.first?.count, 1)
+        let pool = TorrentEngine.facetPool(
+            allTorrents: [baseTorrent, exactOne],
+            excluding: .tracker,
+            filterState: filterState,
+            crossCalculation: true,
             nowEpochSeconds: now,
             isTransmission: false
-        ))
-        XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
-            torrent: satisfiedTorrent,
-            criteria: NumericFilterCriteria(hrFilterMode: .atRisk),
-            hrIndex: hrIndex,
-            nowEpochSeconds: now,
-            isTransmission: false
-        ))
-        XCTAssertTrue(SavedViewEngine.matchesNumericCriteria(
-            torrent: satisfiedTorrent,
-            criteria: NumericFilterCriteria(hrFilterMode: .satisfied),
-            hrIndex: hrIndex,
-            nowEpochSeconds: now,
-            isTransmission: false
-        ))
-        XCTAssertFalse(SavedViewEngine.matchesNumericCriteria(
-            torrent: untrackedTorrent,
-            criteria: NumericFilterCriteria(hrFilterMode: .satisfied),
-            hrIndex: hrIndex,
-            nowEpochSeconds: now,
-            isTransmission: false
-        ))
+        )
+        XCTAssertEqual(pool.count, 1)
     }
 
     func testSavedViewApplyAndCreatePresetRoundTrip() {
@@ -570,8 +251,7 @@ final class PTWorkflowEngineTests: XCTestCase {
                 minRatio: 0.2,
                 maxRatio: 1.5,
                 inactiveDaysMin: 14,
-                maxSeeders: 5,
-                hrFilterMode: .atRisk
+                maxSeeders: 5
             )
         )
 
@@ -699,10 +379,81 @@ final class PTWorkflowEngineTests: XCTestCase {
         )
     }
 
+    // MARK: - SpeedLimitPreset Defaults & Migration Tests
+
+    func testSpeedLimitDefaultPresetsAndLegacyMigration() throws {
+        // 1. New 3 default presets & builtInIDs
+        let defaults = SpeedLimitPreset.defaultPresets
+        XCTAssertEqual(defaults.count, 3)
+        XCTAssertEqual(defaults.map(\.id), ["preset_unlimited", "preset_anti_ban", "preset_daily_seed"])
+        XCTAssertEqual(defaults.map(\.name), ["不限速", "防封上传", "日常保种"])
+        XCTAssertEqual(defaults[0].downloadLimitBytes, 0)
+        XCTAssertEqual(defaults[0].uploadLimitBytes, 0)
+        XCTAssertEqual(defaults[1].downloadLimitBytes, 0)
+        XCTAssertEqual(defaults[1].uploadLimitBytes, 1_572_864)
+        XCTAssertEqual(defaults[2].downloadLimitBytes, 0)
+        XCTAssertEqual(defaults[2].uploadLimitBytes, 3_145_728)
+        XCTAssertEqual(
+            SpeedLimitPreset.builtInIDs,
+            Set(["preset_unlimited", "preset_anti_ban", "preset_daily_seed"])
+        )
+
+        // 2. Untouched legacy 4-preset list auto-upgrades to the new 3 default presets
+        let legacyFour: [SpeedLimitPreset] = [
+            SpeedLimitPreset(id: "preset_unlimited", name: "不限速", downloadLimitBytes: 0, uploadLimitBytes: 0),
+            SpeedLimitPreset(id: "preset_light", name: "日常轻限", downloadLimitBytes: 10_485_760, uploadLimitBytes: 5_242_880),
+            SpeedLimitPreset(id: "preset_seed_cap", name: "保种控上", downloadLimitBytes: 0, uploadLimitBytes: 10_485_760),
+            SpeedLimitPreset(id: "preset_eco", name: "观影低占", downloadLimitBytes: 2_097_152, uploadLimitBytes: 1_048_576)
+        ]
+        XCTAssertEqual(SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(legacyFour), defaults)
+
+        // 3. Legacy 4-preset list with an appended custom preset is preserved untouched
+        let customAdded = legacyFour + [
+            SpeedLimitPreset(id: "custom-night", name: "夜间满速", downloadLimitBytes: 0, uploadLimitBytes: 20_971_520)
+        ]
+        XCTAssertEqual(SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(customAdded), customAdded)
+
+        // 4. Legacy 4-preset list with modified byte value is preserved untouched
+        var modifiedLegacy = legacyFour
+        modifiedLegacy[1].uploadLimitBytes = 2_097_152
+        XCTAssertEqual(SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(modifiedLegacy), modifiedLegacy)
+
+        // 5. Completely custom preset list is preserved untouched
+        let pureCustom = [
+            SpeedLimitPreset(id: "custom-1", name: "仅上传 500K", downloadLimitBytes: 0, uploadLimitBytes: 512_000)
+        ]
+        XCTAssertEqual(SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(pureCustom), pureCustom)
+
+        // 6. GlobalSettings.init(from:) automatically invokes migration when decoding legacy 4 presets
+        let legacyFourJSON = """
+        {
+          "speedLimitPresets": [
+            {"id": "preset_unlimited", "name": "不限速", "downloadLimitBytes": 0, "uploadLimitBytes": 0},
+            {"id": "preset_light", "name": "日常轻限", "downloadLimitBytes": 10485760, "uploadLimitBytes": 5242880},
+            {"id": "preset_seed_cap", "name": "保种控上", "downloadLimitBytes": 0, "uploadLimitBytes": 10485760},
+            {"id": "preset_eco", "name": "观影低占", "downloadLimitBytes": 2097152, "uploadLimitBytes": 1048576}
+          ]
+        }
+        """
+        let migratedSettings = try JSONDecoder().decode(GlobalSettings.self, from: Data(legacyFourJSON.utf8))
+        XCTAssertEqual(migratedSettings.speedLimitPresets, defaults)
+
+        let customJSON = """
+        {
+          "speedLimitPresets": [
+            {"id": "preset_unlimited", "name": "不限速", "downloadLimitBytes": 0, "uploadLimitBytes": 0},
+            {"id": "custom-1", "name": "自定义", "downloadLimitBytes": 1048576, "uploadLimitBytes": 524288}
+          ]
+        }
+        """
+        let customSettings = try JSONDecoder().decode(GlobalSettings.self, from: Data(customJSON.utf8))
+        XCTAssertEqual(customSettings.speedLimitPresets.map(\.id), ["preset_unlimited", "custom-1"])
+    }
+
     // MARK: - Cross-Platform JSON & Backward Compatibility Tests
 
     func testPTWorkflowModelsCrossPlatformJSONRoundTrip() throws {
-        // Simulated payload produced by Android Kotlinx Serialization matching contract #12 verbatim
+        // Simulated payload produced by Android Kotlinx Serialization (including legacy H&R keys for backward compat)
         let crossPlatformJSON = """
         {
           "savedFilterPresets": [
@@ -726,10 +477,10 @@ final class PTWorkflowEngineTests: XCTestCase {
           ],
           "speedLimitPresets": [
             {
-              "id": "preset_light",
-              "name": "日常轻限",
-              "downloadLimitBytes": 10485760,
-              "uploadLimitBytes": 5242880
+              "id": "preset_anti_ban",
+              "name": "防封上传",
+              "downloadLimitBytes": 0,
+              "uploadLimitBytes": 1572864
             }
           ],
           "addTorrentPresets": [
@@ -773,14 +524,15 @@ final class PTWorkflowEngineTests: XCTestCase {
         }
         """
 
+        // Legacy H&R fields in JSON must be ignored cleanly without throwing
         let decoded = try JSONDecoder().decode(GlobalSettings.self, from: Data(crossPlatformJSON.utf8))
         XCTAssertEqual(decoded.savedFilterPresets.count, 1)
-        XCTAssertEqual(decoded.savedFilterPresets[0].hrFilterMode, .atRisk)
         XCTAssertEqual(decoded.savedFilterPresets[0].minSizeBytes, 53_687_091_200)
-        XCTAssertEqual(decoded.savedFilterPresets[0].toNumericCriteria().activeCount, 7)
+        XCTAssertEqual(decoded.savedFilterPresets[0].toNumericCriteria().activeCount, 6)
 
         XCTAssertEqual(decoded.speedLimitPresets.count, 1)
-        XCTAssertEqual(decoded.speedLimitPresets[0].downloadLimitBytes, 10_485_760)
+        XCTAssertEqual(decoded.speedLimitPresets[0].id, "preset_anti_ban")
+        XCTAssertEqual(decoded.speedLimitPresets[0].uploadLimitBytes, 1_572_864)
 
         XCTAssertEqual(decoded.addTorrentPresets.count, 1)
         XCTAssertEqual(decoded.addTorrentPresets[0].tags, ["PT", "4K"])
@@ -789,25 +541,23 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertTrue(decoded.addTorrentPresets[0].sequentialDownload)
         XCTAssertTrue(decoded.addTorrentPresets[0].firstLastPiecePrio)
 
-        XCTAssertEqual(decoded.siteHRRules.count, 1)
-        XCTAssertEqual(decoded.siteHRRules[0].satisfyMode, .all)
-        XCTAssertFalse(decoded.showHRBadgesInList)
         XCTAssertFalse(decoded.showSavedViewBar)
         XCTAssertEqual(decoded.savedFilter.numeric.minRatio, 0.5)
-        XCTAssertEqual(decoded.savedFilter.numeric.hrFilterMode, .satisfied)
+        XCTAssertEqual(decoded.savedFilter.numeric.activeCount, 1)
         XCTAssertEqual(decoded.savedFilter.activePresetId, "preset-1")
         XCTAssertFalse(decoded.savedFilter.isEmpty)
 
-        // Encode back and verify JSON keys & raw enum strings stay exact
+        // Encode back and verify JSON keys stay exact & removed H&R keys are no longer emitted
         let reEncoded = try JSONEncoder().encode(decoded)
         let roundTripped = try JSONDecoder().decode(GlobalSettings.self, from: reEncoded)
         XCTAssertEqual(roundTripped, decoded)
 
         let rawObject = try XCTUnwrap(JSONSerialization.jsonObject(with: reEncoded) as? [String: Any])
+        XCTAssertNil(rawObject["siteHRRules"])
+        XCTAssertNil(rawObject["showHRBadgesInList"])
         let presetsArr = try XCTUnwrap(rawObject["savedFilterPresets"] as? [[String: Any]])
-        XCTAssertEqual(presetsArr.first?["hrFilterMode"] as? String, "atRisk")
-        let rulesArr = try XCTUnwrap(rawObject["siteHRRules"] as? [[String: Any]])
-        XCTAssertEqual(rulesArr.first?["satisfyMode"] as? String, "all")
+        XCTAssertNil(presetsArr.first?["hrFilterMode"])
+        XCTAssertEqual(presetsArr.first?["inactiveDaysMin"] as? Int, 30)
     }
 
     func testLegacyGlobalSettingsAndFilterStateBackwardCompatibility() throws {
@@ -828,37 +578,23 @@ final class PTWorkflowEngineTests: XCTestCase {
         XCTAssertEqual(decoded.themeAccentHex, "#FF9F0A")
         XCTAssertTrue(decoded.savedFilterPresets.isEmpty)
         XCTAssertEqual(decoded.speedLimitPresets, SpeedLimitPreset.defaultPresets)
-        XCTAssertEqual(decoded.speedLimitPresets.count, 4)
+        XCTAssertEqual(decoded.speedLimitPresets.count, 3)
         XCTAssertEqual(decoded.speedLimitPresets.map(\.id), [
             "preset_unlimited",
-            "preset_light",
-            "preset_seed_cap",
-            "preset_eco"
+            "preset_anti_ban",
+            "preset_daily_seed"
         ])
         XCTAssertTrue(decoded.addTorrentPresets.isEmpty)
-        XCTAssertTrue(decoded.siteHRRules.isEmpty)
-        XCTAssertTrue(decoded.showHRBadgesInList)
         XCTAssertTrue(decoded.showSavedViewBar)
         XCTAssertEqual(decoded.savedFilter.selectedTrackers, ["tracker.legacy.example"])
         XCTAssertTrue(decoded.savedFilter.onlyTrackerIssues)
         XCTAssertTrue(decoded.savedFilter.numeric.isEmpty)
         XCTAssertNil(decoded.savedFilter.activePresetId)
 
-        // BackupArchive round-trip preserves all Phase-2 settings
+        // BackupArchive round-trip preserves all PT workflow settings
         var configured = GlobalSettings()
-        configured.siteHRRules = [
-            SiteHRRule(
-                id: "hr-default",
-                trackerDomain: "*",
-                displayName: "全局",
-                minSeedingHours: 72,
-                minRatio: 1.0,
-                satisfyMode: .any,
-                enabled: true
-            )
-        ]
         configured.savedFilterPresets = [
-            SavedFilterPreset(id: "sv-1", name: "测试视图", maxRatio: 0.8, hrFilterMode: .atRisk)
+            SavedFilterPreset(id: "sv-1", name: "测试视图", maxRatio: 0.8)
         ]
         configured.addTorrentPresets = [
             AddTorrentPreset(id: "ap-1", name: "剧集", savePath: "/data/tv", category: "TV", tags: ["HD"])
@@ -866,7 +602,6 @@ final class PTWorkflowEngineTests: XCTestCase {
 
         let backupData = try PersistenceService.exportBackupData(servers: [], settings: configured)
         let restored = try PersistenceService.importBackupData(backupData)
-        XCTAssertEqual(restored.savedGlobalData.siteHRRules, configured.siteHRRules)
         XCTAssertEqual(restored.savedGlobalData.savedFilterPresets, configured.savedFilterPresets)
         XCTAssertEqual(restored.savedGlobalData.addTorrentPresets, configured.addTorrentPresets)
         XCTAssertEqual(restored.savedGlobalData.speedLimitPresets, SpeedLimitPreset.defaultPresets)

@@ -61,7 +61,6 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.TorrentItem
-import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRDeleteWarningBanner
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LiquidGlassCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalTorrDeckTheme
@@ -434,9 +433,6 @@ private fun BatchDeleteConfirmSheetDialog(
     val tokens = LocalTorrDeckTheme.current
     var crossSeedCount by remember { mutableIntStateOf(0) }
     val totalSize = remember(selected) { selected.sumOf { it.size.coerceAtLeast(0L) } }
-    val hrDeleteRisk = remember(selected, appState.hrRuleIndex) {
-        appState.summarizeDeleteRisk(selected)
-    }
 
     LaunchedEffect(selected, appState.allTorrents) {
         val poolSnapshot = appState.allTorrents
@@ -458,7 +454,6 @@ private fun BatchDeleteConfirmSheetDialog(
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold).withTabularDigits(),
             color = tokens.textSecondary
         )
-        HRDeleteWarningBanner(summary = hrDeleteRisk)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,

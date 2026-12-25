@@ -8,19 +8,6 @@ struct ToolsHubView: View {
         appState.servers.filter { $0.type == .qbittorrent }
     }
 
-    private var enabledHRRuleCount: Int {
-        appState.settings.siteHRRules.reduce(into: 0) { count, rule in
-            if rule.enabled { count += 1 }
-        }
-    }
-
-    private var hrGuardSubtitle: String {
-        if appState.settings.siteHRRules.isEmpty {
-            return "配置站点规则，跟踪保种进度与删种预警"
-        }
-        return "已启用 \(enabledHRRuleCount) 条站点规则 · 保种防违约"
-    }
-
     private var quickSpeedTargetServer: ServerConfig? {
         appState.defaultQuickActionServer
     }
@@ -78,36 +65,17 @@ struct ToolsHubView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HubSectionHeader(title: "诊断与排查")
                     GlassContentCard(cornerRadius: 22, padding: 0) {
-                        VStack(spacing: 0) {
-                            NavigationLink(value: ToolsRoute.trackerDiagnostics) {
-                                HubRowLabel(
-                                    title: "红种与 Tracker 诊断",
-                                    subtitle: diagnosticsSubtitle,
-                                    systemImage: "stethoscope",
-                                    tint: .red,
-                                    statusPillText: diagnosticsStatusPill?.text,
-                                    statusPillTint: diagnosticsStatusPill?.tint ?? .secondary
-                                )
-                            }
-                            .buttonStyle(.plain)
-
-                            Divider()
-                                .opacity(0.25)
-                                .padding(.leading, 62)
-
-                            NavigationLink(value: ToolsRoute.hrGuard) {
-                                HubRowLabel(
-                                    title: "H&R 保种护航",
-                                    subtitle: hrGuardSubtitle,
-                                    systemImage: "shield.lefthalf.filled",
-                                    tint: .orange,
-                                    trailingText: appState.settings.siteHRRules.isEmpty
-                                        ? "未配置"
-                                        : "\(enabledHRRuleCount) 条"
-                                )
-                            }
-                            .buttonStyle(.plain)
+                        NavigationLink(value: ToolsRoute.trackerDiagnostics) {
+                            HubRowLabel(
+                                title: "红种与 Tracker 诊断",
+                                subtitle: diagnosticsSubtitle,
+                                systemImage: "stethoscope",
+                                tint: .red,
+                                statusPillText: diagnosticsStatusPill?.text,
+                                statusPillTint: diagnosticsStatusPill?.tint ?? .secondary
+                            )
                         }
+                        .buttonStyle(.plain)
                     }
                 }
 

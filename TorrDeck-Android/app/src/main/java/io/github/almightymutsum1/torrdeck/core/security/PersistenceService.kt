@@ -10,6 +10,7 @@ import io.github.almightymutsum1.torrdeck.core.engine.AppLogger
 import io.github.almightymutsum1.torrdeck.core.model.BackupArchive
 import io.github.almightymutsum1.torrdeck.core.model.GlobalSettings
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
+import io.github.almightymutsum1.torrdeck.core.model.SpeedLimitPreset
 import io.github.almightymutsum1.torrdeck.core.model.SpeedSample
 import io.github.almightymutsum1.torrdeck.core.model.TorrDeckJson
 import kotlinx.serialization.Serializable
@@ -277,9 +278,19 @@ object PersistenceService {
         } catch (_: Exception) {
             GlobalSettings()
         }
+        var migrated = false
         // Legacy 0.35 alpha migration -> 0.85
         if (settings.drawerBackgroundAlpha == 0.35) {
             settings = settings.copy(drawerBackgroundAlpha = 0.85)
+            migrated = true
+        }
+        // Legacy untouched 4-preset speed limits migration -> new 3-preset defaults
+        val migratedSpeedPresets = SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(settings.speedLimitPresets)
+        if (migratedSpeedPresets != settings.speedLimitPresets) {
+            settings = settings.copy(speedLimitPresets = migratedSpeedPresets)
+            migrated = true
+        }
+        if (migrated) {
             saveGlobalSettings(settings, storage)
         }
         return settings
@@ -434,9 +445,26 @@ object PersistenceService {
             } catch (e: Exception) {
                 throw EncryptedBackupDecryptionException("备份密码错误或文件已损坏", e)
             }
-            return TorrDeckJson.compact.decodeFromString(plaintextBytes.toString(Charsets.UTF_8))
+            return normalizeImportedBackup(
+                TorrDeckJson.compact.decodeFromString(plaintextBytes.toString(Charsets.UTF_8))
+            )
         }
-        return TorrDeckJson.compact.decodeFromString(json)
+        return normalizeImportedBackup(TorrDeckJson.compact.decodeFromString(json))
+    }
+
+    private fun normalizeImportedBackup(archive: BackupArchive): BackupArchive {
+        val migratedSpeedPresets = SpeedLimitPreset.migrateLegacyDefaultsIfUntouched(
+            archive.savedGlobalData.speedLimitPresets
+        )
+        return if (migratedSpeedPresets != archive.savedGlobalData.speedLimitPresets) {
+            archive.copy(
+                savedGlobalData = archive.savedGlobalData.copy(
+                    speedLimitPresets = migratedSpeedPresets
+                )
+            )
+        } else {
+            archive
+        }
     }
 
     fun importBackupData(bytes: ByteArray, passphrase: String? = null): BackupArchive =

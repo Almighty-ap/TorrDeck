@@ -58,7 +58,7 @@ struct QuickSpeedSheet: View {
     }
 
     private static let bytesPerMegabyte: Double = 1_048_576.0
-    private static let builtInPresetIDs: Set<String> = Set(SpeedLimitPreset.defaultPresets.map(\.id))
+    private static let builtInPresetIDs: Set<String> = SpeedLimitPreset.builtInIDs
     private static let qbNativeMasks: Set<Int> = [127, 62, 65, 1, 2, 4, 8, 16, 32, 64]
 
     private static let dayItems: [DayToggleItem] = [
@@ -493,45 +493,29 @@ struct QuickSpeedSheet: View {
                             .foregroundStyle(.red)
                     }
 
-                    HStack(spacing: 10) {
-                        Button {
-                            guard let dl = parsedDlLimitBytes, let ul = parsedUlLimitBytes else { return }
-                            focusedField = nil
-                            Task {
-                                await applyLimits(dl: dl, ul: ul)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if isApplyingLimits {
-                                    ProgressView()
-                                        .tint(.white)
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "checkmark.circle.fill")
-                                }
-                                Text("应用限速")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 3)
+                    Button {
+                        guard let dl = parsedDlLimitBytes, let ul = parsedUlLimitBytes else { return }
+                        focusedField = nil
+                        Task {
+                            await applyLimits(dl: dl, ul: ul)
                         }
-                        .buttonStyle(.glassProminent)
-                        .disabled(isApplyingLimits || !isCustomLimitValid)
-
-                        Button {
-                            focusedField = nil
-                            Task {
-                                await applyLimits(dl: 0, ul: 0)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isApplyingLimits {
+                                ProgressView()
+                                    .tint(.white)
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "checkmark.circle.fill")
                             }
-                        } label: {
-                            Text("不限速")
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
+                            Text("应用限速")
+                                .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.glass)
-                        .disabled(isApplyingLimits)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
                     }
+                    .buttonStyle(.glassProminent)
+                    .disabled(isApplyingLimits || !isCustomLimitValid)
                 }
             }
         }
@@ -915,6 +899,7 @@ struct QuickSpeedSheet: View {
     }
 
     private func deletePreset(_ preset: SpeedLimitPreset) {
+        guard !Self.builtInPresetIDs.contains(preset.id) else { return }
         let next = presets.filter { $0.id != preset.id }
         onUpdatePresets(next)
         if !next.contains(where: { !Self.builtInPresetIDs.contains($0.id) }) {
@@ -933,12 +918,12 @@ struct QuickSpeedSheet: View {
         let mb = Double(bytesPerSec) / bytesPerMegabyte
         if mb >= 1.0 {
             if abs(mb - mb.rounded()) < 0.05 {
-                return "\(Int(mb.rounded()))M"
+                return "\(Int(mb.rounded()))M/s"
             }
-            return String(format: "%.1fM", mb)
+            return String(format: "%.1fM/s", mb)
         }
-        let kb = Double(bytesPerSec) / 1024.0
-        return "\(Int(kb.rounded()))K"
+        let kb = max(1, Int((Double(bytesPerSec) / 1024.0).rounded()))
+        return "\(kb)K/s"
     }
 
     private static func presetChipIcon(_ preset: SpeedLimitPreset, inDeleteMode: Bool, isActive: Bool) -> String {

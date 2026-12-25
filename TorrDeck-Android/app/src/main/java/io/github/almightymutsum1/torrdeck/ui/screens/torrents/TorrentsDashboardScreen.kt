@@ -65,7 +65,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.almightymutsum1.torrdeck.R
-import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentEngine
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.ServerConfig
@@ -79,7 +78,6 @@ import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBackButton
 import io.github.almightymutsum1.torrdeck.ui.components.GlassTopBar
 import io.github.almightymutsum1.torrdeck.ui.screens.overview.HareIcon
 import io.github.almightymutsum1.torrdeck.ui.screens.overview.TortoiseIcon
-import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRDeleteWarningBanner
 import io.github.almightymutsum1.torrdeck.ui.screens.tools.QuickSpeedSheet
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassChip
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
@@ -294,15 +292,6 @@ fun TorrentsDashboardScreen(
         val crossCount = remember(target.id, serverPool) {
             TorrentEngine.findCrossSeeds(listOf(target), serverPool).size
         }
-        val hrDeleteRisk = remember(
-            target.id,
-            target.seedingTime,
-            target.ratio,
-            target.trackerDomain,
-            appState.hrRuleIndex
-        ) {
-            appState.summarizeDeleteRisk(listOf(target))
-        }
 
         AlertDialog(
             onDismissRequest = { torrentPendingSingleDelete = null },
@@ -315,8 +304,6 @@ fun TorrentsDashboardScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HRDeleteWarningBanner(summary = hrDeleteRisk)
-
                     Text(
                         text = if (crossCount > 0) {
                             "检测到同服务器另有 $crossCount 个辅种任务，请选择删除方式："
@@ -575,8 +562,6 @@ private fun TorrentsListContent(
 ) {
     val filteredItems = appState.filteredTorrents
     val bottomPadding = if (appState.isMultiSelectMode) 156.dp else 20.dp
-    val showHrBadges = appState.settings.showHRBadgesInList
-    val hrRuleIndex = appState.hrRuleIndex
 
     LazyColumn(
         state = listState,
@@ -679,20 +664,6 @@ private fun TorrentsListContent(
                     val isMultiSelect = appState.isMultiSelectMode
                     val isSelected = isMultiSelect && torrent.id in appState.selectedTorrentIDs
                     val diagnostic = appState.diagnosedIssueByTorrentID[torrent.id]
-                    val hrEvaluation = remember(
-                        torrent.id,
-                        torrent.seedingTime,
-                        torrent.ratio,
-                        torrent.trackerDomain,
-                        hrRuleIndex,
-                        showHrBadges
-                    ) {
-                        if (showHrBadges && hrRuleIndex.hasRules) {
-                            HRGuardEngine.evaluate(torrent, hrRuleIndex)
-                        } else {
-                            null
-                        }
-                    }
 
                     SwipeToDeleteRow(
                         itemId = torrent.id,
@@ -712,8 +683,7 @@ private fun TorrentsListContent(
                             torrent = torrent,
                             isMultiSelectMode = isMultiSelect,
                             isSelected = isSelected,
-                            diagnostic = diagnostic,
-                            hrEvaluation = hrEvaluation
+                            diagnostic = diagnostic
                         )
                     }
                 }

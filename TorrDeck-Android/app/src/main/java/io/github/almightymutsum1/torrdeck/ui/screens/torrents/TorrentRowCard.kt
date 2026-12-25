@@ -59,13 +59,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentRowGesturePolicy
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentRowGestureStateMachine
 import io.github.almightymutsum1.torrdeck.core.engine.TorrentTrackerDiagnostic
 import io.github.almightymutsum1.torrdeck.core.model.Formatters
 import io.github.almightymutsum1.torrdeck.core.model.TorrentItem
-import io.github.almightymutsum1.torrdeck.ui.screens.tools.HRStatusChip
 import io.github.almightymutsum1.torrdeck.ui.theme.GlassContentCard
 import io.github.almightymutsum1.torrdeck.ui.theme.LiquidGlassSurface
 import io.github.almightymutsum1.torrdeck.ui.theme.LocalGlassCapabilities
@@ -482,13 +480,11 @@ fun TorrentRowCard(
     isMultiSelectMode: Boolean,
     isSelected: Boolean,
     diagnostic: TorrentTrackerDiagnostic? = null,
-    modifier: Modifier = Modifier,
-    hrEvaluation: HRGuardEngine.HREvaluation? = null
+    modifier: Modifier = Modifier
 ) {
     val tokens = LocalTorrDeckTheme.current
     val stateTint = torrent.state.tintColor(tokens)
     val pct = torrent.progress.coerceIn(0.0, 1.0)
-    val visibleHrEvaluation = hrEvaluation?.takeIf { it.state != HRGuardEngine.HRStateKind.UNTRACKED }
 
     GlassContentCard(
         cornerRadius = 18.dp,
@@ -611,7 +607,6 @@ fun TorrentRowCard(
                 }
 
                 if (diagnostic != null ||
-                    visibleHrEvaluation != null ||
                     torrent.trackerDomain.isNotEmpty() ||
                     torrent.category.isNotEmpty() ||
                     torrent.tags.isNotEmpty() ||
@@ -634,12 +629,6 @@ fun TorrentRowCard(
                                     bgColor = badgeColor.copy(alpha = 0.16f),
                                     textColor = badgeColor,
                                     bold = true
-                                )
-                            }
-                            if (visibleHrEvaluation != null) {
-                                HRStatusChip(
-                                    evaluation = visibleHrEvaluation,
-                                    compact = true
                                 )
                             }
                             if (torrent.trackerDomain.isNotEmpty() && torrent.trackerDomain != "无 Tracker") {

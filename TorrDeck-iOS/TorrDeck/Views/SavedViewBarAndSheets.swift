@@ -58,15 +58,6 @@ enum SavedFilterPresetSummary {
             result.append("做种人数 ≤ \(maxSeeders)")
         }
 
-        switch criteria.hrFilterMode {
-        case .all:
-            break
-        case .atRisk:
-            result.append("H&R 未达标")
-        case .satisfied:
-            result.append("H&R 已达标")
-        }
-
         return result
     }
 
@@ -176,8 +167,6 @@ struct SavedViewChipBar: View {
 
     private func builtInIcon(for id: String) -> String {
         switch id {
-        case "builtin_hr_risk":
-            return "shield.lefthalf.filled"
         case "builtin_stale_30d":
             return "clock.badge.exclamationmark"
         case "builtin_low_ratio":
@@ -197,7 +186,6 @@ struct SavedViewChipBar: View {
 /// 可直接嵌入 `TorrentFilterSheet` 表单的 PT 数值与保种条件编辑区
 struct NumericFilterEditorSection: View {
     @Binding var criteria: NumericFilterCriteria
-    let hasHRRules: Bool
     var accentColor: Color = .accentColor
 
     @State private var minRatioText: String = ""
@@ -215,7 +203,6 @@ struct NumericFilterEditorSection: View {
             sizeEditorBlock
             inactiveDaysEditorBlock
             maxSeedersEditorBlock
-            hrFilterBlock
         } header: {
             HStack {
                 Text("PT 数值与保种筛选")
@@ -504,29 +491,6 @@ struct NumericFilterEditorSection: View {
             Text("Transmission 无全网做种人数统计，启用此项时将不匹配 TR 种子")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 2)
-    }
-
-    // MARK: 5. H&R 状态
-
-    private var hrFilterBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("H&R 状态")
-                .font(.subheadline.weight(.medium))
-
-            Picker("H&R 状态", selection: $criteria.hrFilterMode) {
-                Text("全部").tag(HRFilterMode.all)
-                Text("未达标").tag(HRFilterMode.atRisk)
-                Text("已达标").tag(HRFilterMode.satisfied)
-            }
-            .pickerStyle(.segmented)
-
-            if !hasHRRules {
-                Text("当前尚未配置 H&R 站点规则，可在「工具 → H&R 保种卫士」中添加")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            }
         }
         .padding(.vertical, 2)
     }

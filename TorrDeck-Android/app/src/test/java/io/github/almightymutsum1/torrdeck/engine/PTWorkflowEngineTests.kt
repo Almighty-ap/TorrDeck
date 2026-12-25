@@ -1,14 +1,10 @@
 package io.github.almightymutsum1.torrdeck.engine
 
-import io.github.almightymutsum1.torrdeck.core.engine.HRGuardEngine
 import io.github.almightymutsum1.torrdeck.core.engine.PathSuggestionEngine
 import io.github.almightymutsum1.torrdeck.core.engine.SavedViewEngine
 import io.github.almightymutsum1.torrdeck.core.model.AddTorrentPreset
-import io.github.almightymutsum1.torrdeck.core.model.HRFilterMode
-import io.github.almightymutsum1.torrdeck.core.model.HRSatisfyMode
 import io.github.almightymutsum1.torrdeck.core.model.NumericFilterCriteria
 import io.github.almightymutsum1.torrdeck.core.model.ServerType
-import io.github.almightymutsum1.torrdeck.core.model.SiteHRRule
 import io.github.almightymutsum1.torrdeck.core.model.StatusTabKey
 import io.github.almightymutsum1.torrdeck.core.model.TorrentCategory
 import io.github.almightymutsum1.torrdeck.core.model.TorrentFilterState
@@ -97,243 +93,6 @@ class PTWorkflowEngineTests {
     )
 
     // -------------------------------------------------------------------------
-    // HRGuardEngine tests
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun testNormalizeDomainVariants() {
-        assertEquals("tracker.site-a.example", HRGuardEngine.normalizeDomain("HTTPS://WWW.Tracker.Site-A.Example:8443/announce?key=1#frag"))
-        assertEquals("site-b.example", HRGuardEngine.normalizeDomain("http://user:pass@www.site-b.example:443/path"))
-        assertEquals("site-c.example", HRGuardEngine.normalizeDomain("  Site-C.Example.  "))
-        assertEquals("udp.example.org", HRGuardEngine.normalizeDomain("udp://udp.example.org:6969/announce"))
-        assertEquals("[::1]", HRGuardEngine.normalizeDomain("http://[::1]:8080/announce"))
-        assertEquals("*", HRGuardEngine.normalizeDomain("  *  "))
-        assertEquals("", HRGuardEngine.normalizeDomain("   "))
-    }
-
-    @Test
-    fun testHRWildcardAndSpecificRulePrecedenceAndDisabledSkipped() {
-        val disabledSpecific = SiteHRRule(
-            id = "r-disabled",
-            trackerDomain = "tracker.site-a.example",
-            displayName = "Disabled A",
-            minSeedingHours = 24.0,
-            minRatio = 0.5,
-            enabled = false
-        )
-        val wildcard = SiteHRRule(
-            id = "r-wild",
-            trackerDomain = "*",
-            displayName = "全局保种",
-            minSeedingHours = 72.0,
-            minRatio = 1.0,
-            satisfyMode = HRSatisfyMode.ANY,
-            enabled = true
-        )
-        val specificB = SiteHRRule(
-            id = "r-b",
-            trackerDomain = "https://www.Tracker.Site-B.Example:8443/ann",
-            displayName = "Site B",
-            minSeedingHours = 120.0,
-            minRatio = 2.0,
-            satisfyMode = HRSatisfyMode.ALL,
-            enabled = true
-        )
-
-        val index = HRGuardEngine.buildIndex(listOf(disabledSpecific, wildcard, specificB))
-        assertTrue(index.hasRules)
-
-        // Disabled specific rule should be skipped, falling back to wildcard
-        val torrentA = makeTorrent(hash = "a", tracker = "https://tracker.site-a.example/ann", seedingTime = 10 * 3600L, ratio = 0.2)
-        val evalA = HRGuardEngine.evaluate(torrentA, index)
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, evalA.state)
-        assertEquals("r-wild", evalA.matchedRule?.id)
-        assertEquals(72L * 3600L, evalA.requiredSeedingSeconds)
-        assertEquals(62L * 3600L, evalA.remainingSeedingSeconds)
-
-        // Specific enabled rule takes precedence over wildcard
-        val torrentB = makeTorrent(hash = "b", tracker = "https://tracker.site-b.example/ann", seedingTime = 120 * 3600L, ratio = 1.5)
-        val evalB = HRGuardEngine.evaluate(torrentB, index)
-        assertEquals("r-b", evalB.matchedRule?.id)
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, evalB.state)
-        assertTrue(evalB.satisfiedByTime)
-        assertFalse(evalB.satisfiedByRatio)
-    }
-
-    @Test
-    fun testHRUntrackedWhenZeroDownloadProgressAndSeedingTime() {
-        val rule = SiteHRRule(
-            id = "r1",
-            trackerDomain = "*",
-            displayName = "全局",
-            minSeedingHours = 72.0,
-            minRatio = 1.0
-        )
-        val index = HRGuardEngine.buildIndex(listOf(rule))
-
-        val untouched = makeTorrent(downloaded = 0L, progress = 0.0, seedingTime = 0L, ratio = 0.0)
-        assertEquals(HRGuardEngine.HRStateKind.UNTRACKED, HRGuardEngine.evaluate(untouched, index).state)
-
-        // Any positive signal makes it trackable
-        val onlyProgress = makeTorrent(downloaded = 0L, progress = 0.05, seedingTime = 0L, ratio = 0.0)
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, HRGuardEngine.evaluate(onlyProgress, index).state)
-
-        val onlySeeding = makeTorrent(downloaded = 0L, progress = 0.0, seedingTime = 60L, ratio = 0.0)
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, HRGuardEngine.evaluate(onlySeeding, index).state)
-    }
-
-    @Test
-    fun testHRAnyVsAllModeAndProgressClamping() {
-        val anyRule = SiteHRRule(
-            id = "any",
-            trackerDomain = "site-a.example",
-            displayName = "Site A",
-            minSeedingHours = 72.0,
-            minRatio = 1.0,
-            satisfyMode = HRSatisfyMode.ANY
-        )
-        val allRule = anyRule.copy(id = "all", satisfyMode = HRSatisfyMode.ALL)
-
-        val timeOnlyTorrent = makeTorrent(
-            tracker = "https://site-a.example/ann",
-            seedingTime = 100L * 3600L, // > 72h
-            ratio = 0.4 // < 1.0
-        )
-        val evalAnyTime = HRGuardEngine.evaluate(timeOnlyTorrent, HRGuardEngine.buildIndex(listOf(anyRule)))
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, evalAnyTime.state)
-        assertTrue(evalAnyTime.satisfiedByTime)
-        assertFalse(evalAnyTime.satisfiedByRatio)
-        assertEquals(1.0, evalAnyTime.timeProgress, 1e-6) // clamped to 1.0
-        assertEquals(0.4, evalAnyTime.ratioProgress, 1e-6)
-        assertEquals(0L, evalAnyTime.remainingSeedingSeconds)
-
-        val evalAllTime = HRGuardEngine.evaluate(timeOnlyTorrent, HRGuardEngine.buildIndex(listOf(allRule)))
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, evalAllTime.state)
-
-        val ratioOnlyTorrent = makeTorrent(
-            tracker = "https://site-a.example/ann",
-            seedingTime = 36L * 3600L, // 50% of 72h
-            ratio = 2.5 // > 1.0
-        )
-        val evalAnyRatio = HRGuardEngine.evaluate(ratioOnlyTorrent, HRGuardEngine.buildIndex(listOf(anyRule)))
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, evalAnyRatio.state)
-        assertFalse(evalAnyRatio.satisfiedByTime)
-        assertTrue(evalAnyRatio.satisfiedByRatio)
-        assertEquals(0.5, evalAnyRatio.timeProgress, 1e-6)
-        assertEquals(1.0, evalAnyRatio.ratioProgress, 1e-6) // clamped to 1.0
-
-        val evalAllRatio = HRGuardEngine.evaluate(ratioOnlyTorrent, HRGuardEngine.buildIndex(listOf(allRule)))
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, evalAllRatio.state)
-
-        val bothMetTorrent = makeTorrent(
-            tracker = "https://site-a.example/ann",
-            seedingTime = 72L * 3600L,
-            ratio = 1.0
-        )
-        val evalAllBoth = HRGuardEngine.evaluate(bothMetTorrent, HRGuardEngine.buildIndex(listOf(allRule)))
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, evalAllBoth.state)
-        assertTrue(evalAllBoth.satisfiedByTime)
-        assertTrue(evalAllBoth.satisfiedByRatio)
-    }
-
-    @Test
-    fun testHRZeroOrNegativeThresholdsHandledCleanly() {
-        // Pure time rule (minRatio = 0): must NOT falsely satisfy in ANY mode, and MUST satisfy in ALL mode once time met
-        val timeOnlyAny = SiteHRRule(
-            id = "t-any",
-            trackerDomain = "site-a.example",
-            displayName = "Time Only",
-            minSeedingHours = 48.0,
-            minRatio = 0.0,
-            satisfyMode = HRSatisfyMode.ANY
-        )
-        val timeOnlyAll = timeOnlyAny.copy(id = "t-all", satisfyMode = HRSatisfyMode.ALL)
-
-        val shortHighRatio = makeTorrent(tracker = "https://site-a.example/ann", seedingTime = 10L * 3600L, ratio = 5.0)
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, HRGuardEngine.evaluate(shortHighRatio, HRGuardEngine.buildIndex(listOf(timeOnlyAny))).state)
-
-        val longZeroRatio = makeTorrent(tracker = "https://site-a.example/ann", seedingTime = 48L * 3600L, ratio = 0.0)
-        val evalTimeAll = HRGuardEngine.evaluate(longZeroRatio, HRGuardEngine.buildIndex(listOf(timeOnlyAll)))
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, evalTimeAll.state)
-        assertTrue(evalTimeAll.satisfiedByTime)
-        assertFalse(evalTimeAll.satisfiedByRatio)
-        assertEquals(1.0, evalTimeAll.ratioProgress, 1e-6)
-
-        // Pure ratio rule (minSeedingHours = 0)
-        val ratioOnlyAll = SiteHRRule(
-            id = "r-all",
-            trackerDomain = "site-a.example",
-            displayName = "Ratio Only",
-            minSeedingHours = 0.0,
-            minRatio = 1.0,
-            satisfyMode = HRSatisfyMode.ALL
-        )
-        val lowRatioLongTime = makeTorrent(tracker = "https://site-a.example/ann", seedingTime = 500L * 3600L, ratio = 0.5)
-        assertEquals(HRGuardEngine.HRStateKind.AT_RISK, HRGuardEngine.evaluate(lowRatioLongTime, HRGuardEngine.buildIndex(listOf(ratioOnlyAll))).state)
-
-        val highRatioShortTime = makeTorrent(tracker = "https://site-a.example/ann", seedingTime = 60L, ratio = 1.2)
-        val evalRatioAll = HRGuardEngine.evaluate(highRatioShortTime, HRGuardEngine.buildIndex(listOf(ratioOnlyAll)))
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, evalRatioAll.state)
-        assertTrue(evalRatioAll.satisfiedByRatio)
-        assertFalse(evalRatioAll.satisfiedByTime)
-
-        // Negative values + both <= 0
-        val emptyReq = SiteHRRule(
-            id = "zero",
-            trackerDomain = "site-a.example",
-            displayName = "None",
-            minSeedingHours = -10.0,
-            minRatio = -1.0
-        )
-        val negTorrent = makeTorrent(tracker = "https://site-a.example/ann", seedingTime = -50L, ratio = -1.0, downloaded = 100L)
-        val evalZero = HRGuardEngine.evaluate(negTorrent, HRGuardEngine.buildIndex(listOf(emptyReq)))
-        assertEquals(HRGuardEngine.HRStateKind.SATISFIED, evalZero.state)
-        assertEquals(0L, evalZero.seedingSeconds)
-        assertEquals(0.0, evalZero.currentRatio, 1e-6)
-    }
-
-    @Test
-    fun testHRDeleteRiskSummaryAndTemplates() {
-        val rules = listOf(
-            SiteHRRule(
-                id = "r1",
-                trackerDomain = "site-a.example",
-                displayName = "Alpha PT",
-                minSeedingHours = 72.0,
-                minRatio = 1.0
-            ),
-            SiteHRRule(
-                id = "r2",
-                trackerDomain = "*",
-                displayName = "全局保种",
-                minSeedingHours = 48.0,
-                minRatio = 1.0
-            )
-        )
-
-        val risk1 = makeTorrent(hash = "1", tracker = "https://site-a.example/ann", seedingTime = 12L * 3600L, ratio = 0.2) // 60h left
-        val risk2 = makeTorrent(hash = "2", tracker = "https://site-b.example/ann", seedingTime = 24L * 3600L, ratio = 0.3) // 24h left (wildcard)
-        val safe = makeTorrent(hash = "3", tracker = "https://site-a.example/ann", seedingTime = 80L * 3600L, ratio = 0.1) // satisfied
-        val untracked = makeTorrent(hash = "4", tracker = "https://site-a.example/ann", downloaded = 0L, progress = 0.0, seedingTime = 0L)
-
-        val summary = HRGuardEngine.summarizeDeleteRisk(listOf(risk1, risk2, safe, untracked), rules)
-        assertTrue(summary.hasRisk)
-        assertEquals(2, summary.atRiskCount)
-        assertEquals(listOf("1", "2"), summary.atRiskTorrents.map { it.hash })
-        assertEquals(60L * 3600L, summary.maxRemainingSeconds)
-        assertEquals(listOf("Alpha PT", "site-b.example"), summary.affectedSites)
-
-        val safeOnly = HRGuardEngine.summarizeDeleteRisk(listOf(safe, untracked), rules)
-        assertFalse(safeOnly.hasRisk)
-        assertEquals(0, safeOnly.atRiskCount)
-
-        // Templates: 5 neutral templates, no hardcoded real site domains
-        assertEquals(5, HRGuardEngine.templates.size)
-        assertTrue(HRGuardEngine.templates.all { it.minSeedingHours > 0.0 && it.minRatio > 0.0 })
-        assertTrue(HRGuardEngine.templates.any { it.satisfyMode == HRSatisfyMode.ALL })
-    }
-
-    // -------------------------------------------------------------------------
     // SavedViewEngine tests
     // -------------------------------------------------------------------------
 
@@ -342,7 +101,6 @@ class PTWorkflowEngineTests {
         val ids = SavedViewEngine.builtInViews.map { it.id }
         assertEquals(
             listOf(
-                "builtin_hr_risk",
                 "builtin_stale_30d",
                 "builtin_low_ratio",
                 "builtin_large_50g",
@@ -350,12 +108,11 @@ class PTWorkflowEngineTests {
             ),
             ids
         )
-        assertEquals(HRFilterMode.AT_RISK, SavedViewEngine.builtInViews[0].preset.hrFilterMode)
-        assertEquals(30, SavedViewEngine.builtInViews[1].preset.inactiveDaysMin)
-        assertEquals(1.0, SavedViewEngine.builtInViews[2].preset.maxRatio!!, 1e-6)
-        assertEquals(50L * 1024L * 1024L * 1024L, SavedViewEngine.builtInViews[3].preset.minSizeBytes)
-        assertEquals(3, SavedViewEngine.builtInViews[4].preset.maxSeeders)
-        assertEquals(StatusTabKey.SEEDING.rawValue, SavedViewEngine.builtInViews[4].preset.statusKey)
+        assertEquals(30, SavedViewEngine.builtInViews[0].preset.inactiveDaysMin)
+        assertEquals(1.0, SavedViewEngine.builtInViews[1].preset.maxRatio!!, 1e-6)
+        assertEquals(50L * 1024L * 1024L * 1024L, SavedViewEngine.builtInViews[2].preset.minSizeBytes)
+        assertEquals(3, SavedViewEngine.builtInViews[3].preset.maxSeeders)
+        assertEquals(StatusTabKey.SEEDING.rawValue, SavedViewEngine.builtInViews[3].preset.statusKey)
     }
 
     @Test
@@ -385,19 +142,8 @@ class PTWorkflowEngineTests {
     }
 
     @Test
-    fun testMatchesNumericCriteriaRatioSizeSeedersAndHR() {
+    fun testMatchesNumericCriteriaRatioSizeAndSeeders() {
         val gib = 1024L * 1024L * 1024L
-        val hrIndex = HRGuardEngine.buildIndex(
-            listOf(
-                SiteHRRule(
-                    id = "r1",
-                    trackerDomain = "site-a.example",
-                    displayName = "Site A",
-                    minSeedingHours = 72.0,
-                    minRatio = 1.0
-                )
-            )
-        )
 
         val t = makeTorrent(
             tracker = "https://site-a.example/ann",
@@ -425,12 +171,6 @@ class PTWorkflowEngineTests {
         assertFalse(SavedViewEngine.matchesNumericCriteria(t.copy(numComplete = -1), NumericFilterCriteria(maxSeeders = 3), isTransmission = false))
         // On Transmission, maxSeeders is skipped to avoid false rejections/matches
         assertTrue(SavedViewEngine.matchesNumericCriteria(t.copy(numComplete = 99), NumericFilterCriteria(maxSeeders = 3), isTransmission = true))
-
-        // HR filter mode
-        assertTrue(SavedViewEngine.matchesNumericCriteria(t, NumericFilterCriteria(hrFilterMode = HRFilterMode.AT_RISK), hrIndex = hrIndex))
-        assertFalse(SavedViewEngine.matchesNumericCriteria(t, NumericFilterCriteria(hrFilterMode = HRFilterMode.SATISFIED), hrIndex = hrIndex))
-        val satisfiedT = t.copy(seedingTime = 80L * 3600L)
-        assertTrue(SavedViewEngine.matchesNumericCriteria(satisfiedT, NumericFilterCriteria(hrFilterMode = HRFilterMode.SATISFIED), hrIndex = hrIndex))
     }
 
     @Test
@@ -444,8 +184,7 @@ class PTWorkflowEngineTests {
                 maxRatio = 1.0,
                 minSizeBytes = 10L * 1024L * 1024L * 1024L,
                 inactiveDaysMin = 14,
-                maxSeeders = 5,
-                hrFilterMode = HRFilterMode.AT_RISK
+                maxSeeders = 5
             )
         )
 
@@ -476,8 +215,9 @@ class PTWorkflowEngineTests {
         assertEquals(setOf("site-a.example"), applied.filter.selectedTrackers)
         assertEquals(originalFilter.numeric, applied.filter.numeric)
 
-        // findPresetById locates both built-in and custom presets
-        assertNotNull(SavedViewEngine.findPresetById("builtin_hr_risk", listOf(preset)))
+        // findPresetById locates both built-in and custom presets, and excludes removed builtin_hr_risk
+        assertNotNull(SavedViewEngine.findPresetById("builtin_stale_30d", listOf(preset)))
+        assertNull(SavedViewEngine.findPresetById("builtin_hr_risk", listOf(preset)))
         assertEquals(preset, SavedViewEngine.findPresetById("custom-1", listOf(preset)))
         assertNull(SavedViewEngine.findPresetById("missing", listOf(preset)))
 
